@@ -1707,18 +1707,24 @@ try {
         $cols.Add(@{ H = '発生時刻'; W = 23; S = $S_DT; I = 0 })
         $cols.Add(@{ H = 'コンテナ'; W = 9; S = $S_CENTER; I = 1 })
         $cols.Add(@{ H = 'ECS サービス'; W = 13; S = $S_TEXT; I = 2 })
-        if ($kc.IsMw) { $cols.Add(@{ H = 'ECS タスクID'; W = 20; S = $S_TEXT; I = 3 }) }
-        $cols.Add(@{ H = 'ログファイル'; W = 30; S = $S_TEXT; I = 4 })
+        if ($kc.IsMw) {
+            $cols.Add(@{ H = 'ECS タスクID'; W = 36; S = $S_TEXT; I = 3 })
+            $cols.Add(@{ H = 'ログファイル'; W = 52; S = $S_TEXT; I = 4 })
+        }
+        else {
+            $cols.Add(@{ H = 'ログファイル'; W = 34; S = $S_TEXT; I = 4 })
+        }
         $cols.Add(@{ H = '行番号'; W = 9; S = $S_INT; I = 5 })
         $cols.Add(@{ H = 'レベル'; W = 9; S = $S_ALERT_C; I = 6 })
-        $cols.Add(@{ H = 'ロガー'; W = 30; S = $S_TEXT; I = 7 })
+        $cols.Add(@{ H = 'ロガー'; W = 32; S = $S_WRAP; I = 7 })
         $cols.Add(@{ H = ($kc.Word + 'の内容 (メッセージ)'); W = 70; S = $S_WRAP; I = 8 })
-        $cols.Add(@{ H = '例外クラス'; W = 36; S = $S_TEXT; I = 9 })
-        $cols.Add(@{ H = '根本原因 (Caused by)'; W = 40; S = $S_TEXT; I = 10 })
+        $cols.Add(@{ H = '例外クラス'; W = 40; S = $S_WRAP; I = 9 })
+        $cols.Add(@{ H = '根本原因 (Caused by)'; W = 45; S = $S_WRAP; I = 10 })
+        # 詳細は折り返さず 1 行表示 (右隣の列が常に値を持つため、列幅を超えた分は表示されない。全文はセル選択で確認)
+        $cols.Add(@{ H = ('詳細 (スタックトレース抜粋)' + "`n" + '※全文はセルを選択して確認'); W = 50; S = $S_TEXT; I = 14 })
         $cols.Add(@{ H = '原因分類'; W = 24; S = $S_ALERT_B; I = 11 })
         $cols.Add(@{ H = '考えられる原因'; W = 60; S = $S_WRAP; I = 12 })
         $cols.Add(@{ H = '推奨対応'; W = 55; S = $S_WRAP; I = 13 })
-        $cols.Add(@{ H = '詳細 (スタックトレース抜粋)'; W = 60; S = $S_TEXT; I = 14 })
         $noteAlert = $false
         if ($total -gt $items.Length) {
             $note = ('{0} ／ 注意: {1:N0} 件のうち {2:N0} 件のみ出力 (上限 -MaxDetailRows。全件の傾向は分析シートを参照)' -f $scopeNote, $total, $items.Length)
@@ -1743,11 +1749,11 @@ try {
         @{ H = 'ログ種別'; W = 16; S = $S_TEXT; I = 1 },
         @{ H = 'コンテナ'; W = 9; S = $S_CENTER; I = 2 },
         @{ H = 'ECS サービス'; W = 13; S = $S_TEXT; I = 3 },
-        @{ H = 'ECS タスクID'; W = 20; S = $S_TEXT; I = 4 },
-        @{ H = 'ログファイル'; W = 32; S = $S_TEXT; I = 5 },
+        @{ H = 'ECS タスクID'; W = 36; S = $S_TEXT; I = 4 },
+        @{ H = 'ログファイル'; W = 52; S = $S_TEXT; I = 5 },
         @{ H = '行番号'; W = 9; S = $S_INT; I = 6 },
         @{ H = 'SQL 種別'; W = 10; S = $S_CENTER; I = 7 },
-        @{ H = 'SQL クエリ'; W = 150; S = $S_TEXT; I = 8 }
+        @{ H = 'SQL クエリ'; W = 150; S = $S_WRAP; I = 8 }
     )
     $noteAlert = $false
     if ($script:SqlTotal -gt $items.Length) {
@@ -1837,8 +1843,8 @@ try {
         @{ H = 'ログ種別'; W = 16; S = $S_TEXT; I = 0 },
         @{ H = 'コンテナ'; W = 9; S = $S_CENTER; I = 1 },
         @{ H = 'ECS サービス'; W = 13; S = $S_TEXT; I = 2 },
-        @{ H = 'ECS タスクID'; W = 20; S = $S_TEXT; I = 3 },
-        @{ H = 'zip 内のパス'; W = 70; S = $S_TEXT; I = 4 },
+        @{ H = 'ECS タスクID'; W = 36; S = $S_TEXT; I = 3 },
+        @{ H = 'zip 内のパス'; W = 90; S = $S_TEXT; I = 4 },
         @{ H = 'サイズ (バイト)'; W = 15; S = $S_INT; I = 5 },
         @{ H = '行数'; W = 12; S = $S_INT; I = 6 },
         @{ H = 'ログ開始時刻'; W = 23; S = $S_DT; I = 7 },
