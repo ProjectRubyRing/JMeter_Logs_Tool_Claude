@@ -173,7 +173,11 @@ $MaxContLinesEvent = 20      # エラー/警告 1 件あたり保持する継続
 $MaxContLinesSql = 200       # 複数行 SQL の最大行数
 $MaxCellChars = 32000
 $FormatSampleLines = 300     # ログ形式の判定に使う先頭行数
-$CkptMagic = 'LGCK2'         # 再開用ファイルの形式識別子 (保存内容を変更した場合は値を変えること)
+$CkptMagic = 'LGCK3'         # 再開用ファイルの形式識別子 (保存内容を変更した場合は値を変えること)
+
+# アプリケーションログでは、レベルにかかわらず、この文字列を含む行もエラーとして扱う (大文字・小文字を区別する)
+$ApErrorText = '例外が発生しました'
+$OrdinalCmp = [System.StringComparison]::Ordinal
 
 # tracelog 抽出: ファイル名に $TraceFileWord を含むログから、$TraceRequired を含み、かつ $TraceKeywords のいずれかを含む行を抽出する
 # (いずれも大文字・小文字を区別しない)
@@ -1833,6 +1837,7 @@ try {
         $script:Ckpt = $null
         $script:CkErr = 0; $script:CkWarn = 0; $script:CkSql = 0; $script:CkHit = 0; $script:CkTrace = 0
         $isTrace = $f.Trace
+        $isAp = ($f.Kind -eq 'AP')
         $baseDate = $f.BaseDate
         $lineNo = 0
         $chars = [long]0
@@ -1950,6 +1955,8 @@ try {
                                 $g = $m.Groups
                                 $lv = $g['lv'].Value
                                 $cls = $LevelClass[$lv]
+                                # アプリケーションログ: 「例外が発生しました」を含む行は、レベルにかかわらずエラーとする
+                                if ($isAp -and $cls -ne 'ERROR' -and $line.IndexOf($ApErrorText, $OrdinalCmp) -ge 0) { $cls = 'ERROR' }
                                 if ($null -ne $cls) {
                                     $pActive = $true; $pMax = $MaxContLinesEvent
                                 }
@@ -1989,6 +1996,15 @@ try {
                                 }
                                 $lv = $jm.Groups['lv'].Value.ToUpperInvariant()
                                 $cls = $LevelClass[$lv]
+                                # アプリケーションログ: 「例外が発生しました」を含む行は、レベルにかかわらずエラーとする
+                                if ($isAp -and $cls -ne 'ERROR') {
+                                    $kwHit = ($line.IndexOf($ApErrorText, $OrdinalCmp) -ge 0)
+                                    if (-not $kwHit -and $line.IndexOf('\u', $OrdinalCmp) -ge 0) {
+                                        # 日本語が \uXXXX 形式でエスケープされている場合
+                                        try { $kwHit = ([regex]::Unescape($line).IndexOf($ApErrorText, $OrdinalCmp) -ge 0) } catch { }
+                                    }
+                                    if ($kwHit) { $cls = 'ERROR' }
+                                }
                                 $sqlHint = $ReSqlHint.IsMatch($line)
                                 if ($null -ne $cls -or $sqlHint) {
                                     $time = $null
@@ -2056,6 +2072,8 @@ try {
                             }
                             $cls = $null
                             if ($null -ne $lv) { $cls = $LevelClass[$lv] }
+                            # アプリケーションログ: 「例外が発生しました」を含む行は、レベルにかかわらずエラーとする
+                            if ($isAp -and $cls -ne 'ERROR' -and $line.IndexOf($ApErrorText, $OrdinalCmp) -ge 0) { $cls = 'ERROR' }
 
                             if ($null -ne $cls) {
                                 $pActive = $true; $pMax = $MaxContLinesEvent
@@ -2073,7 +2091,24 @@ try {
                         }
                         else {
                             # 継続行 (スタックトレース、複数行 SQL など)
-                            if ($line.StartsWith('Hibernate:', [System.StringComparison]::Ordinal)) {
+                            if ($isAp -and -not ($pActive -and $pClass -eq 'ERROR') -and $line.IndexOf($ApErrorText, $OrdinalCmp) -ge 0) {
+                                # アプリケーションログ: 継続行に「例外が発生しました」を含む場合もエラーとする
+                                if ($pActive) {
+                                    # 警告 / SQL 抽出のみのエントリの継続行: そのエントリをエラーに変更する
+                                    $pClass = 'ERROR'
+                                    if ($pCont.Count -lt $pMax) { $pCont.Add($line) }
+                                }
+                                else {
+                                    # 集計対象外のレベル (INFO など) のエントリの継続行: この行を先頭とするエラーとして扱う
+                                    $pActive = $true; $pMax = $MaxContLinesEvent
+                                    $pTime = $null
+                                    if ($null -ne $lastM) { $pTime = Get-MatchTime $lastM $baseDate }
+                                    if ($null -eq $pTime) { $pTime = $baseDate }
+                                    $pLevel = ''; $pClass = 'ERROR'; $pLineNo = $lineNo; $pLogger = $null; $pRest = $line
+                                    $pCont.Clear()
+                                }
+                            }
+                            elseif ($line.StartsWith('Hibernate:', [System.StringComparison]::Ordinal)) {
                                 if ($pActive) {
                                     Complete-TextEntry $pTime $pLevel $pClass $pLineNo $pLogger $pRest $pCont
                                 }
@@ -2338,6 +2373,7 @@ try {
         @('対象ファイル数 / 総行数', ('{0:N0} ファイル / {1:N0} 行' -f $files.Count, $totalLines)),
         @('グラフの集計粒度', $bucketText),
         @('ログの文字コード', $encoding.WebName),
+        @('エラー / 警告の判定', ('エラー: レベル ERROR / FATAL / SEVERE / CRITICAL、またはアプリケーションログで「{0}」を含む行 ／ 警告: レベル WARN / WARNING' -f $ApErrorText)),
         @('調査対象から除外', ('mid フォルダー配下の perf フォルダー内のファイル: {0:N0} ファイル' -f $excludedFiles.Count)),
         @('tracelog 抽出条件', $traceCondText)
     )
