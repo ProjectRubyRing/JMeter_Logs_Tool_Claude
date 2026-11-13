@@ -22,6 +22,9 @@
     ファイル名に accesslog を含むアプリケーションログからは、XML で出力されている内容を要素・属性ごとの列に展開し、
     出力日時とともに 1 件 1 行で「accesslog一覧」シートに出力します。
 
+    SQL 文にパラメーター (?) があり、SQL 文のあとにカンマ区切りで実値が出力されている場合は、? を実値に置き換えて
+    そのまま実行できる SQL 文に変換し、「SQL一覧」シートに出力します (例: "... WHERE ID = ?, 100" → "... WHERE ID = '100'")。
+
     ログ形式は、日付・連番などのサフィックスを除いたファイル名ごとに、最初に読み込んだファイルで判定し、
     同じ名前のファイルには以降その形式を適用します。
 
@@ -182,7 +185,12 @@ $MaxContLinesEvent = 20      # エラー/警告 1 件あたり保持する継続
 $MaxContLinesSql = 200       # 複数行 SQL の最大行数
 $MaxCellChars = 32000
 $FormatSampleLines = 300     # ログ形式の判定に使う先頭行数
-$CkptMagic = 'LGCK4'         # 再開用ファイルの形式識別子 (保存内容を変更した場合は値を変えること)
+$CkptMagic = 'LGCK5'         # 再開用ファイルの形式識別子 (保存内容を変更した場合は値を変えること)
+
+# SQL のパラメーター (?) の置換の状態 (0: ? なし / 1: 実値に置換済 / 2: 実値を特定できないため未置換) の表示名
+$SqlBindLabels = @('-', '置換済', '未置換')
+# 型付きの値 (MyBatis 形式: 値(型)) のうち、数値のまま埋め込む型
+$SqlNumericTypes = @{ Integer = 1; Long = 1; Short = 1; Byte = 1; BigDecimal = 1; BigInteger = 1; Double = 1; Float = 1 }
 
 # アプリケーションログでは、レベルにかかわらず、この文字列を含む行もエラーとして扱う (大文字・小文字を区別する)
 $ApErrorText = '例外が発生しました'
@@ -276,11 +284,54 @@ $ReSqlGeneric = New-Object regex((
 # 汎用検出した SELECT 文の妥当性確認 (英文中の "select ... from ..." を除外する)
 $ReSqlSelectList = New-Object regex('\Gselect\s+(?:distinct\s+|all\s+)?(?<list>.+?)\sfrom\s', $roIS)
 $ReSqlListOk = New-Object regex('[*,.()?:"`'']|\bas\s', $roIC)
-$ReSqlEnd = New-Object regex('\n\s*(?:at\s+[\w.$]+|Caused by:|\.\.\.\s*\d+\s+more)|\n\s*\n|;\s|;$|\n\s*(?:==>|<==)|\s\{executed in', $roIC)
+$ReSqlEnd = New-Object regex('\n\s*(?:at\s+[\w.$]+|Caused by:|\.\.\.\s*\d+\s+more)|\n\s*\n|;\s|;$|\n\s*(?:==>|<==|###)|\s\{executed in', $roIC)
 $ReSqlType = New-Object regex('^(?:/\*.*?\*/\s*)?\{?\s*(?:\?\s*=\s*)?(?<t>[A-Za-z]+)', $roIS)
 $ReSqlNormStr = New-Object regex("'(?:[^']|'')*'", $roC)
 $ReSqlNormNum = New-Object regex('\b\d+(?:\.\d+)?\b', $roC)
 $ReSqlNormIn  = New-Object regex('\(\s*\?(?:\s*,\s*\?)+\s*\)', $roC)
+
+# SQL のパラメーター (?) の実値への置き換え
+# 字句: 文字列リテラル / 引用符で囲んだ識別子 / コメント (これらの中の ? はプレースホルダーではない) / プレースホルダー (JPQL の ?1 は除く)
+$ReSqlLex = New-Object regex((
+        "'(?:[^']|'')*(?:'|\z)" +
+        '|"[^"]*(?:"|\z)' +
+        '|`[^`]*(?:`|\z)' +
+        '|/\*[\s\S]*?(?:\*/|\z)' +
+        '|--[^\r\n]*' +
+        '|\?(?![0-9])'), $roC)
+$ReSqlOpen  = New-Object regex('[(\[{]', $roC)
+$ReSqlClose = New-Object regex('[)\]}]', $roC)
+# 実値を SQL 文のあとに続けて出力しない SQL の出力 (MyBatis の ==> Preparing:、Hibernate の SQL ログ (Hibernate: / org.hibernate.SQL)、
+# log4jdbc の jdbc.sqlonly / jdbc.sqltiming、jboss.jdbc.spy、MyBatis の例外メッセージ (### SQL:))。ロガー名とメッセージの両方に使う
+$ReSqlNoInline = New-Object regex((
+        '==>\s*Preparing:|(?-i:Hibernate:)|(?-i:(?:org|o)\.(?:hibernate|h)\.SQL)(?:_SLOW)?(?![\w.])' +
+        '|(?<![\w.])jdbc\.sql(?:only|timing)|jboss\.jdbc\.spy|###\s*SQL\s*:'), $roIC)
+# 実値の前に付く見出し (params: / params= / bind => / パラメータ： など)
+$sqlBindLabel = '(?<![\w$#.])(?:(?:bind[ _-]?(?:param(?:eter)?s?|values?|variables?|vars?)|binds?|param(?:eter)?s?|args?|arguments?|values?)[ \t]*(?:=>|[:=])' +
+    '|(?:バインド(?:値|変数|パラメー?ター?)?|パラメー?ター?|引数|値)[ \t]*(?:=>|[:=：＝]))'
+$ReSqlBindLabel = New-Object regex($sqlBindLabel, $roIC)
+# 括弧で囲まれた SQL 文の閉じ括弧のあとに続く、実値の並びの始まり (", 値" / ", params=[値]" / "params=[値]")
+$ReSqlBindTailHead = New-Object regex(('^[ \t]*(?:,[ \t]*(?:' + $sqlBindLabel + '[ \t]*)?|' + $sqlBindLabel + '[ \t]*)'), $roIC)
+# SQL 文の終わりとして不自然な末尾 (演算子・キーワードで終わっている)
+$ReSqlIncomplete = New-Object regex((
+        '(?:[=<>!+\-,(.|]|(?<!/)\*|(?<!\*)/|\b(?:AND|OR|NOT|WHERE|FROM|SELECT|SET|BY|ON|JOIN|IN|IS|LIKE|BETWEEN|VALUES|INTO|UPDATE|AS|WHEN|THEN|ELSE|CASE|' +
+        'HAVING|UNION|DISTINCT|ESCAPE|EXISTS|CALL|WITH|USING|TOP|LIMIT|OFFSET|FETCH|ALL|ANY|SOME|MERGE|INSERT|DELETE|TABLE))\s*\z'), $roIC)
+# 最後のプレースホルダーのあとが「, 値」だけになっていないか (区切りのカンマを含む値で区切り位置を誤っていないか) の判定用
+$ReSqlLeadComma = New-Object regex('^\s*,', $roC)
+$ReSqlStructure = New-Object regex((
+        '[()=<>|]|\b(?:FROM|WHERE|AND|OR|ORDER|GROUP|BY|HAVING|UNION|INTERSECT|EXCEPT|MINUS|JOIN|ON|SET|VALUES|SELECT|LIMIT|OFFSET|FETCH|FOR|RETURNING|INTO|' +
+        'WHEN|THEN|ELSE|END|AS|IN|IS|NOT|LIKE|BETWEEN|ESCAPE|CONNECT|START|WITH|ROWS|ONLY|NULL|CASE|ASC|DESC|NULLS|USING|DEFAULT|SYSDATE|SYSTIMESTAMP|' +
+        'CURRENT_DATE|CURRENT_TIMESTAMP)\b'), $roIC)
+# 整数を数値のまま埋め込むプレースホルダーの直前 (LIMIT ? / LIMIT ?, ? / OFFSET ? / TOP (?) / FETCH FIRST ? / ROWNUM <= ?)
+$ReSqlNumContext = New-Object regex('(?:\b(?:LIMIT|OFFSET|TOP|FIRST|NEXT)|\bROWNUM\s*<=?|\bLIMIT\s+[^\s,]+\s*,)\s*\(?\s*\z', $roIC)
+# 型付きの値 (MyBatis 形式: 値(型))
+$ReSqlBindTyped = New-Object regex((
+        '^(?<v>[\s\S]*?)\((?<t>String|Integer|Long|Short|Byte|BigDecimal|BigInteger|Double|Float|Boolean|Character|Timestamp|Date|Time|' +
+        'LocalDate|LocalDateTime|LocalTime|OffsetDateTime|ZonedDateTime|Instant|UUID|Object|byte\[\])\)\z'), $roC)
+$ReSqlQuoted  = New-Object regex("^'(?:[^']|'')*'\z", $roC)
+$ReSqlInteger = New-Object regex('^[0-9]+\z', $roC)
+$ReSqlNumber  = New-Object regex('^[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?\z', $roC)
+$SqlBracketChars = [char[]]'[]'
 
 $ReXmlInvalid = New-Object regex('[\x00-\x08\x0B\x0C\x0E-\x1F\uFFFE\uFFFF]', $roC)
 $ReFileDate   = New-Object regex('(?<!\d)(?<y>20\d{2})[-_.]?(?<m>0[1-9]|1[0-2])[-_.]?(?<d>0[1-9]|[12]\d|3[01])(?!\d)', $roC)
@@ -721,9 +772,286 @@ function Get-BalancedCut {
     return $Text
 }
 
+function Find-SqlBracket {
+    # Text の Index にある [ に対応する ] の位置、または ] に対応する [ の位置を返す (見つからない場合は -1)
+    param([string]$Text, [int]$Index)
+    $forward = ($Text[$Index] -eq '[')
+    $depth = 0
+    $i = $Index
+    while ($i -ge 0 -and $i -lt $Text.Length) {
+        if ($forward) { $i = $Text.IndexOfAny($script:SqlBracketChars, $i) }
+        else { $i = $Text.LastIndexOfAny($script:SqlBracketChars, $i) }
+        if ($i -lt 0) { return -1 }
+        if ($Text[$i] -eq '[') { $depth++ } else { $depth-- }
+        if ($depth -eq 0) { return $i }
+        if ($forward) { $i++ } else { $i-- }
+    }
+    return -1
+}
+
+function Get-SqlBindTokens {
+    # Text の Lo～Hi の範囲を末尾から順にカンマで区切り、値を取り出す (最大 Max 個)。
+    # 単一引用符で囲まれた値 ('a,b' など) は、中のカンマでは区切らない。
+    # 戻り値: @(区切りのカンマの位置, 値) の List (末尾の値から順)。範囲の先頭の値の区切りの位置は Lo - 1
+    param([string]$Text, [int]$Lo, [int]$Hi, [int]$Max)
+    $list = New-Object System.Collections.Generic.List[object]
+    $quote = [char]39
+    $end = $Hi
+    while ($list.Count -lt $Max) {
+        $e = $end
+        while ($e -gt $Lo -and [char]::IsWhiteSpace($Text[$e - 1])) { $e-- }
+        $vs = -1
+        $sep = $Lo - 1
+        if ($e -gt ($Lo + 1) -and $Text[$e - 1] -eq $quote) {
+            # 単一引用符で囲まれた値: 対応する開きの引用符を探す ('' は引用符を重ねたもの)
+            $q = $e - 2
+            while ($q -ge $Lo) {
+                $q = $Text.LastIndexOf($quote, $q, $q - $Lo + 1)
+                if ($q -lt 0) { break }
+                if ($q -gt $Lo -and $Text[$q - 1] -eq $quote) { $q -= 2 } else { break }
+            }
+            if ($q -ge $Lo) {
+                $p = $q
+                while ($p -gt $Lo -and [char]::IsWhiteSpace($Text[$p - 1])) { $p-- }
+                if ($p -eq $Lo) { $vs = $q }
+                elseif ($Text[$p - 1] -eq ',') { $vs = $q; $sep = $p - 1 }
+            }
+        }
+        if ($vs -lt 0) {
+            if ($end -gt $Lo) { $sep = $Text.LastIndexOf([char]',', $end - 1, $end - $Lo) }
+            if ($sep -lt $Lo) { $sep = $Lo - 1 }
+            $vs = $sep + 1
+        }
+        $list.Add(@($sep, $Text.Substring($vs, $e - $vs)))
+        if ($sep -lt $Lo) { break }
+        $end = $sep
+    }
+    return , $list
+}
+
+function Split-SqlBindList {
+    # 実値の並び ("値, 値" または "[値, 値]") を値ごとに分割する (並びとみなせない場合は $null)
+    param([string]$Text)
+    $t = $Text.Trim()
+    if ($t.Length -gt 0 -and $t[0] -eq '[') {
+        $c = Find-SqlBracket $t 0
+        if ($c -lt 0) { return $null }
+        $t = $t.Substring(1, $c - 1).Trim()
+    }
+    elseif ($t.IndexOf([char]10) -ge 0) {
+        return $null        # 括弧で囲まれていない並びは 1 行に限る
+    }
+    $result = New-Object System.Collections.Generic.List[string]
+    if ($t.Length -gt 0) {
+        $toks = Get-SqlBindTokens $t 0 $t.Length ([int]::MaxValue)
+        for ($i = $toks.Count - 1; $i -ge 0; $i--) { $result.Add([string]$toks[$i][1]) }
+    }
+    return , $result
+}
+
+function Test-SqlBindBoundary {
+    # Text の Pos より前を SQL 文、後ろを Count 個の実値とみなせるかを判定する
+    # Lex: Text の字句 ($ReSqlLex の一致結果)、Ph: プレースホルダーの位置 (昇順)
+    param([string]$Text, $Lex, $Ph, [int]$Pos, [int]$Count)
+
+    # Pos より前のプレースホルダーの個数が、実値の個数と一致する
+    $n = 0
+    $last = -1
+    foreach ($i in $Ph) {
+        if ($i -ge $Pos) { break }
+        $n++
+        $last = $i
+    }
+    if ($n -eq 0 -or $n -ne $Count) { return $false }
+
+    # 文字列リテラル・コメントの途中で区切っておらず、括弧の対応がとれている
+    $sb = New-Object System.Text.StringBuilder
+    $at = 0
+    foreach ($x in $Lex) {
+        $xi = $x.Index
+        if ($xi -ge $Pos) { break }
+        if ($x.Length -eq 1 -and $Text[$xi] -eq '?') { continue }
+        if (($xi + $x.Length) -gt $Pos) { return $false }
+        [void]$sb.Append($Text, $at, $xi - $at)
+        $at = $xi + $x.Length
+    }
+    [void]$sb.Append($Text, $at, $Pos - $at)
+    $plain = $sb.ToString()
+    if ($script:ReSqlOpen.Matches($plain).Count -ne $script:ReSqlClose.Matches($plain).Count) { return $false }
+
+    # SQL 文が演算子・キーワードで終わっていない
+    $sqlText = $Text.Substring(0, $Pos).TrimEnd()
+    if ($sqlText.Length -eq 0) { return $false }
+    if ($sqlText.Length -gt 40) { $sqlText = $sqlText.Substring($sqlText.Length - 40) }
+    if ($script:ReSqlIncomplete.IsMatch($sqlText)) { return $false }
+
+    # 最後のプレースホルダーのあとが「, 値」だけになっていない (区切りのカンマを含む値で、区切り位置を誤っていない)
+    $after = $Text.Substring($last + 1, $Pos - $last - 1)
+    if ($script:ReSqlLeadComma.IsMatch($after) -and -not $script:ReSqlStructure.IsMatch($after)) { return $false }
+    return $true
+}
+
+function ConvertTo-SqlLiteral {
+    # パラメーターの実値 1 つを、SQL 文に埋め込むリテラルに変換する。Before: プレースホルダーの直前の SQL 文
+    #   - 型の分からない値は、数値も含めて文字列リテラル ('...') にする
+    #     (数値の列にも暗黙の型変換で一致し、文字列の列では索引を使った検索になるため、そのまま実行でき実行計画も変わらない)
+    #   - null は NULL、すでに '...' で囲まれた値はそのまま、"..." で囲まれた値は引用符を除いた文字列
+    #   - LIMIT / OFFSET / TOP / FETCH FIRST / ROWNUM の直後の整数は数値のまま
+    #   - MyBatis 形式の型付きの値 (例: 1(Integer)、abc(String)) は、数値型・Boolean はそのまま、それ以外は文字列リテラル
+    param([string]$Value, [string]$Before)
+    $v = $Value.Trim()
+    $type = ''
+    if ($v.EndsWith(')', $script:OrdinalCmp)) {
+        $tm = $script:ReSqlBindTyped.Match($v)
+        if ($tm.Success) {
+            $v = $tm.Groups['v'].Value
+            $type = $tm.Groups['t'].Value
+        }
+    }
+    if ($type.Length -eq 0) {
+        if ($v -eq 'null') { return 'NULL' }
+        if ($v.Length -gt 0 -and $v[0] -eq "'" -and $script:ReSqlQuoted.IsMatch($v)) { return $v }
+        if ($v.Length -ge 2 -and $v[0] -eq '"' -and $v[$v.Length - 1] -eq '"') { $v = $v.Substring(1, $v.Length - 2) }
+        elseif ($script:ReSqlInteger.IsMatch($v) -and $script:ReSqlNumContext.IsMatch($Before)) { return $v }
+    }
+    elseif ($script:SqlNumericTypes.ContainsKey($type)) {
+        if ($script:ReSqlNumber.IsMatch($v)) { return $v }
+    }
+    elseif ($type -eq 'Boolean' -and ($v -eq 'true' -or $v -eq 'false')) {
+        return $v.ToLowerInvariant()
+    }
+    return "'" + $v.Replace("'", "''") + "'"
+}
+
+function Merge-SqlBindValue {
+    # SQL 文のパラメーター (?) を、SQL 文のあとにカンマ区切りで出力されている実値に置き換え、そのまま実行できる SQL 文にする。
+    #   Text  : SQL 文と、そのあとに続く実値
+    #   Tail  : SQL 文が括弧で囲まれていた場合の、閉じ括弧より後ろ (同じ行のみ)。括弧で囲まれていない場合は $null
+    #   Inline: SQL 文のあとに実値が続く出力か ($false の場合はプレースホルダーの有無だけを判定する)
+    # 実値の並びとして扱う形式:
+    #   SQL, 値, 値 / SQL, [値, 値] / SQL [値, 値] / SQL, params: 値, 値 / SQL params=[値, 値] (見出しは $ReSqlBindLabel) /
+    #   [SQL], 値, 値 / sql=[SQL], params=[値, 値]
+    # 戻り値: @(状態, 実値を埋め込んだ SQL 文, 埋め込む前の SQL 文)。状態は 0: プレースホルダーなし / 1: 置換済 / 2: 未置換
+    param([string]$Text, $Tail, [bool]$Inline)
+
+    $lex = $script:ReSqlLex.Matches($Text)
+    $ph = New-Object System.Collections.Generic.List[int]
+    foreach ($x in $lex) {
+        if ($x.Length -eq 1 -and $Text[$x.Index] -eq '?') { $ph.Add($x.Index) }
+    }
+    if ($ph.Count -eq 0) { return , @(0, $null, $null) }
+    if (-not $Inline) { return , @(2, $null, $null) }
+
+    $values = $null
+    $sqlEnd = $Text.Length       # SQL 文の終わり (この位置より後ろが実値)
+    if ($null -ne $Tail) {
+        # 括弧で囲まれた SQL 文: 閉じ括弧のあとの「, 値, 値」「, params=[値, 値]」
+        $hm = $script:ReSqlBindTailHead.Match($Tail)
+        if ($hm.Success) {
+            $list = Split-SqlBindList $Tail.Substring($hm.Length)
+            if ($null -ne $list -and (Test-SqlBindBoundary $Text $lex $ph $sqlEnd $list.Count)) { $values = $list }
+        }
+    }
+    else {
+        # (1) 見出し (params= など) のあとの実値 (後ろの見出しから順に試す)
+        $labels = $script:ReSqlBindLabel.Matches($Text)
+        for ($i = $labels.Count - 1; $i -ge 0 -and $null -eq $values; $i--) {
+            $lm = $labels[$i]
+            $list = Split-SqlBindList $Text.Substring($lm.Index + $lm.Length)
+            if ($null -eq $list) { continue }
+            $p = $lm.Index
+            while ($p -gt 0 -and ([char]::IsWhiteSpace($Text[$p - 1]) -or ',/|'.IndexOf($Text[$p - 1]) -ge 0)) { $p-- }
+            if (Test-SqlBindBoundary $Text $lex $ph $p $list.Count) {
+                $values = $list
+                $sqlEnd = $p
+            }
+        }
+
+        # (2) 末尾の [値, 値]
+        if ($null -eq $values) {
+            $e = $Text.Length
+            while ($e -gt 0 -and [char]::IsWhiteSpace($Text[$e - 1])) { $e-- }
+            if ($e -gt 0 -and $Text[$e - 1] -eq ']') {
+                $o = Find-SqlBracket $Text ($e - 1)
+                if ($o -gt 0) {
+                    $p = $o
+                    while ($p -gt 0 -and [char]::IsWhiteSpace($Text[$p - 1])) { $p-- }
+                    $sepOk = ($p -lt $o)
+                    if ($p -gt 0 -and $Text[$p - 1] -eq ',') {
+                        $sepOk = $true
+                        $p--
+                        while ($p -gt 0 -and [char]::IsWhiteSpace($Text[$p - 1])) { $p-- }
+                    }
+                    if ($sepOk) {
+                        $list = Split-SqlBindList $Text.Substring($o, $e - $o)
+                        if ($null -ne $list -and (Test-SqlBindBoundary $Text $lex $ph $p $list.Count)) {
+                            $values = $list
+                            $sqlEnd = $p
+                        }
+                    }
+                }
+            }
+        }
+
+        # (3) 末尾のカンマ区切りの実値。末尾から値を 1 つずつ増やし、区切りより前のプレースホルダーの個数と値の個数が一致する位置で区切る
+        if ($null -eq $values) {
+            $toks = Get-SqlBindTokens $Text 0 $Text.Length ($ph.Count + 1)
+            $n = $ph.Count
+            for ($m = 1; $m -le $toks.Count; $m++) {
+                $sep = [int]$toks[$m - 1][0]
+                if ($sep -lt 0) { break }
+                while ($n -gt 0 -and $ph[$n - 1] -gt $sep) { $n-- }
+                if ($n -lt $m) { break }
+                if ($n -eq $m) {
+                    # 実値は、SQL 文の最後に続けて 1 行で出力されているものに限る
+                    if ($Text.IndexOf([char]10, $sep) -lt 0 -and (Test-SqlBindBoundary $Text $lex $ph $sep $m)) {
+                        $values = New-Object string[] $m
+                        for ($j = 0; $j -lt $m; $j++) { $values[$j] = [string]$toks[$m - 1 - $j][1] }
+                        $sqlEnd = $sep
+                    }
+                    break
+                }
+            }
+        }
+    }
+    if ($null -eq $values) { return , @(2, $null, $null) }
+
+    # 実値を埋め込んだ SQL 文を組み立てる (文字列リテラル内の空白・改行はそのまま、それ以外の連続する空白・改行は 1 つの空白にする)
+    $sb = New-Object System.Text.StringBuilder
+    $at = 0
+    $k = 0
+    foreach ($x in $lex) {
+        $xi = $x.Index
+        if ($xi -ge $sqlEnd) { break }
+        if ($xi -gt $at) { [void]$sb.Append($script:ReWs.Replace($Text.Substring($at, $xi - $at), ' ')) }
+        $c = $Text[$xi]
+        if ($x.Length -eq 1 -and $c -eq '?') {
+            $c0 = [Math]::Max(0, $xi - 40)
+            [void]$sb.Append((ConvertTo-SqlLiteral $values[$k] $Text.Substring($c0, $xi - $c0)))
+            $k++
+        }
+        elseif ($c -eq '-') {
+            # 行コメントは、1 行にまとめても後ろの SQL を打ち消さないようブロックコメントにする
+            [void]$sb.Append('/*').Append($script:ReWs.Replace($x.Value.Substring(2).Replace('*/', '* /'), ' ')).Append(' */')
+        }
+        elseif ($c -eq '/') {
+            [void]$sb.Append($script:ReWs.Replace($x.Value, ' '))
+        }
+        else {
+            [void]$sb.Append($x.Value)
+        }
+        $at = $xi + $x.Length
+    }
+    if ($at -lt $sqlEnd) { [void]$sb.Append($script:ReWs.Replace($Text.Substring($at, $sqlEnd - $at), ' ')) }
+    return , @(1, $sb.ToString(), $script:ReWs.Replace($Text.Substring(0, $sqlEnd), ' '))
+}
+
 function Get-SqlFromText {
     # ログ 1 エントリ分のテキストから SQL 文を抽出する (見つからない場合は $null)
-    param([string]$Text)
+    # SQL 文にパラメーター (?) があり、SQL 文のあとにカンマ区切りで実値が出力されている場合は、実値を埋め込んでそのまま実行できる形にする
+    #   Logger: ロガー名 (実値を SQL 文のあとに続けて出力しないロガーかの判定に使う)
+    # 戻り値: @(SQL 文, 実値を埋め込む前の SQL 文 (集計用。埋め込まなかった場合は空文字), パラメーターの置換の状態 (0: ? なし / 1: 置換済 / 2: 未置換))
+    param([string]$Text, [string]$Logger)
     $start = -1
     $m = $script:ReSqlMarker.Match($Text)
     while ($m.Success -and $start -lt 0) {
@@ -747,22 +1075,58 @@ function Get-SqlFromText {
         }
         if ($start -lt 0) { return $null }
     }
+    # MyBatis の Preparing、Hibernate の SQL ログなどは実値を別の行に出力するため、SQL 文のあとに続く値を実値とみなさない
+    $inline = -not $script:ReSqlNoInline.IsMatch($Logger)
+    if ($inline -and $start -gt 0 -and $script:ReSqlNoInline.Match($Text, 0, $start).Success) { $inline = $false }
+
     $sql = $Text.Substring($start)
+    $tail = $null
     if ($start -gt 0) {
         $prev = $Text[$start - 1]
-        if ($prev -eq '[') { $sql = Get-BalancedCut $sql '[' ']' }
-        elseif ($prev -eq '(') { $sql = Get-BalancedCut $sql '(' ')' }
+        $cut = $null
+        if ($prev -eq '[') { $cut = Get-BalancedCut $sql '[' ']' }
+        elseif ($prev -eq '(') { $cut = Get-BalancedCut $sql '(' ')' }
+        if ($null -ne $cut) {
+            if ($cut.Length -lt $sql.Length) {
+                # 閉じ括弧より後ろ (同じ行のみ): "[SQL], 値, 値" の形式の実値
+                $tail = $sql.Substring($cut.Length + 1)
+                $nl = $tail.IndexOf([char]10)
+                if ($nl -ge 0) { $tail = $tail.Substring(0, $nl) }
+            }
+            $sql = $cut
+        }
     }
     $e = $script:ReSqlEnd.Match($sql)
     if ($e.Success) { $sql = $sql.Substring(0, $e.Index) }
-    $sql = $script:ReWs.Replace($sql, ' ').Trim().TrimEnd(';')
+
+    $template = ''
+    $state = 0
+    if ($sql.IndexOf([char]'?') -ge 0) {
+        try {
+            $mv = Merge-SqlBindValue $sql $tail $inline
+            $state = [int]$mv[0]
+            if ($state -eq 1) {
+                $sql = [string]$mv[1]
+                $template = ([string]$mv[2]).Trim().TrimEnd(';')
+            }
+        }
+        catch {
+            # 想定外の形式で置き換えに失敗した場合も、ログの解析は続ける (置き換えずに出力する)
+            $state = 2
+        }
+    }
+    if ($state -ne 1) { $sql = $script:ReWs.Replace($sql, ' ') }
+    $sql = $sql.Trim().TrimEnd(';')
     if ($sql.Length -lt 10) { return $null }
     if ($sql.Length -gt 8000) { $sql = $sql.Substring(0, 8000) + ' …(省略)' }
-    return $sql
+    if ($template.Length -gt 8000) { $template = $template.Substring(0, 8000) + ' …(省略)' }
+    return , @($sql, $template, $state)
 }
 
 function Add-SqlRecord {
-    param($File, [datetime]$Time, [int]$LineNo, [string]$Sql)
+    # Template: パラメーター (?) を実値に置き換える前の SQL 文 (置き換えていない場合は空文字)
+    # Bind: パラメーターの置換の状態 (0: ? なし / 1: 置換済 / 2: 未置換)
+    param($File, [datetime]$Time, [int]$LineNo, [string]$Sql, [string]$Template, [int]$Bind)
 
     $type = ''
     $tm = $script:ReSqlType.Match($Sql)
@@ -770,15 +1134,19 @@ function Add-SqlRecord {
 
     $File.Sql++
     $script:SqlTotal++
+    $script:SqlBindCounts[$Bind]++
     $scopeKey = $File.Container + '|' + $File.Service
     $script:SqlCounts[$scopeKey] = [int]$script:SqlCounts[$scopeKey] + 1
 
     if ($script:SqlRows.Count -lt $script:MaxSqlRows) {
-        $script:SqlRows.Add(@($Time, $script:KindLabel[$File.Kind], $File.Container, $File.Service, $File.Task, $File.RelPath, $LineNo, $type, $Sql))
+        $script:SqlRows.Add(@($Time, $script:KindLabel[$File.Kind], $File.Container, $File.Service, $File.Task, $File.RelPath, $LineNo, $type, $Sql, $script:SqlBindLabels[$Bind]))
     }
 
     # 集計用: リテラルをプレースホルダーに置き換えて同一 SQL をまとめる
-    $norm = $script:ReSqlNormStr.Replace($Sql, '?')
+    # (パラメーターを実値に置き換えた SQL 文は、置き換える前の SQL 文でまとめる)
+    $norm = $Sql
+    if ($Template.Length -gt 0) { $norm = $Template }
+    $norm = $script:ReSqlNormStr.Replace($norm, '?')
     $norm = $script:ReSqlNormNum.Replace($norm, '?')
     $norm = $script:ReSqlNormIn.Replace($norm, '(?, ...)')
     $grp = $null
@@ -909,7 +1277,7 @@ function Complete-TextEntry {
         # SQL 抽出のみが目的のエントリ (INFO / DEBUG など)
         $full = $Rest
         if ($Cont.Count -gt 0) { $full = $Rest + "`n" + [string]::Join("`n", $Cont.ToArray()) }
-        $sql = Get-SqlFromText $full
+        $sql = Get-SqlFromText $full ([string]$Logger)
         if ($null -ne $sql) { Write-SqlRecord $Time $LineNo $sql }
         return
     }
@@ -947,7 +1315,7 @@ function Complete-TextEntry {
     $full = $msg
     if ($contText.Length -gt 0) { $full = $msg + "`n" + $contText }
     if ($script:ReSqlHint.IsMatch($full)) {
-        $sql = Get-SqlFromText $full
+        $sql = Get-SqlFromText $full $logger
         if ($null -ne $sql) { Write-SqlRecord $Time $LineNo $sql }
     }
 }
@@ -1133,8 +1501,8 @@ function Test-LogFormat {
 # 1 ログファイルの解析結果を 1 ファイルに保存する。.tmp に書き出し、最後まで解析できた時点で .ckpt に改名するため、
 # .ckpt が存在するファイルは解析済みとみなせる。集計は常にこのファイルを読み戻して行う (再開時も同じ結果になる)。
 #   ヘッダー: 識別子, zip 内パス, サイズ, 解析対象か, 形式ID, 形式の判定方法
-#   レコード: 1 = エラー/警告, 2 = SQL, 3 = 検索一致行, 4 = tracelog 抽出行, 5 = accesslog (XML を展開した 1 件),
-#             9 = 終端 (行数, 開始時刻, 終了時刻, 備考)
+#   レコード: 1 = エラー/警告, 2 = SQL (SQL 文, 実値を埋め込む前の SQL 文, パラメーターの置換の状態), 3 = 検索一致行,
+#             4 = tracelog 抽出行, 5 = accesslog (XML を展開した 1 件), 9 = 終端 (行数, 開始時刻, 終了時刻, 備考)
 
 function Open-CheckpointWriter {
     param([string]$Path, $File, [string]$FormatId, [string]$FormatBy)
@@ -1208,12 +1576,15 @@ function Write-EventRecord {
 }
 
 function Write-SqlRecord {
-    param([datetime]$Time, [int]$LineNo, [string]$Sql)
+    # Sql: Get-SqlFromText の戻り値 @(SQL 文, 実値を埋め込む前の SQL 文, パラメーターの置換の状態)
+    param([datetime]$Time, [int]$LineNo, $Sql)
     $w = $script:Ckpt
     $w.Write([byte]2)
     $w.Write([long]$Time.Ticks)
     $w.Write([int]$LineNo)
-    $w.Write([string]$Sql)
+    $w.Write([string]$Sql[0])
+    $w.Write([string]$Sql[1])
+    $w.Write([byte]$Sql[2])
     $script:CkSql++
 }
 
@@ -1490,7 +1861,9 @@ function Read-Checkpoint {
                 $ticks = $br.ReadInt64()
                 $ln = $br.ReadInt32()
                 $sql = $br.ReadString()
-                Add-SqlRecord $File ([datetime]::new($ticks)) $ln $sql
+                $tpl = $br.ReadString()
+                $bind = $br.ReadByte()
+                Add-SqlRecord $File ([datetime]::new($ticks)) $ln $sql $tpl $bind
             }
             elseif ($tag -eq 3) {
                 $ticks = $br.ReadInt64()
@@ -2338,10 +2711,10 @@ try {
                                     $jmsg = ''
                                     $x = $ReJsonMsg.Match($line)
                                     if ($x.Success) { $jmsg = [regex]::Unescape($x.Groups['v'].Value) }
+                                    $jlogger = ''
+                                    $x = $ReJsonLogger.Match($line)
+                                    if ($x.Success) { $jlogger = $x.Groups['v'].Value }
                                     if ($null -ne $cls) {
-                                        $jlogger = ''
-                                        $x = $ReJsonLogger.Match($line)
-                                        if ($x.Success) { $jlogger = $x.Groups['v'].Value }
                                         $jstack = ''
                                         $x = $ReJsonStack.Match($line)
                                         if ($x.Success) { $jstack = [regex]::Unescape($x.Groups['v'].Value).Replace("`r", '') }
@@ -2354,7 +2727,7 @@ try {
                                         Write-EventRecord $time $lv $cls $lineNo $jlogger $jhead $jstack
                                     }
                                     if ($sqlHint) {
-                                        $sql = Get-SqlFromText $jmsg
+                                        $sql = Get-SqlFromText $jmsg $jlogger
                                         if ($null -ne $sql) { Write-SqlRecord $time $lineNo $sql }
                                     }
                                 }
@@ -2543,6 +2916,7 @@ $script:SqlRows = New-Object 'System.Collections.Generic.List[object[]]'
 $script:SqlGroups = New-Object 'System.Collections.Generic.Dictionary[string,object]' ([System.StringComparer]::OrdinalIgnoreCase)
 $script:SqlCounts = @{}
 $script:SqlTotal = 0
+$script:SqlBindCounts = New-Object int[] 3      # パラメーター (?) の置換の状態ごとの件数 (0: ? なし / 1: 置換済 / 2: 未置換)
 $script:SearchRows = New-Object 'System.Collections.Generic.List[object[]]'
 $script:SearchCounts = New-Object int[] ([Math]::Max(1, $nSearch))
 $script:SearchTotal = 0
@@ -2713,6 +3087,7 @@ try {
         @('ログの文字コード', $encoding.WebName),
         @('エラー / 警告の判定', ('エラー: レベル ERROR / FATAL / SEVERE / CRITICAL、またはアプリケーションログで「{0}」を含む行 ／ 警告: レベル WARN / WARNING' -f $ApErrorText)),
         @('調査対象から除外', ('mid フォルダー配下の perf フォルダー内のファイル: {0:N0} ファイル' -f $excludedFiles.Count)),
+        @('SQL のパラメーター (?)', ('SQL 文のあとにカンマ区切りで出力されている実値を ? に埋め込み、そのまま実行できる SQL 文として SQL一覧シートに出力 (置換済 {0:N0} 件 / 未置換 {1:N0} 件)' -f $script:SqlBindCounts[1], $script:SqlBindCounts[2])),
         @('tracelog 抽出条件', $traceCondText),
         @('accesslog 一覧', $accessCondText)
     )
@@ -2830,7 +3205,7 @@ try {
         @('AP_エラー一覧 / AP_警告一覧', 'アプリケーションログ: 発生 1 件ごとの時刻・内容・考えられる原因 (時刻順)'),
         @('MW_エラー分析 / MW_警告分析', 'ミドルウェア(JBoss EAP)ログ: 同種メッセージごとの件数・発生時刻・考えられる原因・推奨対応'),
         @('MW_エラー一覧 / MW_警告一覧', 'ミドルウェア(JBoss EAP)ログ: 発生 1 件ごとの時刻・内容・考えられる原因 (時刻順)'),
-        @('SQL一覧 / SQL集計', 'ログに出力された SQL クエリの一覧 (出力時刻・ファイル・行番号) と、同一 SQL ごとの集計')
+        @('SQL一覧 / SQL集計', 'ログに出力された SQL クエリの一覧 (パラメーター ? を実値に置き換えた、そのまま実行できる形式。出力時刻・ファイル・行番号) と、同一 SQL ごとの集計')
     )
     $sheetGuide += , @($TraceSheetName, ('ファイル名に {0} を含むログから抽出した、{1} を含み、かつ {2} を含む行の一覧 (出力日時・ファイル・行番号)' -f $TraceFileWord, $TraceRequired, ($TraceKeywords -join ' / ')))
     $sheetGuide += , @($AccessSheetName, ('ファイル名に {0} を含むアプリケーションログの XML を、要素・属性ごとの列に展開した一覧 (出力日時・ファイル・行番号。1 件 1 行)' -f $AccessFileWord))
@@ -3015,15 +3390,17 @@ try {
         @{ H = 'ログファイル'; W = 52; S = $S_TEXT; I = 5 },
         @{ H = '行番号'; W = 9; S = $S_INT; I = 6 },
         @{ H = 'SQL 種別'; W = 10; S = $S_CENTER; I = 7 },
-        @{ H = 'SQL クエリ'; W = 150; S = $S_WRAP; I = 8 }
+        @{ H = ('パラメーター' + "`n" + '(?) の置換'); W = 13; S = $S_CENTER; I = 9 },
+        @{ H = 'SQL クエリ (パラメーター ? を実値に置き換えた、そのまま実行できる形式)'; W = 150; S = $S_WRAP; I = 8 }
     )
+    $bindNote = (' ／ パラメーター (?) の置換: 置換済 {0:N0} 件・未置換 {1:N0} 件' -f $script:SqlBindCounts[1], $script:SqlBindCounts[2])
     $noteAlert = $false
     if ($script:SqlTotal -gt $items.Length) {
-        $note = ('{0} ／ 注意: {1:N0} 件のうち {2:N0} 件のみ出力 (上限 -MaxSqlRows。全件の傾向は SQL集計シートを参照)' -f $scopeNote, $script:SqlTotal, $items.Length)
+        $note = ('{0} ／ 注意: {1:N0} 件のうち {2:N0} 件のみ出力 (上限 -MaxSqlRows。全件の傾向は SQL集計シートを参照)' -f $scopeNote, $script:SqlTotal, $items.Length) + $bindNote
         $noteAlert = $true
     }
     else {
-        $note = ('{0} ／ {1:N0} 件 ／ 出力時刻順 (アプリケーションログ・ミドルウェアログの両方から抽出)' -f $scopeNote, $script:SqlTotal)
+        $note = ('{0} ／ {1:N0} 件 ／ 出力時刻順 (アプリケーションログ・ミドルウェアログの両方から抽出)' -f $scopeNote, $script:SqlTotal) + $bindNote
     }
     Write-TableSheet -Zip $xlsx -Name 'SQL一覧' -Title 'SQL クエリ一覧' -Note $note -NoteIsAlert $noteAlert -Columns $cols -Rows $items
 
@@ -3042,7 +3419,7 @@ try {
         @{ H = '代表ログ (ファイル・行)'; W = 44; S = $S_WRAP; I = 5 },
         @{ H = 'SQL クエリ (リテラル値は ? に置換)'; W = 130; S = $S_WRAP; I = 6 }
     )
-    $note = ('{0} ／ {1:N0} 種類 (延べ {2:N0} 件) ／ 同一 SQL を集約し、出力回数の多い順に表示' -f $scopeNote, $script:SqlGroups.Count, $script:SqlTotal)
+    $note = ('{0} ／ {1:N0} 種類 (延べ {2:N0} 件) ／ 同一 SQL を集約し、出力回数の多い順に表示 (パラメーター ? を実値に置き換えた SQL は、置き換える前の SQL で集約)' -f $scopeNote, $script:SqlGroups.Count, $script:SqlTotal)
     Write-TableSheet -Zip $xlsx -Name 'SQL集計' -Title 'SQL クエリ集計' -Note $note -NoteIsAlert $false -Columns $cols -Rows $rows
 
     # ===== tracelog抽出 =====
@@ -3327,7 +3704,7 @@ Write-Host ('対象            : {0} ／ {1}' -f ($scopeContainers -join ', '), 
 Write-Host ('ログ期間        : {0} ～ {1}' -f $periodFirst.ToString('yyyy/MM/dd HH:mm:ss'), $periodLast.ToString('yyyy/MM/dd HH:mm:ss'))
 Write-Host ('対象ファイル    : {0:N0} ファイル / {1:N0} 行' -f $files.Count, $totalLines)
 Write-Host ('エラー / 警告   : AP エラー {0:N0} 件 / AP 警告 {1:N0} 件 / MW エラー {2:N0} 件 / MW 警告 {3:N0} 件' -f (Get-KindTotal 'AP|ERROR'), (Get-KindTotal 'AP|WARN'), (Get-KindTotal 'MW|ERROR'), (Get-KindTotal 'MW|WARN'))
-Write-Host ('SQL クエリ      : {0:N0} 件 ({1:N0} 種類)' -f $script:SqlTotal, $script:SqlGroups.Count)
+Write-Host ('SQL クエリ      : {0:N0} 件 ({1:N0} 種類) ／ パラメーター (?) の置換: 置換済 {2:N0} 件・未置換 {3:N0} 件' -f $script:SqlTotal, $script:SqlGroups.Count, $script:SqlBindCounts[1], $script:SqlBindCounts[2])
 $traceParts = New-Object System.Collections.Generic.List[string]
 for ($i = 0; $i -lt $TraceKeywords.Length; $i++) { $traceParts.Add(('{0} {1:N0} 行' -f $TraceKeywords[$i], $script:TraceCounts[$i])) }
 Write-Host ('tracelog 抽出   : {0:N0} 行 ({1}) ／ 対象 {2:N0} ファイル' -f $script:TraceTotal, ($traceParts.ToArray() -join ' / '), $traceFiles.Length)
