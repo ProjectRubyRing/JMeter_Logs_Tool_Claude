@@ -64,6 +64,11 @@
     1 時間 / 3 時間 / 6 時間 以外の集計単位(分)を使う場合に指定します (1～1440)。
     指定した単位をグラフの切り替えの選択肢に加え、初期表示の単位にします (-BucketHours より優先)。
 
+.PARAMETER PeriodDays
+    グラフの表示期間(日)。3 / 7 / 14 で直近の日数 (ログの最終日を含む日数)、0 (既定値) ですべての期間。
+    出力した Excel の「グラフ」シートでは、プルダウンで 直近 3 日間 / 直近 7 日間 / 直近 14 日間 / すべて を切り替えられます。
+    指定した期間がグラフの初期表示になります。
+
 .PARAMETER MaxDetailRows
     エラー一覧／警告一覧の各シートに出力する最大行数 (既定値 50000)。
     超過分は一覧からは省略されますが、分析シート・グラフ・件数には全件が反映されます。
@@ -110,6 +115,10 @@
 .EXAMPLE
     .\Invoke-LogAnalysis.ps1 -Container back -Service sf-api -BucketMinutes 10
     グラフの集計単位の選択肢に 10 分を加え、初期表示を 10 分単位にして出力します。
+
+.EXAMPLE
+    .\Invoke-LogAnalysis.ps1 -BucketHours 1 -PeriodDays 3
+    グラフの初期表示を、直近 3 日間・1 時間単位にして出力します。
 #>
 [CmdletBinding()]
 param(
@@ -133,6 +142,9 @@ param(
 
     [ValidateRange(0, 1440)]
     [int]$BucketMinutes = 0,
+
+    [ValidateSet('0', '3', '7', '14')]
+    [int]$PeriodDays = 0,
 
     [ValidateRange(1, 1000000)]
     [int]$MaxDetailRows = 50000,
@@ -187,6 +199,7 @@ $MonthMap = @{ jan = 1; feb = 2; mar = 3; apr = 4; may = 5; jun = 6; jul = 7; au
 $MinuteTicks = [long]600000000
 $GraphUnitMinutes = @(60, 180, 360)   # グラフ (時間帯別の推移) で切り替えられる集計単位 (分): 1 時間 / 3 時間 / 6 時間
 $MaxGraphBuckets = 5000      # グラフ 1 つあたりの最大区間数 (超える集計単位は選択肢から除外する)
+$GraphPeriodDays = @(3, 7, 14, 0)     # グラフで切り替えられる表示期間 (日): 直近 3 日間 / 7 日間 / 14 日間 (ログの最終日を含む日数) / すべて (0)
 $MaxContLinesEvent = 20      # エラー/警告 1 件あたり保持する継続行(スタックトレース)数
 $MaxContLinesSql = 200       # 複数行 SQL の最大行数
 $MaxCellChars = 32000
@@ -2724,7 +2737,8 @@ function New-GraphUnit {
     elseif ($script:sameDay) { $fmt = 'HH:mm' }
     else { $fmt = 'MM/dd HH:mm' }
     # Col: 「グラフデータ」シートでの表の先頭列 (0 起点) / Data: 区分 × コンテナの列ごとの時間帯別件数 (int[区間数])
-    return [pscustomobject]@{ Minutes = $Minutes; Ticks = $ticks; First = $first; Buckets = $buckets; Text = $text; Format = $fmt; Col = 0; Data = $null }
+    # Starts: 表示期間ごとの、表示を始める区間の位置 (0 起点)
+    return [pscustomobject]@{ Minutes = $Minutes; Ticks = $ticks; First = $first; Buckets = $buckets; Text = $text; Format = $fmt; Col = 0; Data = $null; Starts = $null }
 }
 
 $graphCandidates = @($GraphUnitMinutes)
@@ -2782,6 +2796,54 @@ foreach ($u in $graphUnits) {
     $u.Data = $unitData
 }
 
+# グラフの表示期間: 直近 3 日間 / 7 日間 / 14 日間 (ログの最終日を含む日数) / すべて
+#   Start: 期間の開始時刻 (Ticks。最終日の N - 1 日前の 0 時。0 時起点のため 1 / 3 / 6 時間の区間の区切りと一致する)
+#   Counts: [区分|コンテナ|サービス] = 期間内の件数
+$graphPeriods = New-Object System.Collections.Generic.List[object]
+foreach ($pd in $GraphPeriodDays) {
+    if ($pd -gt 0) {
+        $graphPeriods.Add([pscustomobject]@{ Days = $pd; Text = ('直近 {0} 日間' -f $pd); Start = $periodLast.Date.AddDays(-($pd - 1)).Ticks; Counts = @{} })
+    }
+    else {
+        $graphPeriods.Add([pscustomobject]@{ Days = 0; Text = 'すべて'; Start = [long]0; Counts = $script:Counts })
+    }
+}
+foreach ($pair in $script:SeriesMap.GetEnumerator()) {
+    foreach ($gp in $graphPeriods) {
+        if ($gp.Days -eq 0) { continue }
+        $n = 0
+        foreach ($mp in $pair.Value.GetEnumerator()) { if ($mp.Key -ge $gp.Start) { $n += $mp.Value } }
+        $gp.Counts[$pair.Key] = $n
+    }
+}
+$periodInit = $graphPeriods.Count - 1
+for ($i = 0; $i -lt $graphPeriods.Count; $i++) {
+    if ($graphPeriods[$i].Days -eq $PeriodDays) { $periodInit = $i; break }
+}
+$periodTexts = @($graphPeriods | ForEach-Object { $_.Text })
+# 集計単位ごとの、各表示期間で表示を始める区間 (期間の開始時刻を含む区間。すべての場合は先頭)
+foreach ($u in $graphUnits) {
+    $u.Starts = New-Object int[] ($graphPeriods.Count)
+    for ($i = 0; $i -lt $graphPeriods.Count; $i++) {
+        $startIdx = 0
+        $ws = $graphPeriods[$i].Start
+        if ($graphPeriods[$i].Days -gt 0 -and $ws -gt $u.First) {
+            $diff = $ws - $u.First
+            $startIdx = [int](($diff - ($diff % $u.Ticks)) / $u.Ticks)
+            if ($startIdx -gt $u.Buckets - 1) { $startIdx = [int]$u.Buckets - 1 }
+        }
+        $u.Starts[$i] = $startIdx
+    }
+}
+
+function Get-PeriodTotal {
+    # 表示期間内の、区分ごとの件数の合計 (出力対象のコンテナ・サービス)
+    param($Period, [string]$KindClass)
+    $t = 0
+    foreach ($c in $script:scopeContainers) { foreach ($s in $script:scopeServices) { $t += [int]$Period.Counts[$KindClass + '|' + $c + '|' + $s] } }
+    return $t
+}
+
 function Get-PeakText {
     # 集約グループ内で最も件数の多い時間帯
     param($Minutes)
@@ -2831,6 +2893,7 @@ try {
     $graphUnitNote = $bucketText
     if ($graphSwitchable) { $graphUnitNote = ('{0} (「グラフ」シートのプルダウンで {1} に切り替えられます)' -f $bucketText, ($unitTexts -join ' / ')) }
     elseif ($droppedUnits.Count -gt 0) { $graphUnitNote = ('{0} (ログ期間が長いため、この単位のみで集計しています)' -f $bucketText) }
+    $graphPeriodNote = ('{0} (「グラフ」シートのプルダウンで {1} に切り替えられます。直近 N 日間は、ログの最終日 {2} を含む N 日間)' -f $periodTexts[$periodInit], ($periodTexts -join ' / '), $periodLast.ToString('yyyy/MM/dd'))
     $conditions = @(
         @('入力ファイル', $zipFull),
         @('対象コンテナ', $scopeContainerText),
@@ -2838,6 +2901,7 @@ try {
         @('ログ期間', ('{0} ～ {1}' -f $periodFirst.ToString('yyyy/MM/dd HH:mm:ss'), $periodLast.ToString('yyyy/MM/dd HH:mm:ss'))),
         @('対象ファイル数 / 総行数', ('{0:N0} ファイル / {1:N0} 行' -f $files.Count, $totalLines)),
         @('グラフの集計単位', $graphUnitNote),
+        @('グラフの表示期間', $graphPeriodNote),
         @('ログの文字コード', $encoding.WebName),
         @('エラー / 警告の判定', ('エラー: レベル ERROR / FATAL / SEVERE / CRITICAL、またはアプリケーションログで「{0}」を含む行 ／ 警告: レベル WARN / WARNING' -f $ApErrorText)),
         @('調査対象から除外', ('mid フォルダー配下の perf フォルダー内のファイル: {0:N0} ファイル' -f $excludedFiles.Count)),
@@ -2952,8 +3016,8 @@ try {
 
     $r += 2
     Write-XlsxRow $sheet $r @('■ シート構成', $null, $null, $null, $null, $null, $null, $null) @($S_SECTION, $S_SECTION, $S_SECTION, $S_SECTION, $S_SECTION, $S_SECTION, $S_SECTION, $S_SECTION) 22
-    $graphGuide = 'エラー／警告の発生件数グラフ (時間帯別・ECS サービス別)'
-    if ($graphSwitchable) { $graphGuide += ('。時間帯別のグラフは、集計単位 ({0}) をプルダウンで切り替えられます' -f ($unitTexts -join ' / ')) }
+    $graphGuide = ('エラー／警告の発生件数グラフ (時間帯別・ECS サービス別)。表示期間 ({0}) をプルダウンで切り替えられます' -f ($periodTexts -join ' / '))
+    if ($graphSwitchable) { $graphGuide += ('。時間帯別のグラフの集計単位 ({0}) も切り替えられます' -f ($unitTexts -join ' / ')) }
     $sheetGuide = @(
         @('グラフ', $graphGuide),
         @('AP_エラー分析 / AP_警告分析', 'アプリケーションログ: 同種メッセージごとの件数・発生時刻・考えられる原因・推奨対応'),
@@ -2966,7 +3030,7 @@ try {
     if ($hasSearch) {
         $sheetGuide += , @('検索結果', '-SearchText で指定した文字列を含む行の一覧 (時刻・ファイル・行番号)')
     }
-    $sheetGuide += , @('グラフデータ', 'グラフの元データ (ECS サービス別件数・集計単位ごとの時間帯別件数)')
+    $sheetGuide += , @('グラフデータ', 'グラフの元データ (表示期間ごとの ECS サービス別件数・集計単位ごとの時間帯別件数)')
     $sheetGuide += , @('対象ファイル', '読み込んだログファイルの一覧 (ログ形式・行数・期間・件数)')
     foreach ($sg in $sheetGuide) {
         $r++
@@ -3007,7 +3071,8 @@ try {
     $nS = $scopeServices.Length
     $nV = 4 * $nC                                        # グラフデータ: 表 1 つあたりの件数の列数 (区分 × コンテナ)
     $dataSheetName = 'グラフデータ'
-    # グラフデータ: 上段に ECS サービス別の表、下段に集計単位ごとの時間帯別の表を横に並べる (表の間は 1 列空ける)
+    # グラフデータ: 上段に表示期間ごとの ECS サービス別の表、下段に集計単位ごとの時間帯別の表を、それぞれ横に並べる (表の間は 1 列空ける)
+    $tableStride = $nV + 2                               # グラフデータ: 横に並べる表の間隔 (列数)
     $svcHeaderRow = 5                                    # グラフデータ: サービス別の見出し行
     $svcFirstRow = $svcHeaderRow + 1
     $svcLastRow = $svcHeaderRow + $nS
@@ -3015,65 +3080,94 @@ try {
     $timeFirstRow = $timeHeaderRow + 1
     $timeRowCount = 0                                    # 時間帯別の表の最大行数
     for ($j = 0; $j -lt $graphUnits.Count; $j++) {
-        $graphUnits[$j].Col = $j * ($nV + 2)
+        $graphUnits[$j].Col = $j * $tableStride
         if ($graphUnits[$j].Buckets -gt $timeRowCount) { $timeRowCount = [int]$graphUnits[$j].Buckets }
     }
     $unitInit = $graphUnits[$graphInit]
-    # グラフデータの列 (0 起点) と行の範囲の参照
+    $periodSel = $graphPeriods[$periodInit]
+    $lastDayText = $periodLast.ToString('yyyy/MM/dd')
+    # グラフデータのセル・範囲の参照 (列は 0 起点)
+    $cellRef = { param([int]$Col, [int]$Row) ("'{0}'!`${1}`${2}" -f $dataSheetName, $script:ColNames[$Col], $Row) }
     $rangeRef = { param([int]$Col, [int]$Row1, [int]$Row2) ("'{0}'!`${1}`${2}:`${1}`${3}" -f $dataSheetName, $script:ColNames[$Col], $Row1, $Row2) }
 
-    # 時間帯別グラフの参照先
-    #   集計単位を切り替えられる場合は、「グラフ」シートのセル C3 (プルダウン) で選んだ単位の表を、名前 (CHOOSE) を介して参照する
-    #     GraphUnitNo                    : 選んだ集計単位の番号 (1 起点。空欄などの場合は初期表示の単位)
-    #     GraphTimeCat / GraphTimeVal<n> : 選んだ集計単位の表の 時間帯 / 件数 の列 (「グラフデータ」シートの名前)
+    # グラフの切り替え: 「グラフ」シートのプルダウン (C3: 集計単位、F3: 表示期間) で選んだ値に応じて、グラフが参照する範囲を名前で切り替える
+    #   GraphPeriodNo / GraphUnitNo    : 選んだ表示期間 / 集計単位の番号 (1 起点。空欄などの場合は初期表示の値)
+    #   GraphStart<j>                  : 集計単位 j の表で、選んだ表示期間の最初の行 (表の中での 1 起点の位置)
+    #   GraphTimeCat / GraphTimeVal<n> : 時間帯別グラフの 時間帯 / 件数 (選んだ集計単位の表のうち、選んだ表示期間の部分)
+    #   GraphSvcCat / GraphSvcVal<n>   : ECS サービス別グラフの サービス名 / 件数 (選んだ表示期間の表)
+    #   (GraphTimeCat などグラフが参照する名前は「グラフデータ」シートの名前。グラフからは 'グラフデータ'!名前 で参照する。
+    #    グラフの参照をすべて名前にしておくと、名前の参照に対応していないアプリケーションはキャッシュの値でグラフを表示する)
     $unitList = (@($unitTexts | ForEach-Object { '"' + $_ + '"' }) -join ',')
+    $periodList = (@($periodTexts | ForEach-Object { '"' + $_ + '"' }) -join ',')
     $graphNames = New-Object System.Collections.Generic.List[object]
-    $timeValRefs = New-Object string[] $nV
+    $graphNames.Add(@{ Name = 'GraphPeriodNo'; Sheet = $null; F = ('IFERROR(MATCH({0},{1},0),{2})' -f "'グラフ'!`$F`$3", ('{' + $periodList + '}'), ($periodInit + 1)) })
     if ($graphSwitchable) {
         $graphNames.Add(@{ Name = 'GraphUnitNo'; Sheet = $null; F = ('IFERROR(MATCH({0},{1},0),{2})' -f "'グラフ'!`$C`$3", ('{' + $unitList + '}'), ($graphInit + 1)) })
-        $refs = @($graphUnits | ForEach-Object { & $rangeRef $_.Col $timeFirstRow ($timeFirstRow + $_.Buckets - 1) })
-        $graphNames.Add(@{ Name = 'GraphTimeCat'; Sheet = $dataSheetName; F = ('CHOOSE(GraphUnitNo,{0})' -f ($refs -join ',')) })
-        $timeCat = ("'{0}'!GraphTimeCat" -f $dataSheetName)
-        for ($m = 0; $m -lt $nV; $m++) {
-            $refs = @($graphUnits | ForEach-Object { & $rangeRef ($_.Col + 1 + $m) $timeFirstRow ($timeFirstRow + $_.Buckets - 1) })
-            $graphNames.Add(@{ Name = ('GraphTimeVal{0}' -f ($m + 1)); Sheet = $dataSheetName; F = ('CHOOSE(GraphUnitNo,{0})' -f ($refs -join ',')) })
-            $timeValRefs[$m] = ("'{0}'!GraphTimeVal{1}" -f $dataSheetName, ($m + 1))
+    }
+    for ($j = 0; $j -lt $graphUnits.Count; $j++) {
+        $graphNames.Add(@{ Name = ('GraphStart{0}' -f ($j + 1)); Sheet = $null; F = ('CHOOSE(GraphPeriodNo,{0})' -f ((@($graphUnits[$j].Starts | ForEach-Object { $_ + 1 })) -join ',')) })
+    }
+    for ($tc = 0; $tc -le $nV; $tc++) {
+        # 0: 時間帯の列 / 1～: 件数の列。集計単位ごとに INDEX(列,開始行):最終セル で、表示期間の部分を参照する
+        $parts = New-Object System.Collections.Generic.List[string]
+        for ($j = 0; $j -lt $graphUnits.Count; $j++) {
+            $u = $graphUnits[$j]
+            $lastRow = $timeFirstRow + [int]$u.Buckets - 1
+            $parts.Add(('INDEX({0},GraphStart{1}):{2}' -f (& $rangeRef ($u.Col + $tc) $timeFirstRow $lastRow), ($j + 1), (& $cellRef ($u.Col + $tc) $lastRow)))
         }
+        $nameF = $parts[0]
+        if ($graphSwitchable) { $nameF = 'CHOOSE(GraphUnitNo,' + ($parts.ToArray() -join ',') + ')' }
+        $nameText = 'GraphTimeCat'
+        if ($tc -gt 0) { $nameText = 'GraphTimeVal' + $tc }
+        $graphNames.Add(@{ Name = $nameText; Sheet = $dataSheetName; F = $nameF })
     }
-    else {
-        $timeCat = & $rangeRef $unitInit.Col $timeFirstRow ($timeFirstRow + $unitInit.Buckets - 1)
-        for ($m = 0; $m -lt $nV; $m++) { $timeValRefs[$m] = & $rangeRef ($unitInit.Col + 1 + $m) $timeFirstRow ($timeFirstRow + $unitInit.Buckets - 1) }
+    for ($tc = 0; $tc -le $nV; $tc++) {
+        # 0: サービス名の列 / 1～: 件数の列。表示期間ごとの表から選ぶ
+        $refs = @(for ($p = 0; $p -lt $graphPeriods.Count; $p++) { & $rangeRef ($p * $tableStride + $tc) $svcFirstRow $svcLastRow })
+        $nameText = 'GraphSvcCat'
+        if ($tc -gt 0) { $nameText = 'GraphSvcVal' + $tc }
+        $graphNames.Add(@{ Name = $nameText; Sheet = $dataSheetName; F = ('CHOOSE(GraphPeriodNo,{0})' -f ($refs -join ',')) })
     }
+
+    # グラフのキャッシュ (初期表示の集計単位・表示期間の値)。Excel は開くときに名前の参照先から読み直すが、
+    # 名前の参照に対応していないアプリケーション (LibreOffice など) では、キャッシュの値で初期表示のグラフを表示する
+    $s0 = $unitInit.Starts[$periodInit]
+    $nShow = [int]$unitInit.Buckets - $s0
+    $timeCatCache = New-Object string[] $nShow
+    for ($b = 0; $b -lt $nShow; $b++) { $timeCatCache[$b] = (New-Object datetime($unitInit.First + [long]($s0 + $b) * $unitInit.Ticks)).ToString($unitInit.Format) }
+    $svcCatCache = [string[]]$scopeServices
 
     $chartWidths = New-Object double[] 24
     for ($i = 0; $i -lt 24; $i++) { $chartWidths[$i] = 9.5 }
-    # 先頭 3 行 (タイトル・注記・集計単位) を固定し、開いたときに集計単位のプルダウン (C3) を選択した状態にする
-    $activeCell = ''
+    # 先頭 3 行 (タイトル・注記・切り替え) を固定し、開いたときに切り替えのプルダウンを選択した状態にする
+    $activeCell = 'F3'
     if ($graphSwitchable) { $activeCell = 'C3' }
     $sheet = Open-XlsxSheet -Zip $xlsx -Name 'グラフ' -ColWidths $chartWidths -FreezeRow 3 -ActiveCell $activeCell
     $sheet.Def.TitleRow = 0                              # 印刷タイトルは設定しない
     Write-XlsxRow $sheet 1 @('エラー・警告 発生件数グラフ') @($S_TITLE) 27
     Write-XlsxRow $sheet 2 @(('{0} ／ ログ期間: {1} ～ {2} (元データは「{3}」シート)' -f $scopeNote, $periodFirst.ToString('yyyy/MM/dd HH:mm'), $periodLast.ToString('yyyy/MM/dd HH:mm'), $dataSheetName)) @($S_NOTE)
-    $validationXml = ''
+    # 3 行目: 集計単位 (C3。選択肢が 1 つの場合は表示のみ) と表示期間 (F3:G3 を結合) のプルダウン
+    $hint = ('← ▼ から選ぶとグラフが切り替わります。直近 N 日間は、ログの最終日 ({0}) を含む N 日間です' -f $lastDayText)
+    $unitStyle = $S_UNIT_INPUT
+    if (-not $graphSwitchable) {
+        $unitStyle = $S_UNIT_LABEL
+        if ($droppedUnits.Count -gt 0) { $hint += (' (ログ期間が長いため、集計単位は {0} のみ)' -f $bucketText) }
+    }
+    Write-XlsxRow $sheet 3 @('時間帯の集計単位', $null, $bucketText, $null, '表示期間', $periodSel.Text, $null, $null, $hint) @($S_UNIT_LABEL, -1, $unitStyle, -1, $S_UNIT_LABEL, $S_UNIT_INPUT, $S_UNIT_INPUT, -1, $S_NOTE) 24
+    $dvFormat = '<dataValidation type="list" allowBlank="1" showInputMessage="1" showErrorMessage="1" errorTitle="{0}" error="一覧から選択してください。" promptTitle="{0}" prompt="{1}" sqref="{2}"><formula1>"{3}"</formula1></dataValidation>'
+    $validations = New-Object System.Collections.Generic.List[string]
     if ($graphSwitchable) {
-        Write-XlsxRow $sheet 3 @('時間帯の集計単位', $null, $bucketText, $null, ('← ▼ から {0} を選ぶと、時間帯別のグラフ (左側) が切り替わります' -f ($unitTexts -join ' / '))) @($S_UNIT_LABEL, -1, $S_UNIT_INPUT, -1, $S_NOTE) 24
-        $validationXml = ('<dataValidations count="1"><dataValidation type="list" allowBlank="1" showInputMessage="1" showErrorMessage="1"' +
-            ' errorTitle="時間帯の集計単位" error="一覧から選択してください。" promptTitle="時間帯の集計単位" prompt="{0} から選ぶと、時間帯別のグラフが切り替わります。"' +
-            ' sqref="C3"><formula1>"{1}"</formula1></dataValidation></dataValidations>') -f ($unitTexts -join ' / '), ($unitTexts -join ',')
+        $validations.Add(($dvFormat -f '時間帯の集計単位', ('{0} から選ぶと、時間帯別のグラフの集計単位が切り替わります。' -f ($unitTexts -join ' / ')), 'C3', ($unitTexts -join ',')))
     }
-    else {
-        $unitNote = ('時間帯の集計単位: {0}' -f $bucketText)
-        if ($droppedUnits.Count -gt 0) { $unitNote += (' (ログ期間が長いため、{0} は選択できません)' -f ($droppedUnits.ToArray() -join ' / ')) }
-        Write-XlsxRow $sheet 3 @($unitNote) @($S_UNIT_LABEL) 24
-    }
+    $validations.Add(($dvFormat -f '表示期間', ('{0} から選ぶと、グラフに表示する期間が切り替わります。直近 N 日間は、ログの最終日 ({1}) を含む N 日間です。' -f ($periodTexts -join ' / '), $lastDayText), 'F3:G3', ($periodTexts -join ',')))
+    $validationXml = ('<dataValidations count="{0}">' -f $validations.Count) + ($validations.ToArray() -join '') + '</dataValidations>'
 
-    # 名前を参照する時間帯別グラフには、初期表示の集計単位の値をキャッシュとして持たせる
-    # (Excel は開くときに名前の参照先から読み直す。名前の参照に対応していないアプリケーションでは初期表示のグラフになる)
-    $timeCatCache = $null
-    if ($graphSwitchable) {
-        $timeCatCache = New-Object string[] ([int]$unitInit.Buckets)
-        for ($b = 0; $b -lt $timeCatCache.Length; $b++) { $timeCatCache[$b] = (New-Object datetime($unitInit.First + [long]$b * $unitInit.Ticks)).ToString($unitInit.Format) }
-    }
+    # 選んだ表示期間・集計単位に連動する文字列の数式の部品
+    $periodExpr = { param([string[]]$Texts) ('CHOOSE(GraphPeriodNo,{0})' -f ((@($Texts | ForEach-Object { '"' + $_ + '"' })) -join ',')) }
+    $unitExpr = '"' + $bucketText + '"'
+    if ($graphSwitchable) { $unitExpr = 'CHOOSE(GraphUnitNo,' + $unitList + ')' }
+    $periodPrefixes = @($graphPeriods | ForEach-Object { if ($_.Days -gt 0) { $_.Text + '、' } else { '' } })
+    $periodSuffixes = @($graphPeriods | ForEach-Object { if ($_.Days -gt 0) { ' (' + $_.Text + ')' } else { '' } })
 
     $chartRows = 19
     $graphOutline = ($timeRowCount -le 60)               # 棒の輪郭線 (切り替えると区間数が最も多くなる単位で判定)
@@ -3082,20 +3176,28 @@ try {
     $sectionStyles = New-Object int[] 24
     for ($i = 0; $i -lt 24; $i++) { $sectionStyles[$i] = $S_SECTION }
     $sectionValues = New-Object object[] 24
+    $titleStyles = New-Object int[] 16
+    for ($i = 0; $i -lt 16; $i++) { $titleStyles[$i] = -1 }
+    $titleStyles[0] = $S_NOTE
+    $titleStyles[15] = $S_NOTE
+    $titleValues = New-Object object[] 16
     for ($k = 0; $k -lt $kindClasses.Length; $k++) {
         $kc = $kindClasses[$k]
         $headRow = 4 + $k * ($chartRows + 2)
-        $sectionValues[0] = ('■ {0}発生件数 (合計 {1:N0} 件)' -f $kc.Long, (Get-KindTotal $kc.Key))
+        # 見出し (選んだ表示期間の合計件数)
+        $heads = @($graphPeriods | ForEach-Object {
+                if ($_.Days -gt 0) { '■ {0}発生件数 ({1} 合計 {2:N0} 件)' -f $kc.Long, $_.Text, (Get-PeriodTotal $_ $kc.Key) }
+                else { '■ {0}発生件数 (合計 {1:N0} 件)' -f $kc.Long, (Get-PeriodTotal $_ $kc.Key) }
+            })
+        $sectionValues[0] = @{ F = (& $periodExpr $heads); V = $heads[$periodInit] }
         Write-XlsxRow $sheet $headRow $sectionValues $sectionStyles 22
 
-        # 時間帯別グラフのタイトル。集計単位を切り替えられる場合は、選んだ単位に連動する数式のセル (グラフの下に隠れる位置) を参照する
-        $timeTitle = ('{0}件数の推移 ({1}ごと)' -f $kc.Word, $bucketText)
-        $timeTitleRef = ''
-        if ($graphSwitchable) {
-            $timeTitleRef = ("'グラフ'!`$A`${0}" -f ($headRow + 1))
-            $titleF = ('"{0}件数の推移 ("&CHOOSE(GraphUnitNo,{1})&"ごと)"' -f $kc.Word, $unitList)
-            Write-XlsxRow $sheet ($headRow + 1) @(@{ F = $titleF; V = $timeTitle }) @($S_NOTE)
-        }
+        # グラフのタイトル。選んだ表示期間・集計単位に連動する数式のセル (グラフの下に隠れる位置: A 列 / P 列) を参照する
+        $timeTitle = ('{0}件数の推移 ({1}{2}ごと)' -f $kc.Word, $periodPrefixes[$periodInit], $bucketText)
+        $svcTitle = ('ECS サービス別 {0}件数{1}' -f $kc.Word, $periodSuffixes[$periodInit])
+        $titleValues[0] = @{ F = ('"{0}件数の推移 ("&{1}&{2}&"ごと)"' -f $kc.Word, (& $periodExpr $periodPrefixes), $unitExpr); V = $timeTitle }
+        $titleValues[15] = @{ F = ('"ECS サービス別 {0}件数"&{1}' -f $kc.Word, (& $periodExpr $periodSuffixes)); V = $svcTitle }
+        Write-XlsxRow $sheet ($headRow + 1) $titleValues $titleStyles
 
         $timeSeries = @()
         $svcSeries = @()
@@ -3103,19 +3205,22 @@ try {
             $m = $k * $nC + $ci
             $color = $ColorSeriesBack
             if ($scopeContainers[$ci] -eq 'front') { $color = $ColorSeriesFront }
-            $ts = @{ Name = $ContainerLabel[$scopeContainers[$ci]]; Color = $color; ValRef = $timeValRefs[$m] }
-            if ($graphSwitchable) { $ts['Cache'] = $unitInit.Data[$m] }
-            $timeSeries += $ts
-            $svcSeries += @{ Name = $ContainerLabel[$scopeContainers[$ci]]; Color = $color; ValRef = (& $rangeRef (1 + $m) $svcFirstRow $svcLastRow) }
+            $timeCache = New-Object int[] $nShow
+            [Array]::Copy($unitInit.Data[$m], $s0, $timeCache, 0, $nShow)
+            $svcCache = New-Object int[] $nS
+            for ($si = 0; $si -lt $nS; $si++) { $svcCache[$si] = [int]$periodSel.Counts[$kc.Key + '|' + $scopeContainers[$ci] + '|' + $scopeServices[$si]] }
+            $timeSeries += @{ Name = $ContainerLabel[$scopeContainers[$ci]]; Color = $color; ValRef = ("'{0}'!GraphTimeVal{1}" -f $dataSheetName, ($m + 1)); Cache = $timeCache }
+            $svcSeries += @{ Name = $ContainerLabel[$scopeContainers[$ci]]; Color = $color; ValRef = ("'{0}'!GraphSvcVal{1}" -f $dataSheetName, ($m + 1)); Cache = $svcCache }
         }
-        $svcCat = & $rangeRef 0 $svcFirstRow $svcLastRow
+        $timeCat = ("'{0}'!GraphTimeCat" -f $dataSheetName)
+        $svcCat = ("'{0}'!GraphSvcCat" -f $dataSheetName)
 
-        $chartXmls.Add((Get-ChartXml -Title $timeTitle -TitleRef $timeTitleRef -CatRef $timeCat -CatCache $timeCatCache -Series $timeSeries -Stacked $true -AxisId (1000 + $k * 10) -Outline $graphOutline))
+        $chartXmls.Add((Get-ChartXml -Title $timeTitle -TitleRef ("'グラフ'!`$A`${0}" -f ($headRow + 1)) -CatRef $timeCat -CatCache $timeCatCache -Series $timeSeries -Stacked $true -AxisId (1000 + $k * 10) -Outline $graphOutline))
         [void]$anchors.Append((Get-AnchorXml $chartXmls.Count 0 $headRow 15 ($headRow + $chartRows)))
-        $chartXmls.Add((Get-ChartXml -Title ('ECS サービス別 {0}件数' -f $kc.Word) -CatRef $svcCat -Series $svcSeries -Stacked $false -AxisId (1005 + $k * 10)))
+        $chartXmls.Add((Get-ChartXml -Title $svcTitle -TitleRef ("'グラフ'!`$P`${0}" -f ($headRow + 1)) -CatRef $svcCat -CatCache $svcCatCache -Series $svcSeries -Stacked $false -AxisId (1005 + $k * 10)))
         [void]$anchors.Append((Get-AnchorXml $chartXmls.Count 15 $headRow 24 ($headRow + $chartRows)))
     }
-    Close-XlsxSheet $sheet $null $null 1 -ValidationXml $validationXml
+    Close-XlsxSheet $sheet $null @('F3:G3') 1 -ValidationXml $validationXml
     $chartSheetNo = $sheet.Def.No
 
     # ===== 分析・一覧 (AP/MW × エラー/警告) =====
@@ -3288,13 +3393,14 @@ try {
     }
 
     # ===== グラフデータ =====
-    # 上段: ECS サービス別 (先頭の表と同じ列) / 下段: 集計単位ごとの時間帯別 (各集計単位の Col の列から横に並べる)
-    $nCols = $graphUnits.Count * ($nV + 2) - 1
+    # 上段: 表示期間ごとの ECS サービス別 / 下段: 集計単位ごとの時間帯別 (それぞれ $tableStride 列おきに横に並べる)
+    $nTables = [Math]::Max($graphUnits.Count, $graphPeriods.Count)
+    $nCols = $nTables * $tableStride - 1
     $widths = New-Object double[] $nCols
     for ($i = 0; $i -lt $nCols; $i++) { $widths[$i] = 2 }       # 表の間の列
-    foreach ($u in $graphUnits) {
-        $widths[$u.Col] = 18
-        for ($m = 1; $m -le $nV; $m++) { $widths[$u.Col + $m] = 11 }
+    for ($tb = 0; $tb -lt $nTables; $tb++) {
+        $widths[$tb * $tableStride] = 18
+        for ($m = 1; $m -le $nV; $m++) { $widths[$tb * $tableStride + $m] = 11 }
     }
     $kindHeaders = New-Object string[] $nV                         # 件数の列の見出し (区分 + コンテナ)
     for ($k = 0; $k -lt 4; $k++) {
@@ -3303,27 +3409,38 @@ try {
     $sheet = Open-XlsxSheet -Zip $xlsx -Name $dataSheetName -ColWidths $widths
     Write-XlsxRow $sheet 1 @('グラフデータ') @($S_TITLE) 27
     Write-XlsxRow $sheet 2 @($scopeNote) @($S_NOTE)
-    if ($graphSwitchable) {
-        Write-XlsxRow $sheet 3 @(('時間帯別の発生件数は、集計単位 ({0}) ごとの表を横に並べています。時間帯別のグラフには「グラフ」シートで選んだ集計単位の表を表示します。' -f ($unitTexts -join ' / '))) @($S_NOTE)
-    }
+    Write-XlsxRow $sheet 3 @(('ECS サービス別の発生件数は表示期間 ({0}) ごと、時間帯別の発生件数は集計単位 ({1}) ごとの表を横に並べています。グラフには「グラフ」シートで選んだ表示期間・集計単位の部分を表示します (直近 N 日間は、ログの最終日 {2} を含む N 日間)。' -f ($periodTexts -join ' / '), ($unitTexts -join ' / '), $lastDayText)) @($S_NOTE)
 
-    # ECS サービス別
-    $vals = New-Object object[] ($nV + 1)
-    $secStyles = New-Object int[] ($nV + 1)
-    $hdrStyles = New-Object int[] ($nV + 1)
-    $rowStyles = New-Object int[] ($nV + 1)
-    for ($i = 0; $i -le $nV; $i++) { $secStyles[$i] = $S_SECTION; $hdrStyles[$i] = $S_HEADER; $rowStyles[$i] = $S_INT }
-    $rowStyles[0] = $S_TEXT
-    $vals[0] = '■ ECS サービス別 発生件数'
+    # ECS サービス別 (表示期間ごと)
+    $vals = New-Object object[] $nCols
+    $secStyles = New-Object int[] $nCols
+    $hdrStyles = New-Object int[] $nCols
+    $rowStyles = New-Object int[] $nCols
+    for ($i = 0; $i -lt $nCols; $i++) { $secStyles[$i] = -1; $hdrStyles[$i] = -1; $rowStyles[$i] = -1 }
+    for ($p = 0; $p -lt $graphPeriods.Count; $p++) {
+        $c0 = $p * $tableStride
+        for ($m = 0; $m -le $nV; $m++) { $secStyles[$c0 + $m] = $S_SECTION; $hdrStyles[$c0 + $m] = $S_HEADER; $rowStyles[$c0 + $m] = $S_INT }
+        $rowStyles[$c0] = $S_TEXT
+        $vals[$c0] = '■ ECS サービス別 発生件数 (すべて)'
+        if ($graphPeriods[$p].Days -gt 0) {
+            $vals[$c0] = ('■ ECS サービス別 発生件数 ({0}: {1} ～)' -f $graphPeriods[$p].Text, (New-Object datetime($graphPeriods[$p].Start)).ToString('yyyy/MM/dd HH:mm'))
+        }
+    }
     Write-XlsxRow $sheet ($svcHeaderRow - 1) $vals $secStyles 22
-    $vals[0] = 'ECS サービス'
-    for ($m = 0; $m -lt $nV; $m++) { $vals[1 + $m] = $kindHeaders[$m] }
+    for ($p = 0; $p -lt $graphPeriods.Count; $p++) {
+        $c0 = $p * $tableStride
+        $vals[$c0] = 'ECS サービス'
+        for ($m = 0; $m -lt $nV; $m++) { $vals[$c0 + 1 + $m] = $kindHeaders[$m] }
+    }
     Write-XlsxRow $sheet $svcHeaderRow $vals $hdrStyles 32
     for ($si = 0; $si -lt $nS; $si++) {
-        $vals[0] = $scopeServices[$si]
-        for ($k = 0; $k -lt 4; $k++) {
-            for ($ci = 0; $ci -lt $nC; $ci++) {
-                $vals[1 + $k * $nC + $ci] = Get-Count $kindClasses[$k].Key $scopeContainers[$ci] $scopeServices[$si]
+        for ($p = 0; $p -lt $graphPeriods.Count; $p++) {
+            $c0 = $p * $tableStride
+            $vals[$c0] = $scopeServices[$si]
+            for ($k = 0; $k -lt 4; $k++) {
+                for ($ci = 0; $ci -lt $nC; $ci++) {
+                    $vals[$c0 + 1 + $k * $nC + $ci] = [int]$graphPeriods[$p].Counts[$kindClasses[$k].Key + '|' + $scopeContainers[$ci] + '|' + $scopeServices[$si]]
+                }
             }
         }
         Write-XlsxRow $sheet ($svcFirstRow + $si) $vals $rowStyles
