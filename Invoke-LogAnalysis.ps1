@@ -14,10 +14,13 @@
     出力する Excel ブック(Meiryo UI・モノトーン基調)の構成:
       サマリー / グラフ / AP_エラー分析 / AP_エラー一覧 / AP_警告分析 / AP_警告一覧 /
       MW_エラー分析 / MW_エラー一覧 / MW_警告分析 / MW_警告一覧 / SQL一覧 / SQL集計 /
-      tracelog抽出 / 検索結果 (-SearchText 指定時) / グラフデータ / 対象ファイル
+      tracelog抽出 / accesslog一覧 / 検索結果 (-SearchText 指定時) / グラフデータ / 対象ファイル
 
     ファイル名に tracelog を含むログからは、ApiAuthInterceptor を含み、かつ RequestHeaders または 入力情報 を含む行を
     抽出し、出力日時とともに「tracelog抽出」シートに出力します。
+
+    ファイル名に accesslog を含むアプリケーションログからは、XML で出力されている内容を要素・属性ごとの列に展開し、
+    出力日時とともに 1 件 1 行で「accesslog一覧」シートに出力します。
 
     SQL 文にパラメーター (?) があり、SQL 文のあとにカンマ区切りで実値が出力されている場合は、? を実値に置き換えて
     そのまま実行できる SQL 文に変換し、「SQL一覧」シートに出力します (例: "... WHERE ID = ?, 100" → "... WHERE ID = '100'")。
@@ -81,6 +84,9 @@
 
 .PARAMETER MaxTraceRows
     tracelog抽出シートに出力する最大行数 (既定値 100000)。
+
+.PARAMETER MaxAccessRows
+    accesslog一覧シートに出力する最大行数 (既定値 100000)。
 
 .PARAMETER LogEncoding
     ログファイルの文字コード (既定値 utf-8)。例: shift_jis, euc-jp
@@ -158,6 +164,9 @@ param(
     [ValidateRange(1, 1000000)]
     [int]$MaxTraceRows = 100000,
 
+    [ValidateRange(1, 1000000)]
+    [int]$MaxAccessRows = 100000,
+
     [string]$LogEncoding = 'utf-8',
 
     [string]$WorkPath,
@@ -204,7 +213,7 @@ $MaxContLinesEvent = 20      # エラー/警告 1 件あたり保持する継続
 $MaxContLinesSql = 200       # 複数行 SQL の最大行数
 $MaxCellChars = 32000
 $FormatSampleLines = 300     # ログ形式の判定に使う先頭行数
-$CkptMagic = 'LGCK4'         # 再開用ファイルの形式識別子 (保存内容を変更した場合は値を変えること)
+$CkptMagic = 'LGCK5'         # 再開用ファイルの形式識別子 (保存内容を変更した場合は値を変えること)
 
 # SQL のパラメーター (?) の置換の状態 (0: ? なし / 1: 実値に置換済 / 2: 実値を特定できないため未置換) の表示名
 $SqlBindLabels = @('-', '置換済', '未置換')
@@ -222,6 +231,16 @@ $TraceRequired = 'ApiAuthInterceptor'
 $TraceKeywords = @('RequestHeaders', '入力情報')
 $TraceSheetName = 'tracelog抽出'
 $TraceCmp = [System.StringComparison]::OrdinalIgnoreCase
+
+# accesslog 一覧: ファイル名に $AccessFileWord を含むアプリケーションログから、XML で出力されている内容を列に展開して出力する
+# (ファイル名の大文字・小文字は区別しない)
+$AccessFileWord = 'accesslog'
+$AccessSheetName = 'accesslog一覧'
+$MaxAccessEntryChars = 200000   # 1 件 (タイムスタンプ行 + 継続行) として読み込む最大文字数
+$MaxAccessEntryLines = 3000     # 同 最大行数
+$MaxAccessPairs = 300           # 1 件から取り出す項目 (要素・属性) の最大数
+$MaxAccessCols = 250            # シートに列として出力する項目の最大数 (超過分は「その他の項目」列にまとめる)
+$AccessTextName = '(テキスト)'
 
 #endregion
 
@@ -350,6 +369,16 @@ $ReZipPath    = New-Object regex('(?:^|/)(?<c>front|back)/logs/(?<s>[^/]+)/(?<re
 $ReExcludePath = New-Object regex('(?:^|/)mid/(?:[^/]+/)*?perf/', $roIC)
 # 出力ファイル名に使えない文字 (名前の区切りに使う + と空白も置換する)
 $ReFileNameInvalid = New-Object regex('[\\/:*?"<>|+\s\x00-\x1F]', $roC)
+
+# accesslog の XML 解析
+$ReXmlTagStart  = New-Object regex('<(?:[A-Za-z_][\w.:-]*[\s/>]|\?xml\s)', $roC)                  # XML の開始位置
+$ReXmlOpen      = New-Object regex('<[A-Za-z_][^<>]*(?<!/)>', $roC)                                # 開始タグ
+$ReXmlClose     = New-Object regex('</[A-Za-z_][^<>]*>', $roC)                                     # 終了タグ
+$ReXmlSelfClose = New-Object regex('<[A-Za-z_][^<>]*/>', $roC)                                     # 空要素タグ
+$ReXmlHasClose  = New-Object regex('</[A-Za-z_]|/>', $roC)
+$ReXmlProlog    = New-Object regex('<\?xml\b[^>]*\?>|<!DOCTYPE[^>\[]*(?:\[[^\]]*\])?\s*>', $roIC)   # XML 宣言・DOCTYPE
+$ReXmlBareAmp   = New-Object regex('&(?![A-Za-z][A-Za-z0-9]{0,31};|#[0-9]{1,7};|#x[0-9A-Fa-f]{1,6};)', $roC)   # エスケープされていない &
+$ReXmlLeaf      = New-Object regex('<(?<n>[A-Za-z_][\w.:-]*)(?:\s[^<>]*)?>(?<v>[^<>]*)</\k<n>\s*>', $roC)    # 簡易抽出用: <名前>値</名前>
 
 # ファイル名からサフィックス (圧縮拡張子・日付・タスクID・連番) を除くための正規表現
 $ReNameCompress = New-Object regex('\.(?:gz|bz2|z)$', $roIC)
@@ -1357,6 +1386,58 @@ function Add-TraceHit {
     }
 }
 
+function Add-AccessRow {
+    # accesslog の 1 件 (XML を展開した「項目名 → 値」) を集計・一覧に登録する (Ticks = 0 は時刻不明)
+    # 項目名は初めて出現した順にシートの列として割り当てる
+    param($File, [long]$Ticks, [int]$LineNo, [string]$Root, [string]$Note, [string]$Other, [string]$Raw, [string[]]$Names, [string[]]$Values)
+
+    $File.AccessRows++
+    $script:AccessTotal++
+    if ($script:AccessRows.Count -ge $script:MaxAccessRows) { return }
+
+    $n = $Names.Length
+    $idx = New-Object int[] $n
+    $vals = New-Object string[] $n
+    $used = 0
+    $over = ''
+    for ($i = 0; $i -lt $n; $i++) {
+        $v = $Values[$i]
+        $ci = 0
+        if (-not $script:AccessColIndex.TryGetValue($Names[$i], [ref]$ci)) {
+            if ($script:AccessColNames.Count -ge $script:MaxAccessCols) {
+                # 列数の上限を超えた項目は「その他の項目」列にまとめる
+                if ($over.Length -lt 8000) {
+                    if ($over.Length -gt 0) { $over += "`n" }
+                    $over += ($Names[$i] + '=' + $v)
+                }
+                continue
+            }
+            $ci = $script:AccessColNames.Count
+            $script:AccessColIndex.Add($Names[$i], $ci)
+            $script:AccessColNames.Add($Names[$i])
+            $script:AccessColWidth.Add(0)
+        }
+        $idx[$used] = $ci
+        $vals[$used] = $v
+        $used++
+        # 列幅の目安 (全角文字は 2 文字分として数える)
+        if ($script:AccessColWidth[$ci] -lt 60) {
+            $wv = 40
+            if ($v.Length -gt 60) { $wv = 60 }
+            elseif ($v.IndexOf("`n") -lt 0) { $wv = [int](($v.Length + [System.Text.Encoding]::UTF8.GetByteCount($v)) / 2) }
+            if ($wv -gt $script:AccessColWidth[$ci]) { $script:AccessColWidth[$ci] = $wv }
+        }
+    }
+    if ($over.Length -gt 0) { $script:AccessHasOver = $true }
+    if ($Note.Length -gt 0) { $script:AccessHasNote = $true }
+
+    $time = $null
+    if ($Ticks -gt 0) { $time = [datetime]::new($Ticks) }
+    # 0 時刻 / 1 コンテナ / 2 サービス / 3 ファイル / 4 行番号 / 5 ルート要素 / 6 XML 以外 / 7 XML 全文 / 8 備考 / 9 その他の項目 /
+    # 10 列位置 (int[]) / 11 値 (string[]) / 12 項目数
+    $script:AccessRows.Add(@($time, $File.Container, $File.Service, $File.RelPath, $LineNo, $Root, $Other, $Raw, $Note, $over, $idx, $vals, $used))
+}
+
 function Get-TimeSortedRows {
     # 行データ (先頭要素が DateTime、時刻不明は $null) を時刻順に並べ替える。
     # 同時刻の行は登録順 (ファイル順・行番号順) を保ち、時刻不明の行は末尾に置く
@@ -1449,7 +1530,7 @@ function Test-LogFormat {
 # .ckpt が存在するファイルは解析済みとみなせる。集計は常にこのファイルを読み戻して行う (再開時も同じ結果になる)。
 #   ヘッダー: 識別子, zip 内パス, サイズ, 解析対象か, 形式ID, 形式の判定方法
 #   レコード: 1 = エラー/警告, 2 = SQL (SQL 文, 実値を埋め込む前の SQL 文, パラメーターの置換の状態), 3 = 検索一致行,
-#             4 = tracelog 抽出行, 9 = 終端 (行数, 開始時刻, 終了時刻, 備考)
+#             4 = tracelog 抽出行, 5 = accesslog (XML を展開した 1 件), 9 = 終端 (行数, 開始時刻, 終了時刻, 備考)
 
 function Open-CheckpointWriter {
     param([string]$Path, $File, [string]$FormatId, [string]$FormatBy)
@@ -1577,6 +1658,186 @@ function Write-TraceRecord {
     $script:CkTrace++
 }
 
+# accesslog の XML 解析用の作業領域 (1 件ごとに使い回す)
+$script:AxIndex = New-Object 'System.Collections.Generic.Dictionary[string,int]' ([System.StringComparer]::Ordinal)
+$script:AxNames = New-Object System.Collections.Generic.List[string]
+$script:AxValues = New-Object System.Collections.Generic.List[string]
+$script:AxLvPath = New-Object System.Collections.Generic.List[string]        # 階層ごと: 要素のパス
+$script:AxLvChild = New-Object System.Collections.Generic.List[bool]         # 階層ごと: 子要素を持つか
+$script:AxLvText = New-Object System.Collections.Generic.List[object]        # 階層ごと: 要素のテキスト (StringBuilder)
+$script:XnElement = [System.Xml.XmlNodeType]::Element
+$script:XnEndElement = [System.Xml.XmlNodeType]::EndElement
+$script:XnText = [System.Xml.XmlNodeType]::Text
+$script:XnCData = [System.Xml.XmlNodeType]::CDATA
+
+function Add-AxPair {
+    # 解析中の 1 件に「項目名 → 値」を追加する (同じ項目名が複数回現れた場合は改行でつなぐ)
+    param([string]$Name, [string]$Value)
+    if ($Value.Length -gt 8000) { $Value = $Value.Substring(0, 8000) + ' …(省略)' }
+    $i = 0
+    if ($script:AxIndex.TryGetValue($Name, [ref]$i)) {
+        if ($script:AxValues[$i].Length -lt 16000) { $script:AxValues[$i] = $script:AxValues[$i] + "`n" + $Value }
+    }
+    elseif ($script:AxNames.Count -lt $script:MaxAccessPairs) {
+        $script:AxIndex.Add($Name, $script:AxNames.Count)
+        $script:AxNames.Add($Name)
+        $script:AxValues.Add($Value)
+    }
+}
+
+function Write-AccessRecord {
+    # accesslog の 1 件 (タイムスタンプ行 + 継続行) から XML を取り出し、要素・属性を「項目名 → 値」に展開して記録する。
+    #   項目名: 要素のパス (例: request/url)、属性は 要素のパス@属性名 (例: request@method)
+    #   最上位の要素が 1 つで子要素を持つ場合は、その要素名を「ルート要素」とし、項目名からは省く
+    # XML を含まない場合は何も記録しない
+    param([string]$Text, [int]$LineNo, $TimeMatch, [datetime]$BaseDate)
+
+    $sm = $script:ReXmlTagStart.Match($Text)
+    if (-not $sm.Success) { return }
+    $end = $Text.LastIndexOf('>')
+    if ($end -le $sm.Index) { return }
+    $xml = $Text.Substring($sm.Index, $end - $sm.Index + 1)
+    if (-not $script:ReXmlHasClose.IsMatch($xml)) { return }
+
+    $ticks = [long]0
+    if ($null -ne $TimeMatch) {
+        $t = Get-MatchTime $TimeMatch $BaseDate
+        if ($null -ne $t) { $ticks = $t.Ticks }
+    }
+
+    # XML 以外の部分 (先頭のタイムスタンプは除く)
+    $head = $Text.Substring(0, $sm.Index)
+    $hm = $script:ReTs.Match($head)
+    if ($hm.Success) {
+        $plvText = ''
+        if ($hm.Groups['plv'].Success) { $plvText = $hm.Groups['plv'].Value + ' ' }
+        $head = $plvText + $head.Substring($hm.Length)
+    }
+    $other = $script:ReWs.Replace($head, ' ').Trim()
+    $tail = $script:ReWs.Replace($Text.Substring($end + 1), ' ').Trim()
+    if ($tail.Length -gt 0) { $other = ($other + ' [XML] ' + $tail).Trim() }
+    if ($other.Length -gt 2000) { $other = $other.Substring(0, 2000) + ' …(省略)' }
+
+    $script:AxIndex.Clear(); $script:AxNames.Clear(); $script:AxValues.Clear()
+    $note = ''
+    $topName = ''
+    $topCount = 0
+
+    # XML 宣言・DOCTYPE を除き、仮のルート要素で囲んで解析する (最上位に複数の要素が並んでいても解析できるようにするため)
+    $body = $script:ReXmlProlog.Replace($xml, '')
+    if ($body.IndexOf('&') -ge 0) { $body = $script:ReXmlBareAmp.Replace($body, '&amp;') }
+    $rd = $null
+    try {
+        $rd = [System.Xml.XmlTextReader]::new([System.IO.TextReader](New-Object System.IO.StringReader(('<r>' + $body + '</r>'))))
+        $rd.Namespaces = $false                                        # 名前空間接頭辞が未定義でも解析する
+        $rd.DtdProcessing = [System.Xml.DtdProcessing]::Ignore
+        $rd.XmlResolver = $null
+        $lvPath = $script:AxLvPath; $lvChild = $script:AxLvChild; $lvText = $script:AxLvText
+        $level = -2                                                    # -1 = 仮のルート要素、0 = 最上位の要素
+        while ($rd.Read()) {
+            $nt = $rd.NodeType
+            if ($nt -eq $script:XnElement) {
+                $level++
+                if ($level -lt 0) { continue }
+                $name = $rd.Name
+                if ($level -eq 0) {
+                    $path = $name
+                    $topCount++
+                    if ($topCount -eq 1) { $topName = $name }
+                }
+                else {
+                    $path = $lvPath[$level - 1] + '/' + $name
+                    $lvChild[$level - 1] = $true
+                }
+                if ($lvPath.Count -le $level) {
+                    $lvPath.Add($path); $lvChild.Add($false); $lvText.Add((New-Object System.Text.StringBuilder))
+                }
+                else {
+                    $lvPath[$level] = $path; $lvChild[$level] = $false; [void]$lvText[$level].Clear()
+                }
+                $isEmpty = $rd.IsEmptyElement
+                $hasAttr = $false
+                if ($rd.HasAttributes) {
+                    while ($rd.MoveToNextAttribute()) {
+                        $an = $rd.Name
+                        if ($an -ceq 'xmlns' -or $an.StartsWith('xmlns:', [System.StringComparison]::Ordinal)) { continue }
+                        $hasAttr = $true
+                        Add-AxPair ($path + '@' + $an) $rd.Value
+                    }
+                    [void]$rd.MoveToElement()
+                }
+                if ($isEmpty) {
+                    # 空要素 (<a/>): 属性がなければ空の値として記録する
+                    if (-not $hasAttr) { Add-AxPair $path '' }
+                    $level--
+                }
+            }
+            elseif ($nt -eq $script:XnText -or $nt -eq $script:XnCData) {
+                if ($level -ge 0) { [void]$lvText[$level].Append($rd.Value) }
+            }
+            elseif ($nt -eq $script:XnEndElement) {
+                if ($level -ge 0) {
+                    $tx = $lvText[$level].ToString().Trim()
+                    # 子要素を持たない要素は値として記録する。子要素を持つ要素は、テキストがある場合のみ記録する
+                    if (-not $lvChild[$level] -or $tx.Length -gt 0) { Add-AxPair $lvPath[$level] $tx }
+                }
+                $level--
+            }
+        }
+    }
+    catch {
+        # XML として解析できない場合 (閉じタグの不足・途中で切れた XML など) は、<名前>値</名前> の組を簡易的に取り出す
+        $script:AxIndex.Clear(); $script:AxNames.Clear(); $script:AxValues.Clear()
+        $topName = ''
+        $topCount = 0
+        $note = 'XML として解析できないため、タグと値の組を簡易抽出: ' + (Get-Truncated $_.Exception.GetBaseException().Message 200)
+        foreach ($lm in $script:ReXmlLeaf.Matches($xml)) {
+            Add-AxPair $lm.Groups['n'].Value ([System.Net.WebUtility]::HtmlDecode($lm.Groups['v'].Value).Trim())
+        }
+    }
+    finally {
+        if ($null -ne $rd) { $rd.Close() }
+    }
+
+    # 最上位の要素が 1 つで子要素を持つ場合は、その要素名をルート要素とし、項目名から省く
+    $root = ''
+    if ($topCount -eq 1) {
+        $ord = [System.StringComparison]::Ordinal
+        $p1 = $topName + '/'
+        $p2 = $topName + '@'
+        $hasChild = $false
+        foreach ($nm in $script:AxNames) {
+            if ($nm.StartsWith($p1, $ord)) { $hasChild = $true; break }
+        }
+        if ($hasChild) {
+            $root = $topName
+            for ($i = 0; $i -lt $script:AxNames.Count; $i++) {
+                $nm = $script:AxNames[$i]
+                if ($nm.StartsWith($p1, $ord)) { $script:AxNames[$i] = $nm.Substring($p1.Length) }
+                elseif ($nm.StartsWith($p2, $ord)) { $script:AxNames[$i] = $nm.Substring($topName.Length) }
+                elseif ($nm -ceq $topName) { $script:AxNames[$i] = $script:AccessTextName }
+            }
+        }
+    }
+
+    $raw = $script:ReWs.Replace($xml, ' ')
+    if ($raw.Length -gt $script:MaxCellChars) { $raw = $raw.Substring(0, $script:MaxCellChars) + ' …(省略)' }
+    $w = $script:Ckpt
+    $w.Write([byte]5)
+    $w.Write([long]$ticks)
+    $w.Write([int]$LineNo)
+    $w.Write([string]$root)
+    $w.Write([string]$note)
+    $w.Write([string]$other)
+    $w.Write([string]$raw)
+    $w.Write([int]$script:AxNames.Count)
+    for ($i = 0; $i -lt $script:AxNames.Count; $i++) {
+        $w.Write([string]$script:AxNames[$i])
+        $w.Write([string]$script:AxValues[$i])
+    }
+    $script:CkAccess++
+}
+
 function Write-HitRecord {
     # 検索文字列を含む行を記録する。時刻はその行のタイムスタンプ、なければ直前のヘッダー行 (LastMatch) の時刻
     param([string]$Line, [int]$LineNo, $LastMatch, [datetime]$BaseDate)
@@ -1646,6 +1907,22 @@ function Read-Checkpoint {
                 $text = $br.ReadString()
                 Add-TraceHit $File $ticks $ln $wi $text
             }
+            elseif ($tag -eq 5) {
+                $ticks = $br.ReadInt64()
+                $ln = $br.ReadInt32()
+                $axRoot = $br.ReadString()
+                $axNote = $br.ReadString()
+                $axOther = $br.ReadString()
+                $axRaw = $br.ReadString()
+                $axN = $br.ReadInt32()
+                $axNames = New-Object string[] $axN
+                $axValues = New-Object string[] $axN
+                for ($ai = 0; $ai -lt $axN; $ai++) {
+                    $axNames[$ai] = $br.ReadString()
+                    $axValues[$ai] = $br.ReadString()
+                }
+                Add-AccessRow $File $ticks $ln $axRoot $axNote $axOther $axRaw $axNames $axValues
+            }
             elseif ($tag -eq 9) {
                 $File.Lines = $br.ReadInt32()
                 $t1 = $br.ReadInt64()
@@ -1680,8 +1957,8 @@ function Clear-WorkFiles {
 
 #region ---------- Excel(xlsx) 出力用関数 ----------
 
-$script:ColNames = New-Object string[] 80
-for ($i = 0; $i -lt 80; $i++) {
+$script:ColNames = New-Object string[] 702      # A ～ ZZ
+for ($i = 0; $i -lt 702; $i++) {
     if ($i -lt 26) { $script:ColNames[$i] = [string][char](65 + $i) }
     else { $script:ColNames[$i] = [string][char](64 + [int][Math]::Floor($i / 26)) + [string][char](65 + ($i % 26)) }
 }
@@ -2149,6 +2426,8 @@ try {
             Lines = 0; First = $null; Last = $null; Err = 0; Warn = 0; Sql = 0; Hits = 0; Note = ''
             # tracelog 抽出の対象か (出力対象のログのうち、ファイル名に tracelog を含むもの)
             Trace = ($analyze -and $entry.Name.IndexOf($TraceFileWord, $TraceCmp) -ge 0); TraceHits = 0
+            # accesslog 一覧の対象か (出力対象のアプリケーションログのうち、ファイル名に accesslog を含むもの)
+            Access = ($analyze -and $kind -eq 'AP' -and $entry.Name.IndexOf($AccessFileWord, $TraceCmp) -ge 0); AccessRows = 0
         }
         if ($analyze) { $files.Add($fileObj) } else { $searchFiles.Add($fileObj) }
     }
@@ -2176,6 +2455,7 @@ try {
     $scopeContainers = @($KnownContainers | Where-Object { $c = $_; @($files | Where-Object { $_.Container -eq $c }).Count -gt 0 })
     $scopeServices = @($files | ForEach-Object { $_.Service } | Sort-Object -Unique)
     $traceFiles = @($files | Where-Object { $_.Trace })
+    $accessFiles = @($files | Where-Object { $_.Access })
 
     # 出力ファイル名 (自動): LogReport_<ECSサービス名>_<コンテナ名>_<実行日時>.xlsx
     if ($null -eq $outFull) {
@@ -2247,6 +2527,7 @@ try {
     $formatCache = @{}          # 形式判定の単位 (Get-FormatKey) → 判定済みのログ形式
     $sample = New-Object System.Collections.Generic.List[string]
     $pCont = New-Object System.Collections.Generic.List[string]
+    $aSb = New-Object System.Text.StringBuilder          # accesslog: 読み込み中の 1 件 (タイムスタンプ行 + 継続行)
 
     foreach ($f in $allFiles) {
         $fileNo++
@@ -2280,9 +2561,10 @@ try {
         $fileWatch = [System.Diagnostics.Stopwatch]::StartNew()
         $reader = $null
         $script:Ckpt = $null
-        $script:CkErr = 0; $script:CkWarn = 0; $script:CkSql = 0; $script:CkHit = 0; $script:CkTrace = 0
+        $script:CkErr = 0; $script:CkWarn = 0; $script:CkSql = 0; $script:CkHit = 0; $script:CkTrace = 0; $script:CkAccess = 0
         $isTrace = $f.Trace
         $isAp = ($f.Kind -eq 'AP')
+        $isAccess = $f.Access
         $baseDate = $f.BaseDate
         $lineNo = 0
         $chars = [long]0
@@ -2352,6 +2634,8 @@ try {
 
                     $pActive = $false
                     $pTime = $baseDate; $pLevel = ''; $pClass = $null; $pLineNo = 0; $pLogger = $null; $pRest = ''; $pMax = 0
+                    $aActive = $false
+                    $aTm = $null; $aLineNo = 0; $aLines = 0; $aDepth = 0; $aSeenTag = $false
                     $si = 0
                     $sampleCount = $sample.Count
 
@@ -2380,6 +2664,46 @@ try {
                         # tracelog: ApiAuthInterceptor を含み、かつ RequestHeaders / 入力情報 を含む行を抽出する
                         if ($isTrace -and $line.IndexOf($TraceRequired, $TraceCmp) -ge 0) {
                             Write-TraceRecord $line $lineNo $lastM $baseDate
+                        }
+
+                        # accesslog: タイムスタンプ行から XML の終わりまでを 1 件として読み込み、XML の内容を記録する
+                        if ($isAccess) {
+                            $am = $ReTs.Match($line)
+                            $aStart = $false
+                            if ($am.Success) {
+                                # タイムスタンプ行: 読み込み中の 1 件を確定し、新しい 1 件を開始する
+                                if ($aActive) { Write-AccessRecord ($aSb.ToString()) $aLineNo $aTm $baseDate }
+                                $aTm = $am
+                                $aStart = $true
+                            }
+                            elseif (-not $aActive -and $ReXmlTagStart.IsMatch($line)) {
+                                # タイムスタンプのない行から始まる XML (時刻は直前のログの時刻)
+                                $aTm = $lastM
+                                $aStart = $true
+                            }
+                            if ($aStart) {
+                                $aActive = $true
+                                $aLineNo = $lineNo; $aLines = 0; $aDepth = 0; $aSeenTag = $false
+                                [void]$aSb.Clear()
+                            }
+                            if ($aActive) {
+                                if ($aLines -gt 0) { [void]$aSb.Append("`n") }
+                                [void]$aSb.Append($line)
+                                $aLines++
+                                if ($line.IndexOf('<') -ge 0) {
+                                    # タグの対応から XML の終わりを判定する
+                                    $xo = $ReXmlOpen.Matches($line).Count
+                                    $xc = $ReXmlClose.Matches($line).Count
+                                    if (($xo + $xc) -gt 0 -or $ReXmlSelfClose.IsMatch($line)) {
+                                        $aSeenTag = $true
+                                        $aDepth += $xo - $xc
+                                    }
+                                }
+                                if (($aSeenTag -and $aDepth -le 0) -or $aSb.Length -gt $MaxAccessEntryChars -or $aLines -ge $MaxAccessEntryLines) {
+                                    Write-AccessRecord ($aSb.ToString()) $aLineNo $aTm $baseDate
+                                    $aActive = $false
+                                }
+                            }
                         }
 
                         if ($len -lt 8) {
@@ -2582,6 +2906,9 @@ try {
                     if ($pActive) {
                         Complete-TextEntry $pTime $pLevel $pClass $pLineNo $pLogger $pRest $pCont
                     }
+                    if ($aActive) {
+                        Write-AccessRecord ($aSb.ToString()) $aLineNo $aTm $baseDate
+                    }
                     if ($lineNo -gt 0 -and $null -eq $firstM) { $note = 'タイムスタンプ付きの行なし (解析対象外の形式)' }
                 }
             }
@@ -2618,6 +2945,7 @@ try {
         $resultText = ('{0:N0} 行' -f $lineNo)
         if ($f.Analyze) { $resultText += (' / エラー {0:N0} / 警告 {1:N0} / SQL {2:N0}' -f $script:CkErr, $script:CkWarn, $script:CkSql) }
         if ($isTrace) { $resultText += (' / tracelog 抽出 {0:N0}' -f $script:CkTrace) }
+        if ($isAccess) { $resultText += (' / accesslog {0:N0}' -f $script:CkAccess) }
         if ($hasSearch) { $resultText += (' / 検索一致 {0:N0}' -f $script:CkHit) }
         $resultText += (' ({0:N1} 秒)' -f $fileWatch.Elapsed.TotalSeconds)
         if ($note.StartsWith('読み込みエラー')) { $resultText += ' ※読み込みエラーのため途中まで' }
@@ -2644,6 +2972,7 @@ $script:MaxDetailRows = $MaxDetailRows
 $script:MaxSqlRows = $MaxSqlRows
 $script:MaxSearchRows = $MaxSearchRows
 $script:MaxTraceRows = $MaxTraceRows
+$script:MaxAccessRows = $MaxAccessRows
 $script:Groups = New-Object 'System.Collections.Generic.Dictionary[string,object]'
 $script:SeriesMap = New-Object 'System.Collections.Generic.Dictionary[string,object]'
 $script:Counts = @{}
@@ -2665,6 +2994,13 @@ $script:SearchTotal = 0
 $script:TraceRows = New-Object 'System.Collections.Generic.List[object[]]'
 $script:TraceCounts = New-Object int[] ($TraceKeywords.Length)
 $script:TraceTotal = 0
+$script:AccessRows = New-Object 'System.Collections.Generic.List[object[]]'
+$script:AccessColIndex = New-Object 'System.Collections.Generic.Dictionary[string,int]' ([System.StringComparer]::Ordinal)
+$script:AccessColNames = New-Object System.Collections.Generic.List[string]     # XML の項目名 (シートの列。出現順)
+$script:AccessColWidth = New-Object System.Collections.Generic.List[int]        # 列幅の目安
+$script:AccessTotal = 0
+$script:AccessHasOver = $false
+$script:AccessHasNote = $false
 
 Write-Host '[3/4] 解析結果を集計しています'
 $fileNo = 0
@@ -2873,6 +3209,7 @@ $scopeContainerText = (($scopeContainers | ForEach-Object { $ContainerLabel[$_] 
 $scopeServiceText = ($scopeServices -join '、')
 $scopeNote = ('対象: {0} ／ {1}' -f $scopeContainerText, $scopeServiceText)
 $generatedAt = Get-Date
+$accessCondText = ('ファイル名に {0} を含むアプリケーションログ ({1:N0} ファイル) の XML を列に展開して出力: {2:N0} 行 / XML の項目 {3:N0} 列' -f $AccessFileWord, $accessFiles.Length, $script:AccessTotal, $script:AccessColNames.Count)
 $traceCondText = ('ファイル名に {0} を含むログ ({1:N0} ファイル) のうち、{2} を含み、かつ {3} のいずれかを含む行' -f $TraceFileWord, $traceFiles.Length, $TraceRequired, ($TraceKeywords -join ' / '))
 
 # 一時ファイルに書き出し、完成後に出力ファイル名へ改名する (途中で終了しても壊れた xlsx を残さない)
@@ -2906,7 +3243,8 @@ try {
         @('エラー / 警告の判定', ('エラー: レベル ERROR / FATAL / SEVERE / CRITICAL、またはアプリケーションログで「{0}」を含む行 ／ 警告: レベル WARN / WARNING' -f $ApErrorText)),
         @('調査対象から除外', ('mid フォルダー配下の perf フォルダー内のファイル: {0:N0} ファイル' -f $excludedFiles.Count)),
         @('SQL のパラメーター (?)', ('SQL 文のあとにカンマ区切りで出力されている実値を ? に埋め込み、そのまま実行できる SQL 文として SQL一覧シートに出力 (置換済 {0:N0} 件 / 未置換 {1:N0} 件)' -f $script:SqlBindCounts[1], $script:SqlBindCounts[2])),
-        @('tracelog 抽出条件', $traceCondText)
+        @('tracelog 抽出条件', $traceCondText),
+        @('accesslog 一覧', $accessCondText)
     )
     if ($hasSearch) {
         $caseText = '大文字・小文字を区別しない'
@@ -3027,6 +3365,7 @@ try {
         @('SQL一覧 / SQL集計', 'ログに出力された SQL クエリの一覧 (パラメーター ? を実値に置き換えた、そのまま実行できる形式。出力時刻・ファイル・行番号) と、同一 SQL ごとの集計')
     )
     $sheetGuide += , @($TraceSheetName, ('ファイル名に {0} を含むログから抽出した、{1} を含み、かつ {2} を含む行の一覧 (出力日時・ファイル・行番号)' -f $TraceFileWord, $TraceRequired, ($TraceKeywords -join ' / ')))
+    $sheetGuide += , @($AccessSheetName, ('ファイル名に {0} を含むアプリケーションログの XML を、要素・属性ごとの列に展開した一覧 (出力日時・ファイル・行番号。1 件 1 行)' -f $AccessFileWord))
     if ($hasSearch) {
         $sheetGuide += , @('検索結果', '-SearchText で指定した文字列を含む行の一覧 (時刻・ファイル・行番号)')
     }
@@ -3054,6 +3393,10 @@ try {
     if ($script:TraceTotal -gt $MaxTraceRows) {
         $r++
         Write-XlsxRow $sheet $r @(('※ 注意: tracelog 抽出は {0:N0} 行のうち {1:N0} 行のみ {2}シートに出力しています (抽出行数は全件を反映)。' -f $script:TraceTotal, $MaxTraceRows, $TraceSheetName)) @($S_ALERT_NOTE)
+    }
+    if ($script:AccessTotal -gt $MaxAccessRows) {
+        $r++
+        Write-XlsxRow $sheet $r @(('※ 注意: accesslog は {0:N0} 行のうち {1:N0} 行のみ {2}シートに出力しています。' -f $script:AccessTotal, $MaxAccessRows, $AccessSheetName)) @($S_ALERT_NOTE)
     }
     if ($script:SearchTotal -gt $MaxSearchRows) {
         $r++
@@ -3364,6 +3707,55 @@ try {
     }
     Write-TableSheet -Zip $xlsx -Name $TraceSheetName -Title ('tracelog 抽出結果 ({0})' -f $TraceRequired) -Note $note -NoteIsAlert $noteAlert -Columns $cols -Rows $items
 
+    # ===== accesslog一覧 =====
+    # XML の項目 (要素・属性) を出現順に列として並べ、1 件を 1 行で出力する
+    $items = Get-TimeSortedRows $script:AccessRows
+    $nAx = $script:AccessColNames.Count
+    $axBase = 10                                         # 行データ内で XML の項目が始まる位置
+    for ($ri = 0; $ri -lt $items.Length; $ri++) {
+        $src = $items[$ri]
+        $row = New-Object object[] ($axBase + $nAx)
+        [Array]::Copy($src, $row, $axBase)
+        $ix = $src[10]
+        $vs = $src[11]
+        $nu = $src[12]
+        for ($k = 0; $k -lt $nu; $k++) { $row[$axBase + $ix[$k]] = $vs[$k] }
+        $items[$ri] = $row
+    }
+    $script:AccessRows.Clear()
+    $cols = New-Object System.Collections.Generic.List[object]
+    $cols.Add(@{ H = 'No'; W = 8; S = $S_INT; I = -1 })
+    $cols.Add(@{ H = ('出力日時' + "`n" + '(時刻のない行は直前のログの時刻)'); W = 26; S = $S_DT; I = 0 })
+    $cols.Add(@{ H = 'コンテナ'; W = 9; S = $S_CENTER; I = 1 })
+    $cols.Add(@{ H = 'ECS サービス'; W = 13; S = $S_TEXT; I = 2 })
+    $cols.Add(@{ H = 'ログファイル'; W = 34; S = $S_TEXT; I = 3 })
+    $cols.Add(@{ H = '行番号'; W = 9; S = $S_INT; I = 4 })
+    $cols.Add(@{ H = ('XML の' + "`n" + 'ルート要素'); W = 18; S = $S_TEXT; I = 5 })
+    for ($k = 0; $k -lt $nAx; $k++) {
+        $axName = $script:AccessColNames[$k]
+        $wAx = [int](($axName.Length + [System.Text.Encoding]::UTF8.GetByteCount($axName)) / 2)
+        if ($script:AccessColWidth[$k] -gt $wAx) { $wAx = $script:AccessColWidth[$k] }
+        $wAx = [Math]::Min(60, [Math]::Max(10, $wAx + 3))
+        $cols.Add(@{ H = $axName; W = $wAx; S = $S_WRAP; I = ($axBase + $k) })
+    }
+    if ($script:AccessHasOver) { $cols.Add(@{ H = ('その他の項目' + "`n" + '(項目名=値)'); W = 50; S = $S_WRAP; I = 9 }) }
+    $cols.Add(@{ H = ('XML 以外の出力内容' + "`n" + '(レベル・スレッドなど)'); W = 40; S = $S_TEXT; I = 6 })
+    if ($script:AccessHasNote) { $cols.Add(@{ H = '備考'; W = 50; S = $S_ALERT_B; I = 8 }) }
+    # XML 全文は折り返さず 1 行表示 (全文はセル選択で確認)
+    $cols.Add(@{ H = ('XML 全文' + "`n" + '※全文はセルを選択して確認'); W = 80; S = $S_TEXT; I = 7 })
+    $noteAlert = $false
+    if ($script:AccessTotal -gt $items.Length) {
+        $note = ('{0} ／ 注意: {1:N0} 行のうち {2:N0} 行のみ出力 (上限 -MaxAccessRows)' -f $scopeNote, $script:AccessTotal, $items.Length)
+        $noteAlert = $true
+    }
+    elseif ($accessFiles.Length -eq 0) {
+        $note = ('{0} ／ 出力対象のアプリケーションログに、ファイル名に {1} を含むファイルはありませんでした。' -f $scopeNote, $AccessFileWord)
+    }
+    else {
+        $note = ('{0} ／ ファイル名に {1} を含むアプリケーションログ ({2:N0} ファイル) ／ {3:N0} 行 ／ 出力日時順 ／ 列見出しは XML の要素名 (階層は / 区切り、属性は @属性名)' -f $scopeNote, $AccessFileWord, $accessFiles.Length, $script:AccessTotal)
+    }
+    Write-TableSheet -Zip $xlsx -Name $AccessSheetName -Title 'accesslog 一覧 (XML の内容)' -Note $note -NoteIsAlert $noteAlert -Columns $cols.ToArray() -Rows $items
+
     # ===== 検索結果 =====
     if ($hasSearch) {
         $items = Get-TimeSortedRows $script:SearchRows
@@ -3484,13 +3876,15 @@ try {
         if (-not $f.Analyze) { $mode = '検索のみ' }
         $traceHits = $null
         if ($f.Trace) { $traceHits = $f.TraceHits }
+        $accessRows = $null
+        if ($f.Access) { $accessRows = $f.AccessRows }
         $rows.Add(@($KindLabel[$f.Kind], $f.Container, $f.Service, $f.Task, $f.ZipPath, $f.Size, $f.Lines, $f.First, $f.Last, $f.Err, $f.Warn, $f.Sql, $f.Note,
-                $mode, $f.Format, $f.FormatBy, $f.Hits, $traceHits))
+                $mode, $f.Format, $f.FormatBy, $f.Hits, $traceHits, $accessRows))
     }
     # 調査対象から除外したファイル (読み込んでいないため、パスとサイズのみ)
     foreach ($x in $excludedFiles) {
         $rows.Add(@('-', $x.Container, $x.Service, '-', $x.ZipPath, $x.Size, $null, $null, $null, $null, $null, $null, 'mid 配下の perf フォルダー内のため調査対象外',
-                '除外', '-', '-', $null, $null))
+                '除外', '-', '-', $null, $null, $null))
     }
     $cols = New-Object System.Collections.Generic.List[object]
     $cols.Add(@{ H = 'No'; W = 6; S = $S_INT; I = -1 })
@@ -3510,6 +3904,7 @@ try {
     $cols.Add(@{ H = '警告件数'; W = 11; S = $S_INT; I = 10 })
     $cols.Add(@{ H = 'SQL 件数'; W = 11; S = $S_INT; I = 11 })
     $cols.Add(@{ H = ('tracelog' + "`n" + '抽出行数'); W = 11; S = $S_INT; I = 17 })
+    $cols.Add(@{ H = ('accesslog' + "`n" + '出力行数'); W = 11; S = $S_INT; I = 18 })
     if ($hasSearch) { $cols.Add(@{ H = '検索一致行数'; W = 13; S = $S_INT; I = 16 }) }
     $cols.Add(@{ H = '備考'; W = 50; S = $S_ALERT_B; I = 12 })
     $note = ('{0} ／ 解析対象 {1:N0} ファイル ／ {2:N0} 行' -f $scopeNote, $files.Length, $totalLines)
@@ -3618,6 +4013,7 @@ Write-Host ('SQL クエリ      : {0:N0} 件 ({1:N0} 種類) ／ パラメータ
 $traceParts = New-Object System.Collections.Generic.List[string]
 for ($i = 0; $i -lt $TraceKeywords.Length; $i++) { $traceParts.Add(('{0} {1:N0} 行' -f $TraceKeywords[$i], $script:TraceCounts[$i])) }
 Write-Host ('tracelog 抽出   : {0:N0} 行 ({1}) ／ 対象 {2:N0} ファイル' -f $script:TraceTotal, ($traceParts.ToArray() -join ' / '), $traceFiles.Length)
+Write-Host ('accesslog 一覧  : {0:N0} 行 (XML の項目 {1:N0} 列) ／ 対象 {2:N0} ファイル' -f $script:AccessTotal, $script:AccessColNames.Count, $accessFiles.Length)
 if ($excludedFiles.Count -gt 0) {
     Write-Host ('除外 (mid/perf) : {0:N0} ファイル' -f $excludedFiles.Count)
 }
