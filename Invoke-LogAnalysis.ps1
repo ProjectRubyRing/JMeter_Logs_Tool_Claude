@@ -1170,8 +1170,9 @@ function Add-SqlRecord {
         $script:SqlRows.Add(@($Time, $script:KindLabel[$File.Kind], $File.Container, $File.Service, $File.Task, $File.RelPath, $LineNo, $type, $Sql, $script:SqlBindLabels[$Bind]))
     }
 
-    # 集計用: リテラルをプレースホルダーに置き換えて同一 SQL をまとめる
+    # 集計用: リテラルをプレースホルダーに置き換えたものをキーにして同一 SQL をまとめる
     # (パラメーターを実値に置き換えた SQL 文は、置き換える前の SQL 文でまとめる)
+    # (表示には、代表ログ (グループを作成した出力) の SQL を実際の値のまま使う)
     $norm = $Sql
     if ($Template.Length -gt 0) { $norm = $Template }
     $norm = $script:ReSqlNormStr.Replace($norm, '?')
@@ -1180,9 +1181,9 @@ function Add-SqlRecord {
     $grp = $null
     if (-not $script:SqlGroups.TryGetValue($norm, [ref]$grp)) {
         $grp = [pscustomobject]@{
-            Type = $type; Sql = $norm; Count = 0; First = $Time; Last = $Time
+            Type = $type; Count = 0; First = $Time; Last = $Time
             Scopes = (New-Object 'System.Collections.Generic.SortedDictionary[string,int]')
-            SampleFile = ($File.Container + '/' + $File.Service + '/' + $File.RelPath); SampleLine = $LineNo
+            SampleFile = ($File.Container + '/' + $File.Service + '/' + $File.RelPath); SampleLine = $LineNo; SampleSql = $Sql
         }
         $script:SqlGroups.Add($norm, $grp)
     }
@@ -3668,7 +3669,7 @@ try {
     # ===== SQL集計 =====
     $rows = New-Object 'System.Collections.Generic.List[object[]]'
     foreach ($g in @($script:SqlGroups.Values | Sort-Object @{ Expression = 'Count'; Descending = $true }, @{ Expression = 'First' })) {
-        $rows.Add(@($g.Type, $g.Count, $g.First, $g.Last, ($g.Scopes.Keys -join "`n"), ('{0} ({1}行目)' -f $g.SampleFile, $g.SampleLine), $g.Sql))
+        $rows.Add(@($g.Type, $g.Count, $g.First, $g.Last, ($g.Scopes.Keys -join "`n"), ('{0} ({1}行目)' -f $g.SampleFile, $g.SampleLine), $g.SampleSql))
     }
     $cols = @(
         @{ H = 'No'; W = 7; S = $S_INT; I = -1 },
@@ -3678,9 +3679,9 @@ try {
         @{ H = '最終出力時刻'; W = 23; S = $S_DT; I = 3 },
         @{ H = '出力元 (コンテナ/サービス)'; W = 22; S = $S_WRAP; I = 4 },
         @{ H = '代表ログ (ファイル・行)'; W = 44; S = $S_WRAP; I = 5 },
-        @{ H = 'SQL クエリ (リテラル値は ? に置換)'; W = 130; S = $S_WRAP; I = 6 }
+        @{ H = ('SQL クエリ' + "`n" + '(代表ログの SQL を実際の値で表示)'); W = 130; S = $S_WRAP; I = 6 }
     )
-    $note = ('{0} ／ {1:N0} 種類 (延べ {2:N0} 件) ／ 同一 SQL を集約し、出力回数の多い順に表示 (パラメーター ? を実値に置き換えた SQL は、置き換える前の SQL で集約)' -f $scopeNote, $script:SqlGroups.Count, $script:SqlTotal)
+    $note = ('{0} ／ {1:N0} 種類 (延べ {2:N0} 件) ／ リテラル値の違いを除いて同一の SQL を集約し、出力回数の多い順に表示 (パラメーター ? を実値に置き換えた SQL は、置き換える前の SQL で集約)' -f $scopeNote, $script:SqlGroups.Count, $script:SqlTotal)
     Write-TableSheet -Zip $xlsx -Name 'SQL集計' -Title 'SQL クエリ集計' -Note $note -NoteIsAlert $false -Columns $cols -Rows $rows
 
     # ===== tracelog抽出 =====
