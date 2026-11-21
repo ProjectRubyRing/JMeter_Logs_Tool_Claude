@@ -1,0 +1,981 @@
+﻿<#
+.SYNOPSIS
+    ログ調査ツール (Invoke-LogAnalysis.ps1) を画面から実行します。
+
+.DESCRIPTION
+    解析する zip ファイル、出力対象のコンテナと ECS サービス、出力先フォルダーを画面で選んで
+    Invoke-LogAnalysis.ps1 を実行します。通常は、同じフォルダーの Invoke-LogAnalysis.bat をダブルクリックして起動します。
+
+      - zip ファイルの [参照...] は、このスクリプトと同じフォルダーの input フォルダーを開きます。
+        input フォルダーに zip ファイルが 1 つだけある場合は、その zip ファイルを選んだ状態で起動します。
+      - zip ファイルを選ぶと、zip 内のログ (<front|back>/logs/<ECSサービス>/...) のファイル数を
+        コンテナ・ECS サービスごとに表示します。出力対象とするコンテナと ECS サービスはチェックで選びます。
+      - 出力先フォルダーの既定値は、このスクリプトと同じフォルダーの output フォルダーです。
+        出力ファイル名は LogReport_<ECSサービス名>_<コンテナ名>_yyyyMMdd_HHmmss.xlsx が自動で付きます。
+
+    解析の進行状況は、起動したコンソール画面に表示します。解析が終わると画面に戻り、続けて別の条件で解析できます。
+    input / output フォルダーがない場合は起動時に作成します。
+
+.PARAMETER ZipPath
+    起動時に選んでおく zip ファイル。Invoke-LogAnalysis.bat に zip ファイルをドラッグ＆ドロップすると渡されます。
+
+.EXAMPLE
+    powershell -NoProfile -ExecutionPolicy Bypass -STA -File .\Invoke-LogAnalysisGui.ps1
+#>
+[CmdletBinding()]
+param(
+    [Parameter(Position = 0)]
+    [string]$ZipPath
+)
+
+Set-StrictMode -Version 3.0
+$ErrorActionPreference = 'Stop'
+
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+Add-Type -AssemblyName System.IO.Compression
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+
+#region ---------- 定数・画面の状態 ----------
+
+$AppTitle = 'ログ調査ツール'
+$ToolRoot = $PSScriptRoot
+$MainScript = Join-Path $ToolRoot 'Invoke-LogAnalysis.ps1'
+$DefaultInputDir = Join-Path $ToolRoot 'input'      # zip ファイルを選ぶときに開くフォルダー
+$DefaultOutputDir = Join-Path $ToolRoot 'output'    # 出力先フォルダーの既定値
+
+# zip 内のログの分類。Invoke-LogAnalysis.ps1 の $KnownContainers / $ContainerLabel / $ReZipPath / $ReExcludePath / $ReSkipExt と同じ規則にすること
+$KnownContainers = @('front', 'back')
+$ContainerLabel = @{ front = 'フロントコンテナ (front)'; back = 'バックコンテナ (back)' }
+$KnownServices = @('inter-api', 'intra-api', 'intra-web', 'sf-api')    # zip ファイルを選ぶ前に一覧に表示する ECS サービス
+$roI = [System.Text.RegularExpressions.RegexOptions]'IgnoreCase'
+$ReZipPath = New-Object regex('(?:^|/)(?<c>front|back)/logs/(?<s>[^/]+)/(?<rest>.+)$', $roI)
+$ReExcludePath = New-Object regex('(?:^|/)mid/(?:[^/]+/)*?perf/', $roI)
+$ReSkipExt = New-Object regex('\.(?:zip|jar|war|ear|class|hprof|png|jpe?g|gif|pdf|bin|exe|dll|so|7z|tar|tgz|bz2|xz|jfr)$', $roI)
+
+# 配色 (Invoke-LogAnalysis.ps1 が出力する Excel と同じモノトーン基調)
+$ColorText = [System.Drawing.ColorTranslator]::FromHtml('#333333')
+$ColorAccent = [System.Drawing.ColorTranslator]::FromHtml('#1A2B4C')
+$ColorAlert = [System.Drawing.ColorTranslator]::FromHtml('#800020')
+$ColorMuted = [System.Drawing.ColorTranslator]::FromHtml('#767676')
+$ColorLine = [System.Drawing.ColorTranslator]::FromHtml('#D0D0D0')
+
+$script:Ui = @{}               # 画面の部品
+$script:State = @{
+    Inventory     = $null      # 選んだ zip ファイル内のログのファイル数 (Get-ZipLogInventory の結果)
+    Populating    = $false     # ECS サービスの一覧を作り直している間は、チェックの変更を無視する
+    Loading       = $false     # 画面を表示し終えるまでは、チェックの変更を無視する (一覧の作成中に途中の状態でイベントが発生するため)
+    Request       = $null      # [実行] で確定した解析の条件
+    LastResult    = $null      # 直前の解析の結果
+    NoticePending = $false     # 画面に戻ったときに解析の結果をメッセージで知らせるか
+}
+
+#endregion
+
+#region ---------- zip ファイル内のログの確認 ----------
+
+function Get-ZipLogInventory {
+    # zip ファイル内のログを Invoke-LogAnalysis.ps1 と同じ規則で分類し、コンテナ・ECS サービスごとのファイル数を数える
+    param([string]$Path)
+    $byService = New-Object 'System.Collections.Generic.SortedDictionary[string,object]' ([System.StringComparer]::OrdinalIgnoreCase)
+    $perContainer = @{ front = 0; back = 0 }
+    $excluded = 0
+    $zip = [System.IO.Compression.ZipFile]::OpenRead($Path)
+    try {
+        foreach ($entry in $zip.Entries) {
+            if ($entry.Name.Length -eq 0) { continue }                         # フォルダー
+            $p = $entry.FullName.Replace('\', '/')
+            if ($p.EndsWith('/')) { continue }
+            if ($ReExcludePath.IsMatch($p)) { $excluded++; continue }         # mid 配下の perf フォルダー内 (調査対象外)
+            if ($ReSkipExt.IsMatch($p)) { continue }
+            $m = $ReZipPath.Match($p)
+            if (-not $m.Success) { continue }
+            $parts = $m.Groups['rest'].Value.Split('/')
+            if ($parts.Length -gt 1 -and $parts[0] -ne 'mid') { continue }    # サービス直下 (アプリケーションログ) と mid 配下 (ミドルウェアログ) が対象
+            $c = $m.Groups['c'].Value.ToLowerInvariant()
+            $s = $m.Groups['s'].Value
+            if (-not $byService.ContainsKey($s)) { $byService[$s] = @{ Name = $s; front = 0; back = 0 } }
+            $byService[$s][$c] += 1
+            $perContainer[$c] += 1
+        }
+    }
+    finally {
+        $zip.Dispose()
+    }
+    $fi = New-Object System.IO.FileInfo($Path)
+    return [pscustomobject]@{
+        Path = $fi.FullName; Length = $fi.Length; Stamp = $fi.LastWriteTimeUtc.Ticks
+        Services = @($byService.Values); Containers = $perContainer; Excluded = $excluded
+    }
+}
+
+function Get-TargetFileCount {
+    # 選んだコンテナ × ECS サービスのログのファイル数
+    param($Inventory, [string[]]$Containers, [string[]]$Services)
+    $n = 0
+    foreach ($svc in $Inventory.Services) {
+        if ($Services -notcontains $svc.Name) { continue }
+        foreach ($c in $Containers) { $n += $svc[$c] }
+    }
+    return $n
+}
+
+#endregion
+
+#region ---------- 共通処理 ----------
+
+function Get-CleanPathText {
+    # 入力欄のパスから前後の空白と引用符を除く (エクスプローラーの「パスのコピー」は "..." で囲まれるため)
+    param([string]$Text)
+    if ($null -eq $Text) { return '' }
+    return $Text.Trim().Trim('"').Trim()
+}
+
+function ConvertTo-FullPath {
+    # 入力欄のパスを絶対パスにする (相対パスはこのスクリプトのフォルダーが基準)。空欄・不正な形式の場合は $null
+    param([string]$Text)
+    $t = Get-CleanPathText $Text
+    if ($t.Length -eq 0) { return $null }
+    try {
+        if (-not [System.IO.Path]::IsPathRooted($t)) { $t = [System.IO.Path]::Combine($ToolRoot, $t) }
+        return [System.IO.Path]::GetFullPath($t)
+    }
+    catch {
+        return $null
+    }
+}
+
+function Test-SamePath {
+    param([string]$A, [string]$B)
+    return [string]::Equals($A.TrimEnd('\'), $B.TrimEnd('\'), [System.StringComparison]::OrdinalIgnoreCase)
+}
+
+function Format-Elapsed {
+    param([TimeSpan]$Span)
+    return ('{0}:{1:mm\:ss}' -f [int][Math]::Floor($Span.TotalHours), $Span)
+}
+
+function Format-Count {
+    param([int]$Count)
+    if ($Count -gt 0) { return ('{0:N0}' -f $Count) }
+    return '-'
+}
+
+function Set-ConsoleTitle {
+    param([string]$Title)
+    try { $Host.UI.RawUI.WindowTitle = $Title } catch { }
+}
+
+function Show-Message {
+    # メッセージを表示する (画面を表示中は画面の中央に表示する)
+    param([string]$Text, [System.Windows.Forms.MessageBoxIcon]$Icon = [System.Windows.Forms.MessageBoxIcon]::Warning)
+    $owner = $script:Ui['Form']
+    if ($null -ne $owner -and $owner.Visible) {
+        [void][System.Windows.Forms.MessageBox]::Show($owner, $Text, $AppTitle, [System.Windows.Forms.MessageBoxButtons]::OK, $Icon)
+    }
+    else {
+        [void][System.Windows.Forms.MessageBox]::Show($Text, $AppTitle, [System.Windows.Forms.MessageBoxButtons]::OK, $Icon)
+    }
+}
+
+function Confirm-Message {
+    # はい / いいえ で確認する。はい の場合は $true
+    param([string]$Text, [System.Windows.Forms.MessageBoxIcon]$Icon = [System.Windows.Forms.MessageBoxIcon]::Question)
+    $owner = $script:Ui['Form']
+    $buttons = [System.Windows.Forms.MessageBoxButtons]::YesNo
+    if ($null -ne $owner -and $owner.Visible) {
+        $answer = [System.Windows.Forms.MessageBox]::Show($owner, $Text, $AppTitle, $buttons, $Icon)
+    }
+    else {
+        $answer = [System.Windows.Forms.MessageBox]::Show($Text, $AppTitle, $buttons, $Icon)
+    }
+    return ($answer -eq [System.Windows.Forms.DialogResult]::Yes)
+}
+
+function Open-ShellItem {
+    # ファイル・フォルダーを関連付けられたアプリケーション (xlsx は Excel、フォルダーはエクスプローラー) で開く
+    param([string]$Path, [string]$Arguments = '')
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $Path
+    $psi.Arguments = $Arguments
+    $psi.UseShellExecute = $true
+    [void][System.Diagnostics.Process]::Start($psi)
+}
+
+#endregion
+
+#region ---------- 画面の部品 ----------
+
+function New-Label {
+    param([string]$Text, [System.Drawing.Font]$Font = $null, $Color = $null, [int]$Top = 0, [int]$MaxWidth = 0)
+    $l = New-Object System.Windows.Forms.Label
+    $l.AutoSize = $true
+    $l.Text = $Text
+    if ($null -ne $Font) { $l.Font = $Font }
+    if ($null -ne $Color) { $l.ForeColor = $Color }
+    if ($MaxWidth -gt 0) { $l.MaximumSize = New-Object System.Drawing.Size($MaxWidth, 0) }   # 幅を超える文は折り返す
+    $l.Margin = New-Object System.Windows.Forms.Padding(0, $Top, 0, 0)
+    return $l
+}
+
+function New-Button {
+    param([string]$Text, [string]$Name, [int]$MinWidth)
+    $b = New-Object System.Windows.Forms.Button
+    $b.Name = $Name
+    $b.Text = $Text
+    $b.AutoSize = $true
+    $b.MinimumSize = New-Object System.Drawing.Size($MinWidth, $script:Ui.ButtonHeight)
+    $b.UseVisualStyleBackColor = $true
+    return $b
+}
+
+function New-Grid {
+    # 行を上から順に追加していく表 (TableLayoutPanel)。$Columns は列ごとの幅 ('Auto' / '100%' / 数値 (ピクセル))
+    param([object[]]$Columns, [string]$Name = '')
+    $g = New-Object System.Windows.Forms.TableLayoutPanel
+    $g.Name = $Name
+    $g.AutoSize = $true
+    $g.AutoSizeMode = [System.Windows.Forms.AutoSizeMode]::GrowAndShrink
+    $g.Margin = New-Object System.Windows.Forms.Padding(0)
+    $g.ColumnCount = $Columns.Length
+    foreach ($c in $Columns) {
+        $spec = [string]$c
+        if ($spec -eq 'Auto') { $style = New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::AutoSize) }
+        elseif ($spec -eq '100%') { $style = New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, [single]100) }
+        else { $style = New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Absolute, [single]$c) }
+        [void]$g.ColumnStyles.Add($style)
+    }
+    return $g
+}
+
+function Add-GridRow {
+    # 表の末尾に 1 行追加する。$Cells の各要素を左の列から配置する ($null の列は空ける)。-Span は 1 つ目の要素をすべての列にまたがって配置する
+    param($Grid, [object[]]$Cells, [switch]$Span)
+    $r = $Grid.RowCount
+    $Grid.RowCount = $r + 1
+    [void]$Grid.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::AutoSize)))
+    for ($i = 0; $i -lt $Cells.Length; $i++) {
+        if ($null -ne $Cells[$i]) { $Grid.Controls.Add($Cells[$i], $i, $r) }
+    }
+    if ($Span) { $Grid.SetColumnSpan($Cells[0], $Grid.ColumnCount) }
+}
+
+function Register-DropTarget {
+    # ファイル・フォルダーを画面にドラッグ＆ドロップして選べるようにする (ファイルは zip ファイル、フォルダーは出力先フォルダー)
+    param($Control)
+    $Control.AllowDrop = $true
+    $Control.Add_DragEnter({
+            if ($_.Data.GetDataPresent([System.Windows.Forms.DataFormats]::FileDrop)) { $_.Effect = [System.Windows.Forms.DragDropEffects]::Copy }
+        })
+    $Control.Add_DragDrop({
+            $paths = $_.Data.GetData([System.Windows.Forms.DataFormats]::FileDrop)
+            if ($null -eq $paths -or $paths.Length -eq 0) { return }
+            $p = [string]$paths[0]
+            if ([System.IO.Directory]::Exists($p)) { $script:Ui.OutBox.Text = $p }
+            else { $script:Ui.ZipBox.Text = $p }
+        })
+    foreach ($child in $Control.Controls) { Register-DropTarget $child }
+}
+
+#endregion
+
+#region ---------- 画面の作成 ----------
+
+function New-MainForm {
+    # メイン画面を作る (部品は $script:Ui に保存する)
+    param([string]$InitialZip)
+    $ui = $script:Ui
+
+    $font = New-Object System.Drawing.Font('Meiryo UI', [single]9)
+    if ($font.Name -ne 'Meiryo UI') { $font = [System.Drawing.SystemFonts]::MessageBoxFont }
+    $em = $font.Height                                   # 寸法の基準 (文字の高さ。画面の拡大率に合わせて大きくなる)
+    $gap = [int][Math]::Ceiling($em * 0.4)
+    $contentWidth = $em * 38
+    $buttonWidth = $em * 6
+    $ui.Em = $em
+    $ui.ButtonHeight = [int][Math]::Ceiling($em * 1.8)
+    $fontBold = New-Object System.Drawing.Font($font, [System.Drawing.FontStyle]::Bold)
+    $fontTitle = New-Object System.Drawing.Font($font.FontFamily, [single]($font.SizeInPoints * 1.4), [System.Drawing.FontStyle]::Bold, [System.Drawing.GraphicsUnit]::Point)
+
+    $form = New-Object System.Windows.Forms.Form
+    $form.Name = 'MainForm'
+    $form.Text = $AppTitle
+    $form.Font = $font
+    $form.ForeColor = $ColorText
+    $form.BackColor = [System.Drawing.Color]::White
+    $form.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::FixedDialog
+    $form.MaximizeBox = $false
+    $form.StartPosition = [System.Windows.Forms.FormStartPosition]::CenterScreen
+    $form.AutoScaleMode = [System.Windows.Forms.AutoScaleMode]::None
+    $form.AutoSize = $true
+    $form.AutoSizeMode = [System.Windows.Forms.AutoSizeMode]::GrowAndShrink
+    $form.Padding = New-Object System.Windows.Forms.Padding($em, $gap, $em, $em)
+    $ui.Form = $form
+
+    $root = New-Grid @(($contentWidth - $buttonWidth), $buttonWidth) 'RootPanel'
+    $root.Dock = [System.Windows.Forms.DockStyle]::Fill
+    $form.Controls.Add($root)
+
+    # ----- 見出し -----
+    Add-GridRow $root @((New-Label $AppTitle $fontTitle $ColorAccent)) -Span
+    Add-GridRow $root @((New-Label 'zip ファイル内のアプリケーションログ・ミドルウェアログを解析し、エラー・警告などのレポートを Excel (xlsx) に出力します。' $null $ColorMuted $gap $contentWidth)) -Span
+
+    # ----- 1. 解析する zip ファイル -----
+    Add-GridRow $root @((New-Label '1. 解析する zip ファイル' $fontBold $ColorAccent $em)) -Span
+    $zipBox = New-Object System.Windows.Forms.TextBox
+    $ui.ZipBox = $zipBox
+    $zipBox.Name = 'ZipPathBox'
+    $zipBox.Anchor = [System.Windows.Forms.AnchorStyles]'Left, Right'
+    $zipBox.Margin = New-Object System.Windows.Forms.Padding(0, $gap, $gap, 0)
+    $zipBrowse = New-Button '参照...' 'ZipBrowseButton' $buttonWidth
+    $zipBrowse.Anchor = [System.Windows.Forms.AnchorStyles]'Left, Right'
+    $zipBrowse.Margin = New-Object System.Windows.Forms.Padding(0, $gap, 0, 0)
+    Add-GridRow $root @($zipBox, $zipBrowse)
+    $zipInfo = New-Label '' $null $ColorMuted $gap $contentWidth
+    $ui.ZipInfo = $zipInfo
+    $zipInfo.Name = 'ZipInfoLabel'
+    Add-GridRow $root @($zipInfo) -Span
+
+    # ----- 2. 出力対象 (コンテナ・ECS サービス) -----
+    Add-GridRow $root @((New-Label '2. 分析して出力する対象' $fontBold $ColorAccent $em)) -Span
+    $targets = New-Grid @('Auto', '100%') 'TargetPanel'
+    $targets.Dock = [System.Windows.Forms.DockStyle]::Fill
+    $targets.Margin = New-Object System.Windows.Forms.Padding(0, $gap, 0, 0)
+
+    $contLabel = New-Label 'コンテナ'
+    $contLabel.Anchor = [System.Windows.Forms.AnchorStyles]::Left
+    $contLabel.Margin = New-Object System.Windows.Forms.Padding(0, 0, $em, 0)
+    $contFlow = New-Object System.Windows.Forms.FlowLayoutPanel
+    $contFlow.AutoSize = $true
+    $contFlow.WrapContents = $false
+    $contFlow.Margin = New-Object System.Windows.Forms.Padding(0)
+    $ui.ContainerChecks = @{}
+    foreach ($c in $KnownContainers) {
+        $cb = New-Object System.Windows.Forms.CheckBox
+        $cb.Name = 'Container_' + $c
+        $cb.Text = $ContainerLabel[$c]
+        $cb.Tag = $c
+        $cb.AutoSize = $true
+        $cb.Checked = $true
+        $cb.Margin = New-Object System.Windows.Forms.Padding(0, 0, $em, 0)
+        $cb.Add_CheckedChanged({ Update-TargetCount })
+        $contFlow.Controls.Add($cb)
+        $ui.ContainerChecks[$c] = $cb
+    }
+    Add-GridRow $targets @($contLabel, $contFlow)
+
+    $svcLabel = New-Label 'ECS サービス' $null $null $gap
+    $svcLabel.Anchor = [System.Windows.Forms.AnchorStyles]'Left, Top'
+    $svcLabel.Margin = New-Object System.Windows.Forms.Padding(0, $gap, $em, 0)
+    $list = New-Object System.Windows.Forms.ListView
+    $ui.ServiceList = $list
+    $list.Name = 'ServiceList'
+    $list.View = [System.Windows.Forms.View]::Details
+    $list.CheckBoxes = $true
+    $list.FullRowSelect = $true
+    $list.MultiSelect = $false
+    $list.HideSelection = $true
+    $list.HeaderStyle = [System.Windows.Forms.ColumnHeaderStyle]::Nonclickable
+    $list.Dock = [System.Windows.Forms.DockStyle]::Fill
+    $list.Height = $em * 8
+    $list.Margin = New-Object System.Windows.Forms.Padding(0, $gap, 0, 0)
+    [void]$list.Columns.Add('サービス名', $em * 12)
+    [void]$list.Columns.Add('front', $em * 5, [System.Windows.Forms.HorizontalAlignment]::Right)
+    [void]$list.Columns.Add('back', $em * 5, [System.Windows.Forms.HorizontalAlignment]::Right)
+    $list.Add_ItemChecked({ if (-not ($script:State.Populating -or $script:State.Loading)) { Update-TargetCount } })
+    $list.Add_ClientSizeChanged({ Update-ServiceColumns })
+    Add-GridRow $targets @($svcLabel, $list)
+
+    $svcFlow = New-Object System.Windows.Forms.FlowLayoutPanel
+    $svcFlow.AutoSize = $true
+    $svcFlow.WrapContents = $false
+    $svcFlow.Margin = New-Object System.Windows.Forms.Padding(0, $gap, 0, 0)
+    $checkAll = New-Button 'すべて選択' 'CheckAllButton' ($em * 5)
+    $checkAll.Margin = New-Object System.Windows.Forms.Padding(0, 0, $gap, 0)
+    $checkAll.Add_Click({ Set-AllServiceChecks $true })
+    $checkNone = New-Button 'すべて解除' 'CheckNoneButton' ($em * 5)
+    $checkNone.Margin = New-Object System.Windows.Forms.Padding(0, 0, $em, 0)
+    $checkNone.Add_Click({ Set-AllServiceChecks $false })
+    $listNote = New-Label 'front / back の数字は zip ファイル内のログのファイル数' $null $ColorMuted
+    $listNote.Anchor = [System.Windows.Forms.AnchorStyles]::Left
+    $svcFlow.Controls.Add($checkAll)
+    $svcFlow.Controls.Add($checkNone)
+    $svcFlow.Controls.Add($listNote)
+    Add-GridRow $targets @($null, $svcFlow)
+    Add-GridRow $root @($targets) -Span
+
+    $targetInfo = New-Label '' $null $ColorMuted $gap $contentWidth
+    $ui.TargetInfo = $targetInfo
+    $targetInfo.Name = 'TargetInfoLabel'
+    Add-GridRow $root @($targetInfo) -Span
+
+    # ----- 3. 出力先フォルダー -----
+    Add-GridRow $root @((New-Label '3. 出力先フォルダー' $fontBold $ColorAccent $em)) -Span
+    $outBox = New-Object System.Windows.Forms.TextBox
+    $ui.OutBox = $outBox
+    $outBox.Name = 'OutputFolderBox'
+    $outBox.Anchor = [System.Windows.Forms.AnchorStyles]'Left, Right'
+    $outBox.Margin = New-Object System.Windows.Forms.Padding(0, $gap, $gap, 0)
+    $outBrowse = New-Button '参照...' 'OutputBrowseButton' $buttonWidth
+    $outBrowse.Anchor = [System.Windows.Forms.AnchorStyles]'Left, Right'
+    $outBrowse.Margin = New-Object System.Windows.Forms.Padding(0, $gap, 0, 0)
+    Add-GridRow $root @($outBox, $outBrowse)
+    Add-GridRow $root @((New-Label 'ファイル名は LogReport_<ECSサービス名>_<コンテナ名>_<実行日時>.xlsx が自動で付きます。' $null $ColorMuted $gap $contentWidth)) -Span
+
+    # ----- 実行結果・ボタン -----
+    $line = New-Object System.Windows.Forms.Label
+    $line.AutoSize = $false
+    $line.Height = 1
+    $line.BackColor = $ColorLine
+    $line.Dock = [System.Windows.Forms.DockStyle]::Fill
+    $line.Margin = New-Object System.Windows.Forms.Padding(0, $em, 0, $gap)
+    Add-GridRow $root @($line) -Span
+    $status = New-Label '' $null $ColorMuted 0 $contentWidth
+    $ui.Status = $status
+    $status.Name = 'StatusLabel'
+    Add-GridRow $root @($status) -Span
+
+    $buttons = New-Grid @('Auto', 'Auto', '100%', 'Auto', 'Auto') 'ButtonPanel'
+    $buttons.Dock = [System.Windows.Forms.DockStyle]::Fill
+    $buttons.Margin = New-Object System.Windows.Forms.Padding(0, $em, 0, 0)
+    $openReport = New-Button 'レポートを開く' 'OpenReportButton' $buttonWidth
+    $ui.OpenReportButton = $openReport
+    $openReport.Margin = New-Object System.Windows.Forms.Padding(0, 0, $gap, 0)
+    $openReport.Add_Click({ Open-LastReport })
+    $openFolder = New-Button '出力先を開く' 'OpenFolderButton' $buttonWidth
+    $openFolder.Margin = New-Object System.Windows.Forms.Padding(0)
+    $openFolder.Add_Click({ Open-OutputFolder })
+    $run = New-Button '実行' 'RunButton' $buttonWidth
+    $run.Font = $fontBold
+    $run.Margin = New-Object System.Windows.Forms.Padding(0, 0, $gap, 0)
+    $run.Add_Click({ Invoke-RunClick })
+    $close = New-Button '閉じる' 'CloseButton' $buttonWidth
+    $close.Margin = New-Object System.Windows.Forms.Padding(0)
+    $close.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
+    Add-GridRow $buttons @($openReport, $openFolder, $null, $run, $close)
+    Add-GridRow $root @($buttons) -Span
+    $form.CancelButton = $close
+
+    # ----- 初期値・イベント -----
+    $zipBox.Text = $InitialZip
+    $outBox.Text = $DefaultOutputDir
+    $zipBrowse.Add_Click({ Select-ZipFile })
+    $outBrowse.Add_Click({ Select-OutputFolder })
+    $zipBox.Add_TextChanged({ Update-Inventory })
+    $form.Add_Shown({ Invoke-FormShown })
+    Register-DropTarget $form
+    Update-Inventory
+    Update-StatusArea
+    return $form
+}
+
+#endregion
+
+#region ---------- 画面の更新 ----------
+
+function Update-Inventory {
+    # zip ファイルの入力欄に合わせて、zip ファイル内のログの情報 (ECS サービスの一覧・ファイル数) を更新する
+    $ui = $script:Ui
+    $text = Get-CleanPathText $ui.ZipBox.Text
+    $path = ConvertTo-FullPath $text
+    $inv = $null
+    $message = ''
+    $color = $ColorMuted
+    if ($text.Length -eq 0) {
+        $message = '[参照...] から zip ファイルを選んでください (input フォルダーが開きます)。zip ファイルはこの画面にドラッグ＆ドロップしても選べます。'
+    }
+    elseif ($null -eq $path) {
+        $message = 'パスの形式が正しくありません。'
+        $color = $ColorAlert
+    }
+    elseif (-not [System.IO.File]::Exists($path)) {
+        $message = 'ファイルが見つかりません。'
+        $color = $ColorAlert
+    }
+    else {
+        $fi = New-Object System.IO.FileInfo($path)
+        $prev = $script:State.Inventory
+        if ($null -ne $prev -and $prev.Path -eq $fi.FullName -and $prev.Length -eq $fi.Length -and $prev.Stamp -eq $fi.LastWriteTimeUtc.Ticks) {
+            return    # 読み込み済みの zip ファイルから変わっていない
+        }
+        $ui.Form.Cursor = [System.Windows.Forms.Cursors]::WaitCursor
+        try {
+            $inv = Get-ZipLogInventory $fi.FullName
+        }
+        catch {
+            $message = 'zip ファイルとして読み込めません: ' + $_.Exception.GetBaseException().Message.Trim()
+            $color = $ColorAlert
+        }
+        finally {
+            $ui.Form.Cursor = [System.Windows.Forms.Cursors]::Default
+        }
+    }
+    if ($null -ne $inv) {
+        if ($inv.Services.Length -eq 0) {
+            $message = 'zip ファイル内に <front|back>/logs/<ECSサービス>/ の構造のログが見つかりません。'
+            $color = $ColorAlert
+        }
+        else {
+            $total = $inv.Containers['front'] + $inv.Containers['back']
+            $message = ('zip ファイル内のログ: ECS サービス {0} 件・{1:N0} ファイル (front {2:N0} / back {3:N0})' -f $inv.Services.Length, $total, $inv.Containers['front'], $inv.Containers['back'])
+            if ($inv.Excluded -gt 0) { $message += ('。mid 配下の perf フォルダー内の {0:N0} ファイルは調査対象外です。' -f $inv.Excluded) }
+            $color = $ColorText
+        }
+    }
+    $script:State.Inventory = $inv
+    $ui.ZipInfo.Text = $message
+    $ui.ZipInfo.ForeColor = $color
+    Update-ServiceList
+}
+
+function Update-ServiceList {
+    # ECS サービスの一覧を、zip ファイル内のサービス (zip ファイルを読み込めていない場合は既知のサービス) で作り直す。
+    # チェックの状態はサービス名ごとに引き継ぐ (新しく現れたサービスはチェックした状態にする)
+    $list = $script:Ui.ServiceList
+    $inv = $script:State.Inventory
+    $checked = @{}
+    foreach ($item in $list.Items) { $checked[[string]$item.Tag] = $item.Checked }
+    $rows = New-Object System.Collections.Generic.List[object]
+    if ($null -ne $inv) {
+        foreach ($s in $inv.Services) { $rows.Add(@($s.Name, (Format-Count $s['front']), (Format-Count $s['back']))) }
+    }
+    else {
+        $names = @($checked.Keys | Sort-Object)
+        if ($names.Length -eq 0) { $names = $KnownServices }
+        foreach ($n in $names) { $rows.Add(@($n, '', '')) }
+    }
+    $script:State.Populating = $true
+    $list.BeginUpdate()
+    try {
+        $list.Items.Clear()
+        foreach ($r in $rows) {
+            $item = New-Object System.Windows.Forms.ListViewItem([string]$r[0])
+            [void]$item.SubItems.Add([string]$r[1])
+            [void]$item.SubItems.Add([string]$r[2])
+            $item.Tag = [string]$r[0]
+            $item.Checked = $true
+            if ($checked.ContainsKey([string]$r[0])) { $item.Checked = $checked[[string]$r[0]] }
+            [void]$list.Items.Add($item)
+        }
+    }
+    finally {
+        $list.EndUpdate()
+        $script:State.Populating = $false
+    }
+    Update-ServiceColumns
+    Update-TargetCount
+}
+
+function Update-ServiceColumns {
+    # ECS サービス名の列を一覧の幅いっぱいに広げる (縦のスクロールバーの分は空けておく)
+    $list = $script:Ui.ServiceList
+    $w = $list.ClientSize.Width - [System.Windows.Forms.SystemInformation]::VerticalScrollBarWidth - $list.Columns[1].Width - $list.Columns[2].Width
+    if ($w -gt $script:Ui.Em * 6) { $list.Columns[0].Width = $w }
+}
+
+function Set-AllServiceChecks {
+    param([bool]$Checked)
+    $script:State.Populating = $true
+    try {
+        foreach ($item in $script:Ui.ServiceList.Items) { $item.Checked = $Checked }
+    }
+    finally {
+        $script:State.Populating = $false
+    }
+    Update-TargetCount
+}
+
+function Get-CheckedContainers {
+    foreach ($c in $KnownContainers) {
+        if ($script:Ui.ContainerChecks[$c].Checked) { $c }
+    }
+}
+
+function Get-CheckedServices {
+    foreach ($item in $script:Ui.ServiceList.Items) {
+        if ($null -ne $item -and $item.Checked) { [string]$item.Tag }
+    }
+}
+
+function Update-TargetCount {
+    # 選んだ出力対象に該当するログのファイル数を表示する
+    $ui = $script:Ui
+    $inv = $script:State.Inventory
+    $conts = @(Get-CheckedContainers)
+    $svcs = @(Get-CheckedServices)
+    $color = $ColorAlert
+    if ($conts.Length -eq 0) {
+        $text = 'コンテナを 1 つ以上選んでください。'
+    }
+    elseif ($svcs.Length -eq 0) {
+        $text = 'ECS サービスを 1 つ以上選んでください。'
+    }
+    elseif ($null -eq $inv) {
+        $text = '解析対象のファイル数は、zip ファイルを選ぶと表示します。'
+        $color = $ColorMuted
+    }
+    else {
+        $n = Get-TargetFileCount $inv $conts $svcs
+        if ($n -eq 0) {
+            $text = '選んだコンテナと ECS サービスの組み合わせに該当するログがありません。'
+        }
+        else {
+            $detail = @($conts | ForEach-Object { '{0} {1:N0}' -f $_, (Get-TargetFileCount $inv @($_) $svcs) }) -join ' / '
+            $text = ('解析対象: {0:N0} ファイル ({1})' -f $n, $detail)
+            $color = $ColorAccent
+        }
+    }
+    $ui.TargetInfo.Text = $text
+    $ui.TargetInfo.ForeColor = $color
+}
+
+function Update-StatusArea {
+    # 直前の解析の結果を表示する
+    $ui = $script:Ui
+    $r = $script:State.LastResult
+    if ($null -eq $r) {
+        $ui.Status.Text = '[実行] を押すと解析を始めます。解析の進行状況はコンソール画面 (黒い画面) に表示されます。'
+        $ui.Status.ForeColor = $ColorMuted
+    }
+    elseif ($r.Success) {
+        $text = ('前回の解析: 完了 (所要時間 {0})  {1}' -f (Format-Elapsed $r.Elapsed), [System.IO.Path]::GetFileName($r.Report))
+        if ($r.WarningCount -gt 0) { $text += ("`n警告が {0} 件あります。内容はコンソール画面で確認してください。" -f $r.WarningCount) }
+        $ui.Status.Text = $text
+        $ui.Status.ForeColor = $ColorAccent
+    }
+    else {
+        $msg = $r.Message
+        if ($msg.Length -gt 300) { $msg = $msg.Substring(0, 300) + '…' }
+        $ui.Status.Text = "前回の解析: エラーで終了しました。詳細はコンソール画面を確認してください。`n" + $msg
+        $ui.Status.ForeColor = $ColorAlert
+    }
+    $ui.OpenReportButton.Enabled = ($null -ne $r -and $r.Success -and [System.IO.File]::Exists($r.Report))
+}
+
+#endregion
+
+#region ---------- 画面の操作 ----------
+
+function Select-ZipFile {
+    $ui = $script:Ui
+    $dlg = New-Object System.Windows.Forms.OpenFileDialog
+    try {
+        $dlg.Title = '解析する zip ファイルを選択'
+        $dlg.Filter = 'zip ファイル (*.zip)|*.zip|すべてのファイル (*.*)|*.*'
+        $dlg.RestoreDirectory = $true
+        # 選んでいる zip ファイルがあればそのフォルダー、なければ input フォルダーを開く
+        $dir = $DefaultInputDir
+        $current = ConvertTo-FullPath $ui.ZipBox.Text
+        if ($null -ne $current) {
+            if ([System.IO.File]::Exists($current)) {
+                $dir = [System.IO.Path]::GetDirectoryName($current)
+                $dlg.FileName = [System.IO.Path]::GetFileName($current)
+            }
+            elseif ([System.IO.Directory]::Exists([System.IO.Path]::GetDirectoryName($current))) {
+                $dir = [System.IO.Path]::GetDirectoryName($current)
+            }
+        }
+        if (-not [System.IO.Directory]::Exists($dir)) { $dir = $ToolRoot }
+        $dlg.InitialDirectory = $dir
+        if ($dlg.ShowDialog($ui.Form) -eq [System.Windows.Forms.DialogResult]::OK) {
+            $ui.ZipBox.Text = $dlg.FileName
+        }
+    }
+    finally {
+        $dlg.Dispose()
+    }
+}
+
+function Select-OutputFolder {
+    $ui = $script:Ui
+    $dlg = New-Object System.Windows.Forms.FolderBrowserDialog
+    try {
+        $dlg.Description = 'レポート (xlsx) の出力先フォルダーを選んでください。'
+        $dlg.ShowNewFolderButton = $true
+        $current = ConvertTo-FullPath $ui.OutBox.Text
+        if ($null -ne $current -and [System.IO.Directory]::Exists($current)) { $dlg.SelectedPath = $current }
+        elseif ([System.IO.Directory]::Exists($DefaultOutputDir)) { $dlg.SelectedPath = $DefaultOutputDir }
+        if ($dlg.ShowDialog($ui.Form) -eq [System.Windows.Forms.DialogResult]::OK) {
+            $ui.OutBox.Text = $dlg.SelectedPath
+        }
+    }
+    finally {
+        $dlg.Dispose()
+    }
+}
+
+function Open-LastReport {
+    $r = $script:State.LastResult
+    if ($null -eq $r -or -not $r.Success) { return }
+    if (-not [System.IO.File]::Exists($r.Report)) {
+        Show-Message ("レポートが見つかりません。`n{0}" -f $r.Report)
+        return
+    }
+    try {
+        Open-ShellItem $r.Report
+    }
+    catch {
+        Show-Message ("レポートを開けません。`n{0}`n`n{1}" -f $r.Report, $_.Exception.GetBaseException().Message) ([System.Windows.Forms.MessageBoxIcon]::Error)
+    }
+}
+
+function Open-OutputFolder {
+    $dir = ConvertTo-FullPath $script:Ui.OutBox.Text
+    if ($null -eq $dir) {
+        Show-Message '出力先フォルダーを指定してください。'
+        return
+    }
+    if (-not [System.IO.Directory]::Exists($dir)) {
+        Show-Message ("出力先フォルダーがまだありません。[実行] すると作成します。`n{0}" -f $dir) ([System.Windows.Forms.MessageBoxIcon]::Information)
+        return
+    }
+    try {
+        # 直前に出力したレポートがこのフォルダーにあれば、そのファイルを選んだ状態で開く
+        $r = $script:State.LastResult
+        if ($null -ne $r -and $r.Success -and [System.IO.File]::Exists($r.Report) -and (Test-SamePath ([System.IO.Path]::GetDirectoryName($r.Report)) $dir)) {
+            Open-ShellItem 'explorer.exe' ('/select,"{0}"' -f $r.Report)
+        }
+        else {
+            Open-ShellItem $dir
+        }
+    }
+    catch {
+        Show-Message ("出力先フォルダーを開けません。`n{0}`n`n{1}" -f $dir, $_.Exception.GetBaseException().Message) ([System.Windows.Forms.MessageBoxIcon]::Error)
+    }
+}
+
+function Get-RunRequest {
+    # 画面の入力内容を確認して解析の条件を返す。問題がある場合はメッセージを表示して $null を返す
+    $ui = $script:Ui
+
+    # ----- zip ファイル -----
+    $zipText = Get-CleanPathText $ui.ZipBox.Text
+    $zip = ConvertTo-FullPath $zipText
+    $problem = $null
+    if ($zipText.Length -eq 0) { $problem = '解析する zip ファイルを選んでください。' }
+    elseif ($null -eq $zip) { $problem = "zip ファイルのパスの形式が正しくありません。`n$zipText" }
+    elseif (-not [System.IO.File]::Exists($zip)) { $problem = "zip ファイルが見つかりません。`n$zip" }
+    if ($null -ne $problem) {
+        Show-Message $problem
+        [void]$ui.ZipBox.Focus()
+        return $null
+    }
+    Update-Inventory    # 選んだあとで zip ファイルが更新された場合に備えて確認し直す
+    $inv = $script:State.Inventory
+    if ($null -eq $inv -or $inv.Services.Length -eq 0) {
+        Show-Message $ui.ZipInfo.Text
+        return $null
+    }
+
+    # ----- 出力対象 -----
+    $conts = @(Get-CheckedContainers)
+    $svcs = @(Get-CheckedServices)
+    if ($conts.Length -eq 0) { Show-Message 'コンテナを 1 つ以上選んでください。'; return $null }
+    if ($svcs.Length -eq 0) { Show-Message 'ECS サービスを 1 つ以上選んでください。'; return $null }
+    $count = Get-TargetFileCount $inv $conts $svcs
+    if ($count -eq 0) {
+        Show-Message "選んだコンテナと ECS サービスの組み合わせに該当するログがありません。`nECS サービスの一覧の front / back のファイル数を確認してください。"
+        return $null
+    }
+
+    # ----- 出力先フォルダー (ない場合は作成する) -----
+    $outText = Get-CleanPathText $ui.OutBox.Text
+    $out = ConvertTo-FullPath $outText
+    $problem = $null
+    if ($outText.Length -eq 0) { $problem = '出力先フォルダーを指定してください。' }
+    elseif ($null -eq $out) { $problem = "出力先フォルダーのパスの形式が正しくありません。`n$outText" }
+    elseif ([System.IO.File]::Exists($out)) { $problem = "出力先にはフォルダーを指定してください (同じ名前のファイルがあります)。`n$out" }
+    if ($null -ne $problem) {
+        Show-Message $problem
+        [void]$ui.OutBox.Focus()
+        return $null
+    }
+    if (-not [System.IO.Directory]::Exists($out)) {
+        if (-not (Test-SamePath $out $DefaultOutputDir)) {
+            if (-not (Confirm-Message "出力先フォルダーがありません。作成しますか？`n$out")) { return $null }
+        }
+        try {
+            [void][System.IO.Directory]::CreateDirectory($out)
+        }
+        catch {
+            Show-Message ("出力先フォルダーを作成できません。`n{0}`n`n{1}" -f $out, $_.Exception.GetBaseException().Message) ([System.Windows.Forms.MessageBoxIcon]::Error)
+            return $null
+        }
+    }
+
+    # すべて選んだ場合は all を渡す (Invoke-LogAnalysis.ps1 を -Container / -Service を省略して実行した場合と同じ)
+    $contParam = $conts
+    $contText = $conts -join ', '
+    if ($conts.Length -eq $KnownContainers.Length) {
+        $contParam = @('all')
+        $contText = 'すべて (' + $contText + ')'
+    }
+    $svcParam = $svcs
+    $svcText = $svcs -join ', '
+    if ($svcs.Length -eq $ui.ServiceList.Items.Count) {
+        $svcParam = @('all')
+        $svcText = 'すべて (' + $svcText + ')'
+    }
+    return [pscustomobject]@{
+        ZipPath = $zip; Containers = $contParam; Services = $svcParam; OutputDir = $out
+        ContainerText = $contText; ServiceText = $svcText; FileCount = $count
+    }
+}
+
+function Invoke-RunClick {
+    $request = Get-RunRequest
+    if ($null -eq $request) { return }
+    $script:State.Request = $request
+    $script:Ui.Form.DialogResult = [System.Windows.Forms.DialogResult]::OK    # 画面を閉じて解析を始める
+}
+
+function Invoke-FormShown {
+    $form = $script:Ui.Form
+    # 一覧のチェックの変更を受け付け、表示し終えた状態で解析対象のファイル数を数え直す
+    $script:State.Loading = $false
+    Update-ServiceColumns
+    Update-TargetCount
+    # コンソール画面より前に表示する
+    $form.TopMost = $true
+    $form.TopMost = $false
+    $form.Activate()
+    if ($script:State.NoticePending) {
+        $script:State.NoticePending = $false
+        $form.Refresh()
+        Show-RunNotice
+    }
+}
+
+function Show-RunNotice {
+    # 解析の結果をメッセージで知らせる (完了した場合は、レポートを開くか確認する)
+    $r = $script:State.LastResult
+    if ($null -eq $r) { return }
+    if ($r.Success) {
+        $text = ("解析が完了しました。(所要時間 {0})`n`n出力ファイル:`n{1}" -f (Format-Elapsed $r.Elapsed), $r.Report)
+        if ($r.WarningCount -gt 0) { $text += ("`n`n※ 警告が {0} 件あります。内容はコンソール画面で確認してください。" -f $r.WarningCount) }
+        $text += "`n`nレポートを開きますか？"
+        if (Confirm-Message $text ([System.Windows.Forms.MessageBoxIcon]::Information)) { Open-LastReport }
+    }
+    else {
+        Show-Message ("解析中にエラーが発生しました。`n`n{0}`n`n詳細はコンソール画面を確認してください。" -f $r.Message) ([System.Windows.Forms.MessageBoxIcon]::Error)
+    }
+}
+
+#endregion
+
+#region ---------- 解析の実行 ----------
+
+function Invoke-AnalysisRun {
+    # Invoke-LogAnalysis.ps1 を実行する (進行状況はコンソール画面に表示される)
+    param($Request)
+    $line = '=' * 78
+    Write-Host ''
+    Write-Host $line -ForegroundColor DarkCyan
+    Write-Host ('解析を開始します ({0})' -f (Get-Date).ToString('yyyy/MM/dd HH:mm:ss')) -ForegroundColor Cyan
+    Write-Host ('  zip ファイル     : {0}' -f $Request.ZipPath)
+    Write-Host ('  コンテナ         : {0}' -f $Request.ContainerText)
+    Write-Host ('  ECS サービス     : {0}' -f $Request.ServiceText)
+    Write-Host ('  出力先フォルダー : {0}' -f $Request.OutputDir)
+    Write-Host $line -ForegroundColor DarkCyan
+    Set-ConsoleTitle ('{0} - 解析中: {1}' -f $AppTitle, [System.IO.Path]::GetFileName($Request.ZipPath))
+
+    $params = @{
+        ZipPath    = $Request.ZipPath
+        Container  = $Request.Containers
+        Service    = $Request.Services
+        OutputPath = $Request.OutputDir
+        PassThru   = $true
+    }
+    $result = [pscustomobject]@{ Success = $false; Report = $null; Elapsed = [TimeSpan]::Zero; WarningCount = 0; Message = '' }
+    $runWarnings = $null
+    $watch = [System.Diagnostics.Stopwatch]::StartNew()
+    try {
+        $output = & $MainScript @params -WarningVariable runWarnings
+        $report = @($output | Where-Object { $_ -is [System.IO.FileInfo] }) | Select-Object -Last 1
+        if ($null -eq $report) { throw '出力したレポートのファイルを確認できませんでした。' }
+        $result.Success = $true
+        $result.Report = $report.FullName
+    }
+    catch {
+        $result.Message = $_.Exception.Message
+        Write-Host ''
+        Write-Host ($_ | Out-String) -ForegroundColor Red
+    }
+    finally {
+        $watch.Stop()
+        Write-Progress -Activity $AppTitle -Completed     # エラーで中断した場合に進行状況バーが残らないようにする
+        Set-ConsoleTitle $AppTitle
+    }
+    $result.Elapsed = $watch.Elapsed
+    if ($null -ne $runWarnings) { $result.WarningCount = @($runWarnings).Count }
+
+    Write-Host ''
+    if ($result.Success) {
+        Write-Host ('解析が完了しました (所要時間 {0})。画面に戻ります。' -f (Format-Elapsed $result.Elapsed)) -ForegroundColor Green
+    }
+    else {
+        Write-Host 'エラーで終了しました。画面に戻ります。' -ForegroundColor Red
+    }
+    $script:State.LastResult = $result
+    $script:State.NoticePending = $true
+}
+
+#endregion
+
+#region ---------- 起動 ----------
+
+Set-ConsoleTitle $AppTitle
+Write-Host $AppTitle -ForegroundColor Cyan
+Write-Host '  画面で zip ファイル・出力対象・出力先フォルダーを選んで [実行] を押してください。'
+Write-Host '  解析の進行状況はこのウィンドウに表示されます。画面を閉じると終了します。'
+
+if (-not (Test-Path -LiteralPath $MainScript -PathType Leaf)) {
+    $msg = "解析スクリプトが見つかりません。`n$MainScript`n`nこのスクリプトと同じフォルダーに Invoke-LogAnalysis.ps1 を置いてください。"
+    Write-Host $msg -ForegroundColor Red
+    Show-Message $msg ([System.Windows.Forms.MessageBoxIcon]::Error)
+    exit 1
+}
+
+# input / output フォルダーがなければ作成する (作成できない場合も画面は表示する)
+foreach ($dir in @($DefaultInputDir, $DefaultOutputDir)) {
+    if (-not [System.IO.Directory]::Exists($dir)) {
+        try { [void][System.IO.Directory]::CreateDirectory($dir) }
+        catch { Write-Warning ('フォルダーを作成できません: {0} ({1})' -f $dir, $_.Exception.GetBaseException().Message) }
+    }
+}
+
+# 最初に選んでおく zip ファイル: bat にドラッグ＆ドロップされたファイル → input フォルダーにある唯一の zip ファイル
+$initialZip = ''
+if ((Get-CleanPathText $ZipPath).Length -gt 0) {
+    $initialZip = Get-CleanPathText $ZipPath
+    # コマンドプロンプトから相対パスで指定された場合は、カレントフォルダーを基準にする
+    try { $initialZip = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($initialZip) } catch { }
+}
+elseif ([System.IO.Directory]::Exists($DefaultInputDir)) {
+    $zips = @(Get-ChildItem -LiteralPath $DefaultInputDir -File | Where-Object { $_.Extension -eq '.zip' })
+    if ($zips.Length -eq 1) { $initialZip = $zips[0].FullName }
+}
+
+[System.Windows.Forms.Application]::EnableVisualStyles()
+# 画面の操作中に想定外のエラーが発生した場合も、メッセージを表示して画面を使い続けられるようにする
+[System.Windows.Forms.Application]::add_ThreadException({
+        param($s, $e)
+        Write-Host ('画面の処理でエラーが発生しました: ' + $e.Exception.ToString()) -ForegroundColor Red
+        Show-Message ("画面の処理でエラーが発生しました。`n`n" + $e.Exception.GetBaseException().Message) ([System.Windows.Forms.MessageBoxIcon]::Error)
+    })
+
+$form = New-MainForm $initialZip
+try {
+    # [実行] で画面を閉じたら解析し、終わったら画面に戻る。[閉じる] で終了する
+    while ($true) {
+        $script:State.Loading = $true      # 表示し終えるまで (Invoke-FormShown) はチェックの変更を無視する
+        if ($form.ShowDialog() -ne [System.Windows.Forms.DialogResult]::OK) { break }
+        Invoke-AnalysisRun $script:State.Request
+        Update-StatusArea
+    }
+}
+finally {
+    $form.Dispose()
+}
+
+#endregion

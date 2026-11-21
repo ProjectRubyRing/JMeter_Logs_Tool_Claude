@@ -33,6 +33,9 @@
 
     Excel 本体や追加モジュールは不要です(Windows PowerShell 5.1 / PowerShell 7 で動作)。
 
+    画面から zip ファイル・出力対象・出力先を選んで実行する場合は、同じフォルダーの Invoke-LogAnalysis.bat を
+    ダブルクリックします (画面は Invoke-LogAnalysisGui.ps1)。
+
 .PARAMETER ZipPath
     解析対象の zip アーカイブ。既定値は .\logs_today.zip
 
@@ -100,6 +103,10 @@
 
 .PARAMETER KeepWork
     正常終了後も作業フォルダーを削除しません。
+
+.PARAMETER PassThru
+    レポートの出力後、出力した xlsx ファイル (FileInfo) を返します。
+    画面 (Invoke-LogAnalysisGui.ps1) が出力ファイルを受け取るために使います。
 
 .EXAMPLE
     .\Invoke-LogAnalysis.ps1
@@ -173,7 +180,9 @@ param(
 
     [switch]$Restart,
 
-    [switch]$KeepWork
+    [switch]$KeepWork,
+
+    [switch]$PassThru
 )
 
 Set-StrictMode -Version 3.0
@@ -4025,5 +4034,7 @@ if ($hasSearch) {
 }
 if ($KeepWork) { Write-Host ('作業フォルダー  : {0}' -f $workDir) }
 Write-Host ('出力ファイル    : {0}' -f $outFull)
+
+if ($PassThru) { Get-Item -LiteralPath $outFull }
 
 #endregion

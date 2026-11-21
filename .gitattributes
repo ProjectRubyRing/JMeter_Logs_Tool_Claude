@@ -1,0 +1,3 @@
+# cmd.exe は改行が CRLF の bat を前提とするため、bat はチェックアウト時に必ず CRLF にする
+*.bat text eol=crlf
+*.cmd text eol=crlf

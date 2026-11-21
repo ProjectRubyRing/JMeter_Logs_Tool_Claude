@@ -1,0 +1,5 @@
+# 画面 (Invoke-LogAnalysis.bat) の入力・出力フォルダーの中身 (ログの zip ファイル・作業フォルダー・レポート) は管理しない
+/input/*
+!/input/.gitkeep
+/output/*
+!/output/.gitkeep
