@@ -10,6 +10,8 @@
         input フォルダーに zip ファイルが 1 つだけある場合は、その zip ファイルを選んだ状態で起動します。
       - zip ファイルを選ぶと、zip 内のログ (<front|back>/logs/<ECSサービス>/...) のファイル数を
         コンテナ・ECS サービスごとに表示します。出力対象とするコンテナと ECS サービスはチェックで選びます。
+      - GC ログ (mid 配下の gc.log で始まるファイル) を解析して GC の分析・グラフのシートを出力するかをチェックで選びます
+        (Invoke-LogAnalysis.ps1 の -GcLog。既定はチェックあり)。
       - 出力先フォルダーの既定値は、このスクリプトと同じフォルダーの output フォルダーです。
         出力ファイル名は LogReport_<ECSサービス名>_<コンテナ名>_yyyyMMdd_HHmmss.xlsx が自動で付きます。
 
@@ -52,6 +54,7 @@ $roI = [System.Text.RegularExpressions.RegexOptions]'IgnoreCase'
 $ReZipPath = New-Object regex('(?:^|/)(?<c>front|back)/logs/(?<s>[^/]+)/(?<rest>.+)$', $roI)
 $ReExcludePath = New-Object regex('(?:^|/)mid/(?:[^/]+/)*?perf/', $roI)
 $ReSkipExt = New-Object regex('\.(?:zip|jar|war|ear|class|hprof|png|jpe?g|gif|pdf|bin|exe|dll|so|7z|tar|tgz|bz2|xz|jfr)$', $roI)
+$ReGcFile = New-Object regex('^gc\.log', $roI)      # GC ログ: mid 配下のファイル名が gc.log で始まるファイル (Invoke-LogAnalysis.ps1 の $ReGcFile と同じ)
 
 # 配色 (Invoke-LogAnalysis.ps1 が出力する Excel と同じモノトーン基調)
 $ColorText = [System.Drawing.ColorTranslator]::FromHtml('#333333')
@@ -94,9 +97,11 @@ function Get-ZipLogInventory {
             if ($parts.Length -gt 1 -and $parts[0] -ne 'mid') { continue }    # サービス直下 (アプリケーションログ) と mid 配下 (ミドルウェアログ) が対象
             $c = $m.Groups['c'].Value.ToLowerInvariant()
             $s = $m.Groups['s'].Value
-            if (-not $byService.ContainsKey($s)) { $byService[$s] = @{ Name = $s; front = 0; back = 0 } }
+            if (-not $byService.ContainsKey($s)) { $byService[$s] = @{ Name = $s; front = 0; back = 0; gc_front = 0; gc_back = 0 } }
             $byService[$s][$c] += 1
             $perContainer[$c] += 1
+            # GC ログ (mid 配下の gc.log*) のファイル数
+            if ($parts.Length -gt 1 -and $ReGcFile.IsMatch($entry.Name)) { $byService[$s]['gc_' + $c] += 1 }
         }
     }
     finally {
@@ -110,12 +115,12 @@ function Get-ZipLogInventory {
 }
 
 function Get-TargetFileCount {
-    # 選んだコンテナ × ECS サービスのログのファイル数
-    param($Inventory, [string[]]$Containers, [string[]]$Services)
+    # 選んだコンテナ × ECS サービスのログのファイル数 (Prefix に 'gc_' を指定すると GC ログのファイル数)
+    param($Inventory, [string[]]$Containers, [string[]]$Services, [string]$Prefix = '')
     $n = 0
     foreach ($svc in $Inventory.Services) {
         if ($Services -notcontains $svc.Name) { continue }
-        foreach ($c in $Containers) { $n += $svc[$c] }
+        foreach ($c in $Containers) { $n += $svc[$Prefix + $c] }
     }
     return $n
 }
@@ -402,6 +407,25 @@ function New-MainForm {
     $svcFlow.Controls.Add($checkNone)
     $svcFlow.Controls.Add($listNote)
     Add-GridRow $targets @($null, $svcFlow)
+
+    # GC ログ (mid 配下の gc.log*) を解析して出力するか
+    $gcLabel = New-Label 'GC ログ'
+    $gcLabel.Anchor = [System.Windows.Forms.AnchorStyles]::Left
+    $gcLabel.Margin = New-Object System.Windows.Forms.Padding(0, $em, $em, 0)
+    $gcCheck = New-Object System.Windows.Forms.CheckBox
+    $ui.GcCheck = $gcCheck
+    $gcCheck.Name = 'GcLogCheck'
+    $gcCheck.Text = 'GC ログ (gc.log*) を解析して、GC の分析・グラフを出力する'
+    $gcCheck.AutoSize = $true
+    $gcCheck.Checked = $true
+    $gcCheck.Margin = New-Object System.Windows.Forms.Padding(0, $em, 0, 0)
+    $gcCheck.Add_CheckedChanged({ Update-TargetCount })
+    Add-GridRow $targets @($gcLabel, $gcCheck)
+    $gcInfo = New-Label '' $null $ColorMuted 0 ($contentWidth - $em * 6)
+    $ui.GcInfo = $gcInfo
+    $gcInfo.Name = 'GcInfoLabel'
+    $gcInfo.Margin = New-Object System.Windows.Forms.Padding(0, ([int]($gap / 2)), 0, 0)
+    Add-GridRow $targets @($null, $gcInfo)
     Add-GridRow $root @($targets) -Span
 
     $targetInfo = New-Label '' $null $ColorMuted $gap $contentWidth
@@ -627,6 +651,19 @@ function Update-TargetCount {
     }
     $ui.TargetInfo.Text = $text
     $ui.TargetInfo.ForeColor = $color
+
+    # GC ログ: 選んだ出力対象の gc.log* のファイル数
+    $gcText = ''
+    if ($null -eq $inv) {
+        $gcText = '対象の gc.log* のファイル数は、zip ファイルを選ぶと表示します。'
+    }
+    elseif ($conts.Length -gt 0 -and $svcs.Length -gt 0) {
+        $gn = Get-TargetFileCount $inv $conts $svcs 'gc_'
+        if ($gn -eq 0) { $gcText = '選んだ出力対象に gc.log* のファイルはありません (GC のシートは出力されません)。' }
+        elseif ($ui.GcCheck.Checked) { $gcText = ('対象の gc.log*: {0:N0} ファイル (GC分析・GC所見・GCグラフ など 7 シートを追加。ファイルが多いと解析に時間がかかります)' -f $gn) }
+        else { $gcText = ('対象の gc.log*: {0:N0} ファイル (チェックすると GC の分析・グラフを出力します)' -f $gn) }
+    }
+    $ui.GcInfo.Text = $gcText
 }
 
 function Update-StatusArea {
@@ -816,9 +853,15 @@ function Get-RunRequest {
         $svcParam = @('all')
         $svcText = 'すべて (' + $svcText + ')'
     }
+    # GC ログを解析して出力するか
+    $gcLog = [bool]$ui.GcCheck.Checked
+    $gcCount = Get-TargetFileCount $inv $conts $svcs 'gc_'
+    $gcText = '出力しない'
+    if ($gcLog) { $gcText = ('出力する (gc.log* {0:N0} ファイル)' -f $gcCount) }
     return [pscustomobject]@{
         ZipPath = $zip; Containers = $contParam; Services = $svcParam; OutputDir = $out
         ContainerText = $contText; ServiceText = $svcText; FileCount = $count
+        GcLog = $gcLog; GcText = $gcText
     }
 }
 
@@ -875,6 +918,7 @@ function Invoke-AnalysisRun {
     Write-Host ('  zip ファイル     : {0}' -f $Request.ZipPath)
     Write-Host ('  コンテナ         : {0}' -f $Request.ContainerText)
     Write-Host ('  ECS サービス     : {0}' -f $Request.ServiceText)
+    Write-Host ('  GC ログ          : {0}' -f $Request.GcText)
     Write-Host ('  出力先フォルダー : {0}' -f $Request.OutputDir)
     Write-Host $line -ForegroundColor DarkCyan
     Set-ConsoleTitle ('{0} - 解析中: {1}' -f $AppTitle, [System.IO.Path]::GetFileName($Request.ZipPath))
@@ -884,6 +928,7 @@ function Invoke-AnalysisRun {
         Container  = $Request.Containers
         Service    = $Request.Services
         OutputPath = $Request.OutputDir
+        GcLog      = [bool]$Request.GcLog
         PassThru   = $true
     }
     $result = [pscustomobject]@{ Success = $false; Report = $null; Elapsed = [TimeSpan]::Zero; WarningCount = 0; Message = '' }
