@@ -46,15 +46,8 @@ $MainScript = Join-Path $ToolRoot 'Invoke-LogAnalysis.ps1'
 $DefaultInputDir = Join-Path $ToolRoot 'input'      # zip ファイルを選ぶときに開くフォルダー
 $DefaultOutputDir = Join-Path $ToolRoot 'output'    # 出力先フォルダーの既定値
 
-# zip 内のログの分類。Invoke-LogAnalysis.ps1 の $KnownContainers / $ContainerLabel / $ReZipPath / $ReExcludePath / $ReSkipExt と同じ規則にすること
-$KnownContainers = @('front', 'back')
-$ContainerLabel = @{ front = 'フロントコンテナ (front)'; back = 'バックコンテナ (back)' }
+. (Join-Path $ToolRoot 'LogArchive.ps1')
 $KnownServices = @('inter-api', 'intra-api', 'intra-web', 'sf-api')    # zip ファイルを選ぶ前に一覧に表示する ECS サービス
-$roI = [System.Text.RegularExpressions.RegexOptions]'IgnoreCase'
-$ReZipPath = New-Object regex('(?:^|/)(?<c>front|back)/logs/(?<s>[^/]+)/(?<rest>.+)$', $roI)
-$ReExcludePath = New-Object regex('(?:^|/)mid/(?:[^/]+/)*?perf/', $roI)
-$ReSkipExt = New-Object regex('\.(?:zip|jar|war|ear|class|hprof|png|jpe?g|gif|pdf|bin|exe|dll|so|7z|tar|tgz|bz2|xz|jfr)$', $roI)
-$ReGcFile = New-Object regex('^gc\.log', $roI)      # GC ログ: mid 配下のファイル名が gc.log で始まるファイル (Invoke-LogAnalysis.ps1 の $ReGcFile と同じ)
 
 # 配色 (Invoke-LogAnalysis.ps1 が出力する Excel と同じモノトーン基調)
 $ColorText = [System.Drawing.ColorTranslator]::FromHtml('#333333')
@@ -76,43 +69,6 @@ $script:State = @{
 #endregion
 
 #region ---------- zip ファイル内のログの確認 ----------
-
-function Get-ZipLogInventory {
-    # zip ファイル内のログを Invoke-LogAnalysis.ps1 と同じ規則で分類し、コンテナ・ECS サービスごとのファイル数を数える
-    param([string]$Path)
-    $byService = New-Object 'System.Collections.Generic.SortedDictionary[string,object]' ([System.StringComparer]::OrdinalIgnoreCase)
-    $perContainer = @{ front = 0; back = 0 }
-    $excluded = 0
-    $zip = [System.IO.Compression.ZipFile]::OpenRead($Path)
-    try {
-        foreach ($entry in $zip.Entries) {
-            if ($entry.Name.Length -eq 0) { continue }                         # フォルダー
-            $p = $entry.FullName.Replace('\', '/')
-            if ($p.EndsWith('/')) { continue }
-            if ($ReExcludePath.IsMatch($p)) { $excluded++; continue }         # mid 配下の perf フォルダー内 (調査対象外)
-            if ($ReSkipExt.IsMatch($p)) { continue }
-            $m = $ReZipPath.Match($p)
-            if (-not $m.Success) { continue }
-            $parts = $m.Groups['rest'].Value.Split('/')
-            if ($parts.Length -gt 1 -and $parts[0] -ne 'mid') { continue }    # サービス直下 (アプリケーションログ) と mid 配下 (ミドルウェアログ) が対象
-            $c = $m.Groups['c'].Value.ToLowerInvariant()
-            $s = $m.Groups['s'].Value
-            if (-not $byService.ContainsKey($s)) { $byService[$s] = @{ Name = $s; front = 0; back = 0; gc_front = 0; gc_back = 0 } }
-            $byService[$s][$c] += 1
-            $perContainer[$c] += 1
-            # GC ログ (mid 配下の gc.log*) のファイル数
-            if ($parts.Length -gt 1 -and $ReGcFile.IsMatch($entry.Name)) { $byService[$s]['gc_' + $c] += 1 }
-        }
-    }
-    finally {
-        $zip.Dispose()
-    }
-    $fi = New-Object System.IO.FileInfo($Path)
-    return [pscustomobject]@{
-        Path = $fi.FullName; Length = $fi.Length; Stamp = $fi.LastWriteTimeUtc.Ticks
-        Services = @($byService.Values); Containers = $perContainer; Excluded = $excluded
-    }
-}
 
 function Get-TargetFileCount {
     # 選んだコンテナ × ECS サービスのログのファイル数 (Prefix に 'gc_' を指定すると GC ログのファイル数)

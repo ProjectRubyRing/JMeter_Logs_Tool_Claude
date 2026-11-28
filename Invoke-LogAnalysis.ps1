@@ -31,7 +31,7 @@
     抽出し、出力日時とともに「tracelog抽出」シートに出力します。
 
     ファイル名に accesslog を含むアプリケーションログからは、XML で出力されている内容を要素・属性ごとの列に展開し、
-    出力日時とともに 1 件 1 行で「accesslog一覧」シートに出力します。
+    出力日時とともに 1 件 1 行で「accesslog一覧」シートに出力します。 HTTP ステータスを識別できた件数・4xx・5xx はサマリーにも出力します。
 
     SQL 文にパラメーター (?) があり、SQL 文のあとにカンマ区切りで実値が出力されている場合は、? を実値に置き換えて
     そのまま実行できる SQL 文に変換し、「SQL一覧」シートに出力します (例: "... WHERE ID = ?, 100" → "... WHERE ID = '100'")。
@@ -238,8 +238,7 @@ $ColorAlert  = '800020'   # 警告・注意: バーガンディ
 $ColorSeriesFront = '1A2B4C'
 $ColorSeriesBack  = '8C8C8C'
 
-$KnownContainers = @('front', 'back')
-$ContainerLabel = @{ front = 'フロントコンテナ (front)'; back = 'バックコンテナ (back)' }
+. (Join-Path $PSScriptRoot 'LogArchive.ps1')
 $KindLabel = @{ AP = 'アプリケーション'; MW = 'ミドルウェア'; OT = 'その他' }
 
 # レベル → 集計区分
@@ -256,8 +255,9 @@ $GraphPeriodDays = @(3, 7, 14, 0)     # グラフで切り替えられる表示�
 $MaxContLinesEvent = 20      # エラー/警告 1 件あたり保持する継続行(スタックトレース)数
 $MaxContLinesSql = 200       # 複数行 SQL の最大行数
 $MaxCellChars = 32000
+$MaxSheetRows = 1048576       # Excel ワークシートの行数 (タイトル・ヘッダーも含む)
 $FormatSampleLines = 300     # ログ形式の判定に使う先頭行数
-$CkptMagic = 'LGCK6'         # 再開用ファイルの形式識別子 (保存内容を変更した場合は値を変えること)
+$CkptMagic = 'LGCK7'         # 再開用ファイルの形式識別子 (保存内容を変更した場合は値を変えること)
 
 # SQL のパラメーター (?) の置換の状態 (0: ? なし / 1: 実値に置換済 / 2: 実値を特定できないため未置換) の表示名
 $SqlBindLabels = @('-', '置換済', '未置換')
@@ -331,6 +331,7 @@ $levelTokens = 'FATAL|SEVERE|ERROR|CRITICAL|WARNING|WARN|INFO|DEBUG|TRACE|FINEST
 # 行頭タイムスタンプ (先頭にレベルが来る形式にも対応)
 #   2026-11-11 10:00:00,123 / 2026/11/11 10:00:00.123 / 2026-11-11T10:00:00.123+09:00
 #   11-Nov-2026 10:00:00.123 / 10:00:00,123 (時刻のみ)
+$fixedTimeFormats = [string[]]@('yyyy-MM-dd HH:mm:ss,fff', 'yyyy-MM-dd HH:mm:ss.fff', 'yyyy-MM-ddTHH:mm:ss.fff', 'yyyy-MM-ddTHH:mm:ss,fff')
 $tsFrac = '(?:[.,](?<f>\d{1,9}))?'
 $ReTs = New-Object regex((
         '^[\s\[]{0,3}(?:(?<plv>' + $levelTokens + ')\s*\]?:?\s+\[?)?(?:' +
@@ -376,8 +377,8 @@ $ReNormNum  = New-Object regex('\d+', $roC)
 $ReWs       = New-Object regex('\s+', $roC)
 
 # SQL 抽出
-$ReSqlHint = New-Object regex('\b(?:select|insert|update|delete|merge|call)\b|hibernate\.SQL|Preparing:|Hibernate:|jdbc\.s', $roIC)
 $ReSqlMarker = New-Object regex('(?:Preparing:|Hibernate:|hibernate\.SQL\]?(?:\s*\([^)\n]*\))?|jdbc\.sql(?:only|timing)\]?(?:\s*\([^)\n]*\))?|\bSQL\s*(?:statement|query)?\s*[:=\[]|\b(?:statement|query)\s*[:=\[])\s*', $roIC)
+$ReSqlHint = New-Object regex(('\b(?:select|insert|update|delete|merge|call)\b|jdbc\.s|' + $ReSqlMarker.ToString()), $roIC)
 $sqlKeywords = '(?:select|insert|update|delete|merge|with|create|alter|drop|truncate|call|\{\s*(?:\?\s*=\s*)?call)'
 $ReSqlStart = New-Object regex(('\G\s*(?<kw>(?:/\*.*?\*/\s*)?' + $sqlKeywords + '\b)'), $roIS)
 $ReSqlGeneric = New-Object regex((
@@ -445,11 +446,6 @@ $SqlBracketChars = [char[]]'[]'
 
 $ReXmlInvalid = New-Object regex('[\x00-\x08\x0B\x0C\x0E-\x1F\uFFFE\uFFFF]', $roC)
 $ReFileDate   = New-Object regex('(?<!\d)(?<y>20\d{2})[-_.]?(?<m>0[1-9]|1[0-2])[-_.]?(?<d>0[1-9]|[12]\d|3[01])(?!\d)', $roC)
-$ReSkipExt    = New-Object regex('\.(?:zip|jar|war|ear|class|hprof|png|jpe?g|gif|pdf|bin|exe|dll|so|7z|tar|tgz|bz2|xz|jfr)$', $roIC)
-$ReZipPath    = New-Object regex('(?:^|/)(?<c>front|back)/logs/(?<s>[^/]+)/(?<rest>.+)$', $roIC)
-# 調査対象から除外するパス: mid フォルダー配下にある perf フォルダー内のファイル (mid/perf/... 、mid/<ECSタスクID>/perf/... など)
-$ReExcludePath = New-Object regex('(?:^|/)mid/(?:[^/]+/)*?perf/', $roIC)
-# 出力ファイル名に使えない文字 (名前の区切りに使う + と空白も置換する)
 $ReFileNameInvalid = New-Object regex('[\\/:*?"<>|+\s\x00-\x1F]', $roC)
 
 # accesslog の XML 解析
@@ -461,6 +457,8 @@ $ReXmlHasClose  = New-Object regex('</[A-Za-z_]|/>', $roC)
 $ReXmlProlog    = New-Object regex('<\?xml\b[^>]*\?>|<!DOCTYPE[^>\[]*(?:\[[^\]]*\])?\s*>', $roIC)   # XML 宣言・DOCTYPE
 $ReXmlBareAmp   = New-Object regex('&(?![A-Za-z][A-Za-z0-9]{0,31};|#[0-9]{1,7};|#x[0-9A-Fa-f]{1,6};)', $roC)   # エスケープされていない &
 $ReXmlLeaf      = New-Object regex('<(?<n>[A-Za-z_][\w.:-]*)(?:\s[^<>]*)?>(?<v>[^<>]*)</\k<n>\s*>', $roC)    # 簡易抽出用: <名前>値</名前>
+# 単一ルートの直下、または response の直下の HTTP ステータス (要素・属性) を認識する。
+$ReAccessStatus = [regex]::new('^(?:[^/@]+(?:[/@]|/response[/@]))?(?:httpStatus(?:Code)?|status(?:Code)?)\z', 'IgnoreCase, CultureInvariant')
 
 # ファイル名からサフィックス (圧縮拡張子・日付・タスクID・連番) を除くための正規表現
 $ReNameCompress = New-Object regex('\.(?:gz|bz2|z)$', $roIC)
@@ -469,7 +467,6 @@ $ReNameHexId    = New-Object regex('[-_.]?(?<![0-9a-f])[0-9a-f]{32}(?![0-9a-f])'
 $ReNameSeq      = New-Object regex('[-_.]\d{1,6}(?=$|[-_.])', $roC)
 
 # GC ログ
-$ReGcFile = New-Object regex('^gc\.log', $roIC)                                                   # 対象のファイル名
 $gcNum = '\d+(?:\.\d+)?'
 $gcIso = '\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:[.,]\d{1,9})?'
 #   JDK 9 以降の統合ログ (-Xlog:gc*): 行頭のデコレーター [時刻][稼働時間][レベル][タグ] など (time / utctime / uptime / uptimemillis / timemillis …)
@@ -884,8 +881,8 @@ function Get-FileNamePart {
 }
 
 function Get-MatchTime {
-    # $ReTs の一致結果から DateTime を生成する (失敗時は $null)
-    param($M, [datetime]$FallbackDate)
+    # 日付・小数秒の桁数が可変の形式、英語月名、時刻だけの形式を解釈する。
+    param($M, [datetime]$BaseDate)
     try {
         $g = $M.Groups
         $ms = 0
@@ -900,13 +897,14 @@ function Get-MatchTime {
             else {
                 $mo = [int]$g['mo'].Value
             }
-            return [datetime]::new([int]$yg.Value, $mo, [int]$g['d'].Value, [int]$g['h'].Value, [int]$g['mi'].Value, [int]$g['s'].Value, $ms)
+            $time = [datetime]::new([int]$yg.Value, $mo, [int]$g['d'].Value, [int]$g['h'].Value, [int]$g['mi'].Value, [int]$g['s'].Value, $ms)
         }
-        return $FallbackDate.Date.AddMilliseconds((([int]$g['h'].Value * 60 + [int]$g['mi'].Value) * 60 + [int]$g['s'].Value) * 1000 + $ms)
+        else {
+            $time = [datetime]::new($BaseDate.Year, $BaseDate.Month, $BaseDate.Day, [int]$g['h'].Value, [int]$g['mi'].Value, [int]$g['s'].Value, $ms)
+        }
     }
-    catch {
-        return $null
-    }
+    catch [System.ArgumentException] { return $null }
+    return $time
 }
 
 function Get-Truncated {
@@ -928,7 +926,13 @@ function Get-BalancedCut {
     # 開き括弧の直後から始まる文字列を、対応する閉じ括弧の手前で切り出す
     param([string]$Text, [char]$Open, [char]$Close)
     $depth = 1
+    $token = $script:ReSqlLex.Match($Text)
     for ($i = 0; $i -lt $Text.Length; $i++) {
+        if ($token.Success -and $i -eq $token.Index) {
+            $i += $token.Length - 1
+            $token = $token.NextMatch()
+            continue
+        }
         $ch = $Text[$i]
         if ($ch -eq $Open) { $depth++ }
         elseif ($ch -eq $Close) {
@@ -1019,7 +1023,7 @@ function Split-SqlBindList {
 function Test-SqlBindBoundary {
     # Text の Pos より前を SQL 文、後ろを Count 個の実値とみなせるかを判定する
     # Lex: Text の字句 ($ReSqlLex の一致結果)、Ph: プレースホルダーの位置 (昇順)
-    param([string]$Text, $Lex, $Ph, [int]$Pos, [int]$Count)
+    param([string]$Text, $Lex, $Ph, [int]$Pos, [int]$Count, [switch]$BareComma)
 
     # Pos より前のプレースホルダーの個数が、実値の個数と一致する
     $n = 0
@@ -1045,6 +1049,8 @@ function Test-SqlBindBoundary {
     [void]$sb.Append($Text, $at, $Pos - $at)
     $plain = $sb.ToString()
     if ($script:ReSqlOpen.Matches($plain).Count -ne $script:ReSqlClose.Matches($plain).Count) { return $false }
+    # ORDER BY a, b や GROUP BY a, b の末尾は、ラベルのない実値の並びと区別できない。
+    if ($BareComma -and $plain -match '\b(?:order|group)\s+by\b') { return $false }
 
     # SQL 文が演算子・キーワードで終わっていない
     $sqlText = $Text.Substring(0, $Pos).TrimEnd()
@@ -1088,6 +1094,38 @@ function ConvertTo-SqlLiteral {
         return $v.ToLowerInvariant()
     }
     return "'" + $v.Replace("'", "''") + "'"
+}
+
+function Format-LogSql {
+    # SQL 本体の空白を整え、引用符内の値と改行コメントの意味を保つ。
+    param([string]$Text, $Tokens, [int]$End, [string[]]$Values)
+    $sb = New-Object System.Text.StringBuilder
+    $at = 0
+    $k = 0
+    foreach ($x in $Tokens) {
+        $xi = $x.Index
+        if ($xi -ge $End) { break }
+        if ($xi -gt $at) { [void]$sb.Append($script:ReWs.Replace($Text.Substring($at, $xi - $at), ' ')) }
+        $c = $Text[$xi]
+        if ($null -ne $Values -and $x.Length -eq 1 -and $c -eq '?') {
+            $c0 = [Math]::Max(0, $xi - 40)
+            [void]$sb.Append((ConvertTo-SqlLiteral $values[$k] $Text.Substring($c0, $xi - $c0)))
+            $k++
+        }
+        elseif ($c -eq '-') {
+            # 行コメントは、1 行にまとめても後ろの SQL を打ち消さないようブロックコメントにする
+            [void]$sb.Append('/*').Append($script:ReWs.Replace($x.Value.Substring(2).Replace('/*', '/ *').Replace('*/', '* /'), ' ')).Append(' */')
+        }
+        elseif ($c -eq '/') {
+            [void]$sb.Append($script:ReWs.Replace($x.Value, ' '))
+        }
+        else {
+            [void]$sb.Append($x.Value)
+        }
+        $at = $xi + $x.Length
+    }
+    if ($at -lt $End) { [void]$sb.Append($script:ReWs.Replace($Text.Substring($at, $End - $at), ' ')) }
+    return $sb.ToString()
 }
 
 function Merge-SqlBindValue {
@@ -1171,7 +1209,7 @@ function Merge-SqlBindValue {
                 if ($n -lt $m) { break }
                 if ($n -eq $m) {
                     # 実値は、SQL 文の最後に続けて 1 行で出力されているものに限る
-                    if ($Text.IndexOf([char]10, $sep) -lt 0 -and (Test-SqlBindBoundary $Text $lex $ph $sep $m)) {
+                    if ($Text.IndexOf([char]10, $sep) -lt 0 -and (Test-SqlBindBoundary $Text $lex $ph $sep $m -BareComma)) {
                         $values = New-Object string[] $m
                         for ($j = 0; $j -lt $m; $j++) { $values[$j] = [string]$toks[$m - 1 - $j][1] }
                         $sqlEnd = $sep
@@ -1183,34 +1221,9 @@ function Merge-SqlBindValue {
     }
     if ($null -eq $values) { return , @(2, $null, $null) }
 
-    # 実値を埋め込んだ SQL 文を組み立てる (文字列リテラル内の空白・改行はそのまま、それ以外の連続する空白・改行は 1 つの空白にする)
-    $sb = New-Object System.Text.StringBuilder
-    $at = 0
-    $k = 0
-    foreach ($x in $lex) {
-        $xi = $x.Index
-        if ($xi -ge $sqlEnd) { break }
-        if ($xi -gt $at) { [void]$sb.Append($script:ReWs.Replace($Text.Substring($at, $xi - $at), ' ')) }
-        $c = $Text[$xi]
-        if ($x.Length -eq 1 -and $c -eq '?') {
-            $c0 = [Math]::Max(0, $xi - 40)
-            [void]$sb.Append((ConvertTo-SqlLiteral $values[$k] $Text.Substring($c0, $xi - $c0)))
-            $k++
-        }
-        elseif ($c -eq '-') {
-            # 行コメントは、1 行にまとめても後ろの SQL を打ち消さないようブロックコメントにする
-            [void]$sb.Append('/*').Append($script:ReWs.Replace($x.Value.Substring(2).Replace('*/', '* /'), ' ')).Append(' */')
-        }
-        elseif ($c -eq '/') {
-            [void]$sb.Append($script:ReWs.Replace($x.Value, ' '))
-        }
-        else {
-            [void]$sb.Append($x.Value)
-        }
-        $at = $xi + $x.Length
-    }
-    if ($at -lt $sqlEnd) { [void]$sb.Append($script:ReWs.Replace($Text.Substring($at, $sqlEnd - $at), ' ')) }
-    return , @(1, $sb.ToString(), $script:ReWs.Replace($Text.Substring(0, $sqlEnd), ' '))
+    $bound = Format-LogSql $Text $lex $sqlEnd $values
+    $template = Format-LogSql $Text $lex $sqlEnd
+    return , @(1, $bound, $template)
 }
 
 function Get-SqlFromText {
@@ -1264,7 +1277,17 @@ function Get-SqlFromText {
         }
     }
     $e = $script:ReSqlEnd.Match($sql)
-    if ($e.Success) { $sql = $sql.Substring(0, $e.Index) }
+    if ($e.Success) {
+        $token = $script:ReSqlLex.Match($sql)
+        while ($e.Success) {
+            while ($token.Success -and $token.Index + $token.Length -le $e.Index) { $token = $token.NextMatch() }
+            if (-not $token.Success -or $e.Index -lt $token.Index) {
+                $sql = $sql.Substring(0, $e.Index)
+                break
+            }
+            $e = $script:ReSqlEnd.Match($sql, $token.Index + $token.Length)
+        }
+    }
 
     $template = ''
     $state = 0
@@ -1282,9 +1305,9 @@ function Get-SqlFromText {
             $state = 2
         }
     }
-    if ($state -ne 1) { $sql = $script:ReWs.Replace($sql, ' ') }
+    if ($state -ne 1) { $sql = Format-LogSql $sql ($script:ReSqlLex.Matches($sql)) $sql.Length }
     $sql = $sql.Trim().TrimEnd(';')
-    if ($sql.Length -lt 10) { return $null }
+    if ($script:ReSqlType.Match($sql).Length -ge $sql.Length) { return $null }
     if ($sql.Length -gt 8000) { $sql = $sql.Substring(0, 8000) + ' …(省略)' }
     if ($template.Length -gt 8000) { $template = $template.Substring(0, 8000) + ' …(省略)' }
     return , @($sql, $template, $state)
@@ -1446,7 +1469,6 @@ function Add-LogEvent {
 
     $ticks = $Time.Ticks
     $minute = $ticks - ($ticks % $script:MinuteTicks)
-    $cur = 0
     $kc = $File.Kind + '|' + $Class
     $seriesKey = $kc + '|' + $File.Container + '|' + $File.Service
     $series = $null
@@ -1744,10 +1766,15 @@ function Add-TraceHit {
 function Add-AccessRow {
     # accesslog の 1 件 (XML を展開した「項目名 → 値」) を集計・一覧に登録する (Ticks = 0 は時刻不明)
     # 項目名は初めて出現した順にシートの列として割り当てる
-    param($File, [long]$Ticks, [int]$LineNo, [string]$Root, [string]$Note, [string]$Other, [string]$Raw, [string[]]$Names, [string[]]$Values)
+    param($File, [long]$Ticks, [int]$LineNo, [string]$Root, [string]$Note, [string]$Other, [string]$Raw, [string[]]$Names, [string[]]$Values, [int]$HttpStatus)
 
     $File.AccessRows++
     $script:AccessTotal++
+    if ($HttpStatus -gt 0) {
+        $File.HttpKnown++
+        if ($HttpStatus -ge 500) { $File.Http5xx++ }
+        elseif ($HttpStatus -ge 400) { $File.Http4xx++ }
+    }
     if ($script:AccessRows.Count -ge $script:MaxAccessRows) { return }
 
     $n = $Names.Length
@@ -1791,6 +1818,18 @@ function Add-AccessRow {
     # 0 時刻 / 1 コンテナ / 2 サービス / 3 ファイル / 4 行番号 / 5 ルート要素 / 6 XML 以外 / 7 XML 全文 / 8 備考 / 9 その他の項目 /
     # 10 列位置 (int[]) / 11 値 (string[]) / 12 項目数
     $script:AccessRows.Add(@($time, $File.Container, $File.Service, $File.RelPath, $LineNo, $Root, $Other, $Raw, $Note, $over, $idx, $vals, $used))
+}
+
+function Get-HttpSummaryValues {
+    param($Files)
+    $total = 0L; $known = 0L; $clientErrors = 0L; $serverErrors = 0L
+    foreach ($f in $Files) {
+        $total += $f.AccessRows; $known += $f.HttpKnown
+        $clientErrors += $f.Http4xx; $serverErrors += $f.Http5xx
+    }
+    $rate = $null
+    if ($known -gt 0) { $rate = 100.0 * ($clientErrors + $serverErrors) / $known }
+    return , @($total, $known, $clientErrors, $serverErrors, ($total - $known), $rate)
 }
 
 function Get-TimeSortedRows {
@@ -1888,7 +1927,7 @@ function Get-LogFormat {
 function Test-LogFormat {
     # サンプル内に、指定の形式で解釈できる行が 1 行でもあるか
     param($Format, $Sample)
-    if ($null -eq $Format.Regex) { return $true }
+    if ($null -eq $Format.Regex) { return $false }  # 汎用 / JSON に固有のヘッダーはない。形式が変わったら新しい判定を採用する。
     foreach ($line in $Sample) {
         if ($Format.Regex.IsMatch($line)) { return $true }
     }
@@ -1995,30 +2034,18 @@ function Write-SqlRecord {
     $script:CkSql++
 }
 
-function Get-LineTicks {
-    # 行の時刻 (Ticks) を返す。その行のタイムスタンプ、なければ直前のヘッダー行 (LastMatch) の時刻。不明の場合は 0
-    param([string]$Line, $LastMatch, [datetime]$BaseDate)
-
-    $tm = $null
-    if ($Line.Length -gt 0 -and $Line[0] -eq '{') {
+function Get-LineTimeMatch {
+    param([string]$Line)
+    if ($Line.StartsWith('{', $script:OrdinalCmp)) {
         $jt = $script:ReJsonTs.Match($Line)
-        if ($jt.Success) { $tm = $script:ReTs.Match($jt.Groups['v'].Value) }
+        if ($jt.Success) { return $script:ReTs.Match($jt.Groups['v'].Value) }
     }
-    else {
-        $tm = $script:ReTs.Match($Line)
-    }
-    if ($null -eq $tm -or -not $tm.Success) { $tm = $LastMatch }
-    $ticks = [long]0
-    if ($null -ne $tm) {
-        $t = Get-MatchTime $tm $BaseDate
-        if ($null -ne $t) { $ticks = $t.Ticks }
-    }
-    return $ticks
+    return $script:ReTs.Match($Line)
 }
 
 function Write-TraceRecord {
     # tracelog の抽出対象行 ($TraceRequired を含む行) のうち、$TraceKeywords のいずれかを含む行を記録する
-    param([string]$Line, [int]$LineNo, $LastMatch, [datetime]$BaseDate)
+    param([string]$Line, [int]$LineNo, [long]$Ticks)
 
     $idx = New-Object System.Collections.Generic.List[string]
     for ($k = 0; $k -lt $script:TraceKeywords.Length; $k++) {
@@ -2026,7 +2053,6 @@ function Write-TraceRecord {
     }
     if ($idx.Count -eq 0) { return }
 
-    $ticks = Get-LineTicks $Line $LastMatch $BaseDate
     if ($Line.Length -gt $script:MaxCellChars) { $Line = $Line.Substring(0, $script:MaxCellChars) + ' …(省略)' }
     $w = $script:Ckpt
     $w.Write([byte]4)
@@ -2052,6 +2078,14 @@ $script:XnCData = [System.Xml.XmlNodeType]::CDATA
 function Add-AxPair {
     # 解析中の 1 件に「項目名 → 値」を追加する (同じ項目名が複数回現れた場合は改行でつなぐ)
     param([string]$Name, [string]$Value)
+    # 表示用の項目数・文字数を制限する前に、同じ XML 内のすべての候補が一致することを確認する。
+    if ($script:AxHttpStatus -ge 0 -and $script:ReAccessStatus.IsMatch($Name)) {
+        $code = $Value.Trim()
+        if ($code -cnotmatch '^[1-5][0-9]{2}\z' -or ($script:AxHttpStatus -gt 0 -and $script:AxHttpStatus -ne [int]$code)) {
+            $script:AxHttpStatus = -1
+        }
+        else { $script:AxHttpStatus = [int]$code }
+    }
     if ($Value.Length -gt 8000) { $Value = $Value.Substring(0, 8000) + ' …(省略)' }
     $i = 0
     if ($script:AxIndex.TryGetValue($Name, [ref]$i)) {
@@ -2069,7 +2103,7 @@ function Write-AccessRecord {
     #   項目名: 要素のパス (例: request/url)、属性は 要素のパス@属性名 (例: request@method)
     #   最上位の要素が 1 つで子要素を持つ場合は、その要素名を「ルート要素」とし、項目名からは省く
     # XML を含まない場合は何も記録しない
-    param([string]$Text, [int]$LineNo, $TimeMatch, [datetime]$BaseDate)
+    param([string]$Text, [int]$LineNo, [long]$Ticks)
 
     $sm = $script:ReXmlTagStart.Match($Text)
     if (-not $sm.Success) { return }
@@ -2077,12 +2111,6 @@ function Write-AccessRecord {
     if ($end -le $sm.Index) { return }
     $xml = $Text.Substring($sm.Index, $end - $sm.Index + 1)
     if (-not $script:ReXmlHasClose.IsMatch($xml)) { return }
-
-    $ticks = [long]0
-    if ($null -ne $TimeMatch) {
-        $t = Get-MatchTime $TimeMatch $BaseDate
-        if ($null -ne $t) { $ticks = $t.Ticks }
-    }
 
     # XML 以外の部分 (先頭のタイムスタンプは除く)
     $head = $Text.Substring(0, $sm.Index)
@@ -2098,6 +2126,7 @@ function Write-AccessRecord {
     if ($other.Length -gt 2000) { $other = $other.Substring(0, 2000) + ' …(省略)' }
 
     $script:AxIndex.Clear(); $script:AxNames.Clear(); $script:AxValues.Clear()
+    $script:AxHttpStatus = 0
     $note = ''
     $topName = ''
     $topCount = 0
@@ -2214,19 +2243,23 @@ function Write-AccessRecord {
         $w.Write([string]$script:AxNames[$i])
         $w.Write([string]$script:AxValues[$i])
     }
+    $status = 0
+    if ($topCount -eq 1 -and $script:AxHttpStatus -gt 0) { $status = $script:AxHttpStatus }
+    $w.Write([uint16]$status)
     $script:CkAccess++
 }
 
 function Write-HitRecord {
-    # 検索文字列を含む行を記録する。時刻はその行のタイムスタンプ、なければ直前のヘッダー行 (LastMatch) の時刻
-    param([string]$Line, [int]$LineNo, $LastMatch, [datetime]$BaseDate)
+    # 同じ行に複数の検索語がある場合も、行は一度だけ記録する。
+    param([string]$Line, [int]$LineNo, [long]$Ticks)
 
-    $ticks = Get-LineTicks $Line $LastMatch $BaseDate
-
-    $idx = New-Object System.Collections.Generic.List[string]
+    $idx = $null
     for ($k = 0; $k -lt $script:searchWords.Length; $k++) {
-        if ($Line.IndexOf($script:searchWords[$k], $script:searchCmp) -ge 0) { $idx.Add([string]$k) }
+        if ($Line.IndexOf($script:searchWords[$k], $script:searchCmp) -lt 0) { continue }
+        if ($null -eq $idx) { $idx = [System.Collections.Generic.List[string]]::new() }
+        $idx.Add([string]$k)
     }
+    if ($null -eq $idx) { return }
     if ($Line.Length -gt 8000) { $Line = $Line.Substring(0, 8000) + ' …(省略)' }
     $w = $script:Ckpt
     $w.Write([byte]3)
@@ -2315,7 +2348,8 @@ function Read-Checkpoint {
                     $axNames[$ai] = $br.ReadString()
                     $axValues[$ai] = $br.ReadString()
                 }
-                Add-AccessRow $File $ticks $ln $axRoot $axNote $axOther $axRaw $axNames $axValues
+                $httpStatus = $br.ReadUInt16()
+                Add-AccessRow $File $ticks $ln $axRoot $axNote $axOther $axRaw $axNames $axValues $httpStatus
             }
             elseif ($tag -eq 6) {
                 # GC イベント
@@ -2361,9 +2395,27 @@ function Read-Checkpoint {
                 $File.Lines = $br.ReadInt32()
                 $t1 = $br.ReadInt64()
                 $t2 = $br.ReadInt64()
+                $File.Note = $br.ReadString()
+                if ($File.Gc) {
+                    # 稼働時間だけのログでは、更新日時を基準に復元したイベント・安全点もファイルの期間に含める。
+                    foreach ($part in @(@('Events', $script:GcFileFirst), @('Safepoints', $script:GcFileSpFirst))) {
+                        if ($part[1] -lt 0) { continue }
+                        $records = $script:GcCur[$part[0]]
+                        for ($i = $part[1]; $i -lt $records.Count; $i++) {
+                            $ticks = [long]$records[$i][0]
+                            if ($ticks -le 0) { continue }
+                            if ($t1 -le 0 -or $ticks -lt $t1) { $t1 = $ticks }
+                            if ($ticks -gt $t2) { $t2 = $ticks }
+                        }
+                    }
+                }
+                if ($File.Gc -and $t1 -gt 0 -and $File.FormatBy -eq $script:FormatByLabel['none']) {
+                    $File.Format = 'JVM GC ログ'
+                    $File.FormatBy = 'GC の記録から判定'
+                    if ($File.Note -eq 'タイムスタンプ付きの行なし (解析対象外の形式)') { $File.Note = '' }
+                }
                 if ($t1 -gt 0) { $File.First = [datetime]::new($t1) }
                 if ($t2 -gt 0) { $File.Last = [datetime]::new($t2) }
-                $File.Note = $br.ReadString()
                 if ($isMw) { Complete-MergeFile $File }
                 break
             }
@@ -2377,15 +2429,16 @@ function Read-Checkpoint {
     }
 }
 
-function Clear-WorkFiles {
-    # 作業フォルダー内の、このスクリプトが作成したファイルのみを削除する
-    param([string]$Dir, [switch]$RemoveDir)
-    if (-not (Test-Path -LiteralPath $Dir -PathType Container)) { return }
-    $di = New-Object System.IO.DirectoryInfo($Dir)
-    foreach ($fi in $di.GetFiles()) {
-        if ($fi.Name -eq 'signature.txt' -or $fi.Name.EndsWith('.ckpt') -or $fi.Name.EndsWith('.ckpt.tmp')) { $fi.Delete() }
+function Move-CompletedFile {
+    # 同じフォルダー内で書き終えたファイルを公開する。5.1 の File.Move には上書き用の引数がない。
+    param([string]$Source, [string]$Destination)
+    if ($PSVersionTable.PSVersion.Major -ge 7) {
+        [IO.File]::Move($Source, $Destination, $true)
     }
-    if ($RemoveDir -and $di.GetFileSystemInfos().Length -eq 0) { $di.Delete() }
+    else {
+        Add-Type -AssemblyName Microsoft.VisualBasic
+        [Microsoft.VisualBasic.FileIO.FileSystem]::MoveFile($Source, $Destination, $true)
+    }
 }
 
 #endregion
@@ -2729,7 +2782,7 @@ function Read-GcLine {
                 # 停止の詳細行 (リージョン・フェーズ・メタスペース・ワーカー数・世代・退避失敗)。待ちの停止がなければ作成する
                 $x = $script:ReGcRegion.Match($m)
                 if ($x.Success) {
-                    if (-not $script:GcPend.TryGetValue($id, [ref]$p)) { $p = New-GcRecord $ticks $up $LineNo $id; $script:GcPend[$id] = $p }
+                    $p = Get-GcPending $id $ticks $up $LineNo
                     if ($null -eq $p.Reg) { $p.Reg = $script:GcRegNaN.Clone() }
                     $b = [double]::Parse($x.Groups['b'].Value, $script:Inv)
                     $a = [double]::Parse($x.Groups['a'].Value, $script:Inv)
@@ -2746,7 +2799,7 @@ function Read-GcLine {
                 }
                 $x = $script:ReGcPhase.Match($m)
                 if ($x.Success) {
-                    if (-not $script:GcPend.TryGetValue($id, [ref]$p)) { $p = New-GcRecord $ticks $up $LineNo $id; $script:GcPend[$id] = $p }
+                    $p = Get-GcPending $id $ticks $up $LineNo
                     $v = [double]::Parse($x.Groups['v'].Value, $script:Inv)
                     $ph = $x.Groups['ph'].Value
                     $k = $script:GN_POTHER
@@ -2758,7 +2811,7 @@ function Read-GcLine {
                 }
                 $x = $script:ReGcMeta.Match($m)
                 if ($x.Success) {
-                    if (-not $script:GcPend.TryGetValue($id, [ref]$p)) { $p = New-GcRecord $ticks $up $LineNo $id; $script:GcPend[$id] = $p }
+                    $p = Get-GcPending $id $ticks $up $LineNo
                     $p.N[$script:GN_MB] = [double]::Parse($x.Groups['b'].Value, $script:Inv) / 1024
                     $p.N[$script:GN_MA] = [double]::Parse($x.Groups['a'].Value, $script:Inv) / 1024
                     # JDK 17 以降は 使用量(コミット)->使用量(コミット)。JDK 11 以前の括弧内の値は予約済みのサイズのため使わない
@@ -2767,14 +2820,14 @@ function Read-GcLine {
                 }
                 $x = $script:ReGcWorkers.Match($m)
                 if ($x.Success) {
-                    if (-not $script:GcPend.TryGetValue($id, [ref]$p)) { $p = New-GcRecord $ticks $up $LineNo $id; $script:GcPend[$id] = $p }
+                    $p = Get-GcPending $id $ticks $up $LineNo
                     $p.N[$script:GN_WORK] = [double]::Parse($x.Groups['n'].Value, $script:Inv)
                     return
                 }
                 $x = $script:ReGcGen.Match($m)
                 if ($x.Success) {
                     # Parallel / Serial / CMS: 世代ごとの使用量 (K)
-                    if (-not $script:GcPend.TryGetValue($id, [ref]$p)) { $p = New-GcRecord $ticks $up $LineNo $id; $script:GcPend[$id] = $p }
+                    $p = Get-GcPending $id $ticks $up $LineNo
                     $n = $p.N
                     $b = [double]::Parse($x.Groups['b'].Value, $script:Inv) / 1024
                     $a = [double]::Parse($x.Groups['a'].Value, $script:Inv) / 1024
@@ -2795,7 +2848,7 @@ function Read-GcLine {
                     return
                 }
                 if ($m.StartsWith('To-space exhausted', $ord) -or $m.StartsWith('Evacuation Failure', $ord)) {
-                    if (-not $script:GcPend.TryGetValue($id, [ref]$p)) { $p = New-GcRecord $ticks $up $LineNo $id; $script:GcPend[$id] = $p }
+                    $p = Get-GcPending $id $ticks $up $LineNo
                     $p.Flags = $p.Flags -bor $script:GF_EVACFAIL
                 }
                 return
@@ -3561,6 +3614,8 @@ function Complete-GcJvm {
     $starts = New-Object System.Collections.Generic.List[long]
     $restarts = New-Object System.Collections.Generic.List[long]
     $exits = New-Object System.Collections.Generic.List[long]
+    $winTicks = [long]$script:GcBaselineMinutes * $mt
+    $heapMins = [System.Collections.Generic.SortedDictionary[long,double]]::new()
     $causes = New-Object 'System.Collections.Generic.Dictionary[string,object]'
     $hasAlloc = $false; $hasPromo = $false; $hasMeta = $false; $hasGen = $false; $hasHum = $false
     $listRows = $script:GcListRows
@@ -3584,12 +3639,14 @@ function Complete-GcJvm {
             if ($prevTicks -gt 0) { $restarts.Add($ticks); $mark = 'JVM 再起動' } else { $mark = 'JVM 起動' }
             $starts.Add($ticks)
             $prevHa = [double]::NaN; $prevPauseTicks = 0; $lastYoungTicks = 0
+            $heapMins.Clear()
         }
         elseif ($up -ge 0 -and $prevUp -ge 0 -and $up -lt ($prevUp - $script:GcRestartUptimeMs)) {
             $restarts.Add($ticks)
             $starts.Add($ticks)
             $prevHa = [double]::NaN; $prevPauseTicks = 0; $lastYoungTicks = 0
             $mark = 'JVM 再起動 (稼働時間の巻き戻り)'
+            $heapMins.Clear()
         }
         elseif ($prevTicks -eq 0 -and $up -ge 0 -and $up -lt 120000) {
             $starts.Add($ticks - [long]($up * 10000))       # ログの期間内に起動した JVM (起動時刻は稼働時間から推定)
@@ -3673,6 +3730,10 @@ function Complete-GcJvm {
             if ([double]::IsNaN($agg[$script:GA_HAMIN]) -or $ha -lt $agg[$script:GA_HAMIN]) { $agg[$script:GA_HAMIN] = $ha }
             if ([double]::IsNaN($agg[$script:GA_HAMAX]) -or $ha -gt $agg[$script:GA_HAMAX]) { $agg[$script:GA_HAMAX] = $ha }
             $agg[$script:GA_HASUM] += $ha; $agg[$script:GA_HACNT]++
+            # 同じ 10 分区間内で再起動しても、直前の JVM のヒープを混ぜない。
+            $window = $ticks - ($ticks % $winTicks)
+            $minimum = 0.0
+            if (-not $heapMins.TryGetValue($window, [ref]$minimum) -or $ha -lt $minimum) { $heapMins[$window] = $ha }
         }
         if (-not [double]::IsNaN($hc)) {
             if ([double]::IsNaN($hcMax) -or $hc -gt $hcMax) { $hcMax = $hc }
@@ -3814,16 +3875,13 @@ function Complete-GcJvm {
     $tp = [double]::NaN
     if ($elapsedMs -gt 0) { $tp = [Math]::Max(0.0, 100 * (1 - $pauseSum / $elapsedMs)) }
 
-    # 10 分ごとの区間: GC スループットの最低値と、GC 後ヒープの最小値 (生存データ量の目安)
-    $winTicks = [long]$script:GcBaselineMinutes * $mt
-    $wins = New-Object 'System.Collections.Generic.SortedDictionary[long,double[]]'
+    # 停止時間は全期間の値、生存データ量・傾向は最後の起動以降の値を使う。
+    $pauseWindows = [System.Collections.Generic.SortedDictionary[long,double]]::new()
     foreach ($kv in $mins.GetEnumerator()) {
         $w = $kv.Key - ($kv.Key % $winTicks)
-        $wa = $null
-        if (-not $wins.TryGetValue($w, [ref]$wa)) { $wa = @(0.0, [double]::NaN); $wins.Add($w, $wa) }
-        $wa[0] += $kv.Value[$script:GA_PSUM]
-        $hm = $kv.Value[$script:GA_HAMIN]
-        if (-not [double]::IsNaN($hm) -and ([double]::IsNaN($wa[1]) -or $hm -lt $wa[1])) { $wa[1] = $hm }
+        $sum = 0.0
+        [void]$pauseWindows.TryGetValue($w, [ref]$sum)
+        $pauseWindows[$w] = $sum + $kv.Value[$script:GA_PSUM]
     }
     $worstTp = [double]::NaN; $worstTpTicks = [long]0
     $runStart = $first
@@ -3831,20 +3889,20 @@ function Complete-GcJvm {
     $liveMax = [double]::NaN; $liveMaxTicks = [long]0
     $bx = New-Object System.Collections.Generic.List[double]
     $by = New-Object System.Collections.Generic.List[double]
-    foreach ($kv in $wins.GetEnumerator()) {
+    foreach ($kv in $pauseWindows.GetEnumerator()) {
         $w = $kv.Key
         $ws = [Math]::Max($w, $first); $we = [Math]::Min($w + $winTicks, $last)
         $alive = ($we - $ws) / 10000.0
         if ($alive -ge 300000) {
-            $wt = [Math]::Max(0.0, 100 * (1 - $kv.Value[0] / $alive))
+            $wt = [Math]::Max(0.0, 100 * (1 - $kv.Value / $alive))
             if ([double]::IsNaN($worstTp) -or $wt -lt $worstTp) { $worstTp = $wt; $worstTpTicks = $w }
         }
-        $hm = $kv.Value[1]
-        if (-not [double]::IsNaN($hm) -and $w -ge ($runStart - ($runStart % $winTicks))) {
-            if ([double]::IsNaN($liveMax) -or $hm -gt $liveMax) { $liveMax = $hm; $liveMaxTicks = $w }
-            $bx.Add(($w + $winTicks / 2 - $runStart) / 36000000000.0)       # 起動 (最後の再起動) からの経過時間 (時間)
-            $by.Add($hm)
-        }
+    }
+    foreach ($kv in $heapMins.GetEnumerator()) {
+        $w = $kv.Key
+        if ([double]::IsNaN($liveMax) -or $kv.Value -gt $liveMax) { $liveMax = $kv.Value; $liveMaxTicks = $w }
+        $bx.Add(($w + $winTicks / 2 - $runStart) / 36000000000.0)
+        $by.Add($kv.Value)
     }
     # 増加傾向: 10 分ごとの GC 後ヒープの最小値の回帰直線の傾き (MB/時) と決定係数
     $slope = [double]::NaN; $r2 = [double]::NaN; $trendFrom = [double]::NaN; $trendTo = [double]::NaN; $trendSpan = 0.0
@@ -4212,6 +4270,22 @@ function Get-GcFindings {
     return , $list
 }
 
+function Get-GcBucketCounts {
+    param([int]$UnitMinutes)
+    $ticks = [long]$UnitMinutes * $script:MinuteTicks
+    $total = 0L
+    $largest = 0L
+    foreach ($j in $script:GcJvms) {
+        if ($j.First -le 0) { continue }
+        $first = $j.First - ($j.First % $ticks)
+        $last = $j.Last - ($j.Last % $ticks)
+        $count = [long](($last - $first) / $ticks) + 1
+        $total += $count
+        if ($count -gt $largest) { $largest = $count }
+    }
+    return @{ Total = $total; Largest = $largest }
+}
+
 function Get-GcSeriesRows {
     # GC時系列シート・GCグラフの元データ: JVM ごとに、集計単位の区間ごとの行を作る (JVM の SeriesFirst / SeriesCount に行の位置を設定する)
     param([int]$UnitMinutes)
@@ -4386,6 +4460,7 @@ function Open-XlsxSheet {
 function Write-XlsxRow {
     # Values: セル値 (string / DateTime / 数値 / $null / 数式 @{ F = 数式; V = 計算結果の文字列 })、Styles: セルごとのスタイル番号 (-1 はセルを出力しない)
     param($Sheet, [int]$Row, [object[]]$Values, [int[]]$Styles, [double]$Height = 0)
+    if ($Row -gt $script:MaxSheetRows) { throw ('「{0}」が Excel の行数上限を超えます。解析対象を絞り込んでください。' -f $Sheet.Def.Name) }
 
     $sb = $script:RowSb
     [void]$sb.Clear()
@@ -4809,6 +4884,9 @@ if ($OutputPath) {
     }
     else {
         if ([System.IO.Path]::GetExtension($outFull) -ne '.xlsx') { $outFull = $outFull + '.xlsx' }
+        if ([string]::Equals($outFull, $zipFull, [StringComparison]::OrdinalIgnoreCase)) {
+            throw "入力アーカイブと出力レポートに同じファイルが指定されています: $outFull"
+        }
         $outDir = Split-Path -Parent $outFull
     }
 }
@@ -4838,6 +4916,10 @@ $searchAll = ($hasSearch -and -not $SearchTargetOnly)       # 出力対象外の
 if (-not $WorkPath) { $WorkPath = $zipFull + '.work' }
 $workDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($WorkPath)
 
+# 再開データの照合からレポートの公開まで、同じ作業フォルダーを排他的に使う。
+$workLock = $null
+$removeEmptyWorkDir = $false
+try {
 Write-Host ('[1/4] zip を読み込んでいます: {0}' -f $zipFull)
 $zip = [System.IO.Compression.ZipFile]::OpenRead($zipFull)
 try {
@@ -4847,43 +4929,15 @@ try {
     $foundServices = New-Object 'System.Collections.Generic.SortedDictionary[string,int]'
 
     foreach ($entry in $zip.Entries) {
-        if ($entry.Name.Length -eq 0) { continue }                    # ディレクトリ
-        $path = $entry.FullName.Replace('\', '/')
-        if ($path.EndsWith('/')) { continue }
-
-        # mid フォルダー配下の perf フォルダー内のファイルは調査対象から除外する (解析・検索とも行わない)
-        if ($ReExcludePath.IsMatch($path)) {
-            $exCont = '-'
-            $exSvc = '-'
-            $exm = $ReZipPath.Match($path)
-            if ($exm.Success) {
-                $exCont = $exm.Groups['c'].Value.ToLowerInvariant()
-                $exSvc = $exm.Groups['s'].Value
-            }
-            $excludedFiles.Add([pscustomobject]@{ ZipPath = $path; Container = $exCont; Service = $exSvc; Size = $entry.Length })
+        $logEntry = Get-LogArchiveEntry $entry
+        if ($null -eq $logEntry) { continue }
+        if ($logEntry.Excluded) {
+            $excludedFiles.Add($logEntry)
             continue
         }
-        if ($ReSkipExt.IsMatch($path)) { continue }
-
-        $cont = '-'
-        $svc = '-'
-        $task = '-'
-        $rest = $path
-        $kind = 'OT'
-        $pm = $ReZipPath.Match($path)
-        if ($pm.Success) {
-            $cont = $pm.Groups['c'].Value.ToLowerInvariant()
-            $svc = $pm.Groups['s'].Value
-            $rest = $pm.Groups['rest'].Value
-            $parts = $rest.Split('/')
-            if ($parts.Length -eq 1) {
-                $kind = 'AP'
-            }
-            elseif ($parts[0] -eq 'mid') {
-                $kind = 'MW'
-                if ($parts.Length -ge 3) { $task = $parts[1] }
-            }
-        }
+        $cont = $logEntry.Container
+        $svc = $logEntry.Service
+        $kind = $logEntry.Kind
 
         $analyze = $false
         if ($kind -ne 'OT') {
@@ -4894,23 +4948,24 @@ try {
 
         # 時刻のみのログ用の基準日: ファイル名の日付 → zip エントリの更新日
         $baseDate = $entry.LastWriteTime.DateTime.Date
-        $dm = $ReFileDate.Match($entry.Name)
+        $dm = $ReFileDate.Match($logEntry.Name)
         if ($dm.Success) {
             try { $baseDate = New-Object datetime([int]$dm.Groups['y'].Value, [int]$dm.Groups['m'].Value, [int]$dm.Groups['d'].Value) } catch { }
         }
 
         $fileObj = [pscustomobject]@{
-            Entry = $entry; ZipPath = $path; Container = $cont; Service = $svc; Kind = $kind; Task = $task
-            RelPath = $rest; Size = $entry.Length; BaseDate = $baseDate
-            Analyze = $analyze; FormatKey = (Get-FormatKey $kind $entry.Name); Format = '-'; FormatBy = '-'; CkName = ''
+            Entry = $entry; ZipPath = $logEntry.ZipPath; Container = $cont; Service = $svc; Kind = $kind; Task = $logEntry.Task
+            RelPath = $logEntry.RelPath; Size = $logEntry.Size; BaseDate = $baseDate
+            Analyze = $analyze; FormatKey = (Get-FormatKey $kind $logEntry.Name); Format = '-'; FormatBy = '-'; CkName = ''
             Lines = 0; First = $null; Last = $null; Err = 0; Warn = 0; Sql = 0; Hits = 0; Note = ''; Seq = 0
             RawErr = 0                    # MW エラーの 1 行マージ前の行数
             # tracelog 抽出の対象か (出力対象のログのうち、ファイル名に tracelog を含むもの)
-            Trace = ($analyze -and $entry.Name.IndexOf($TraceFileWord, $TraceCmp) -ge 0); TraceHits = 0
+            Trace = ($analyze -and $logEntry.Name.IndexOf($TraceFileWord, $TraceCmp) -ge 0); TraceHits = 0
             # accesslog 一覧の対象か (出力対象のアプリケーションログのうち、ファイル名に accesslog を含むもの)
-            Access = ($analyze -and $kind -eq 'AP' -and $entry.Name.IndexOf($AccessFileWord, $TraceCmp) -ge 0); AccessRows = 0
+            Access = ($analyze -and $kind -eq 'AP' -and $logEntry.Name.IndexOf($AccessFileWord, $TraceCmp) -ge 0); AccessRows = 0
+            HttpKnown = 0; Http4xx = 0; Http5xx = 0
             # GC ログの解析の対象か (-GcLog 指定時。出力対象のミドルウェアログのうち、ファイル名が gc.log で始まるもの)
-            Gc = ($GcLog -and $analyze -and $kind -eq 'MW' -and $ReGcFile.IsMatch($entry.Name)); GcEvents = 0
+            Gc = ($GcLog -and $analyze -and $logEntry.Gc); GcEvents = 0
         }
         if ($analyze) { $files.Add($fileObj) } else { $searchFiles.Add($fileObj) }
     }
@@ -4945,7 +5000,8 @@ try {
     $gcFiles = @($files | Where-Object { $_.Gc })
 
     # 出力ファイル名 (自動): LogReport_<ECSサービス名>_<コンテナ名>_<実行日時>.xlsx
-    if ($null -eq $outFull) {
+    $autoReportName = $null -eq $outFull
+    if ($autoReportName) {
         $outFull = Join-Path $outDir ('LogReport_{0}_{1}_{2}.xlsx' -f (Get-FileNamePart $scopeServices), (Get-FileNamePart $scopeContainers), $startedAt.ToString('yyyyMMdd_HHmmss'))
     }
     if ($outDir -and -not (Test-Path -LiteralPath $outDir)) { [void](New-Item -ItemType Directory -Path $outDir -Force) }
@@ -4963,30 +5019,40 @@ try {
             ('search=' + [string]::Join([string][char]1, $searchWords)),
             ('caseSensitive=' + [bool]$SearchCaseSensitive), ('searchAll=' + $searchAll), ('gc=' + [bool]$GcLog)
         ))
+    [void][IO.Directory]::CreateDirectory($workDir)
+    $lockPath = Join-Path $workDir '.loganalysis.lock'
+    try {
+        $workLock = [IO.FileStream]::new($lockPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write,
+            [IO.FileShare]::None, 1, [IO.FileOptions]::DeleteOnClose)
+    }
+    catch [IO.IOException] {
+        throw "作業フォルダーを確保できません: $workDir。同じフォルダーで別の解析が実行中か、ロックファイルが既に存在します。$($_.Exception.GetBaseException().Message)"
+    }
     $sigFile = Join-Path $workDir 'signature.txt'
-    $resumable = $false
-    if (Test-Path -LiteralPath $workDir -PathType Container) {
-        $hasPrev = (@(Get-ChildItem -LiteralPath $workDir -Filter '*.ckpt' -File).Count -gt 0)
-        $prevSig = $null
-        if (Test-Path -LiteralPath $sigFile) { $prevSig = [System.IO.File]::ReadAllText($sigFile, $script:Utf8NoBom) }
-        if ($Restart) {
-            if ($hasPrev) { Write-Host '      -Restart が指定されたため、前回の途中結果を破棄して最初から解析します。' }
-            Clear-WorkFiles $workDir
-        }
-        elseif ($prevSig -ceq $signature) {
-            $resumable = $hasPrev
-            # 書き込み途中だったファイルは破棄する
-            foreach ($tmp in @(Get-ChildItem -LiteralPath $workDir -Filter '*.ckpt.tmp' -File)) { Remove-Item -LiteralPath $tmp.FullName -Force }
-        }
-        else {
-            if ($hasPrev) { Write-Host '      前回と解析条件 (zip・対象・検索文字列など) が異なるため、途中結果を破棄して最初から解析します。' }
-            Clear-WorkFiles $workDir
+    $prevSig = $null
+    if ([IO.File]::Exists($sigFile)) {
+        $prevSig = [IO.File]::ReadAllText($sigFile, $script:Utf8NoBom)
+        if ($prevSig -cnotmatch '^LGCK[0-9]+\r?\n[^\r\n]+\r?\n[0-9]+\r?\n[0-9]+\r?\n[^\r\n]+\r?\ncontainer=') {
+            throw "作業フォルダーに別用途の signature.txt があります。別の -WorkPath を指定してください: $workDir"
         }
     }
-    else {
-        [void](New-Item -ItemType Directory -Path $workDir -Force)
+    $checkpoints = @([IO.DirectoryInfo]::new($workDir).GetFiles() | Where-Object { $_.Name -imatch '^[0-9]{6,}\.ckpt(?:\.tmp)?$' })
+    if ($checkpoints.Count -gt 0 -and $null -eq $prevSig) {
+        throw "識別情報のないチェックポイントと名前が重複します。別の -WorkPath を指定してください: $workDir"
     }
-    [System.IO.File]::WriteAllText($sigFile, $signature, $script:Utf8NoBom)
+    $resumable = -not $Restart -and $prevSig -ceq $signature
+    if (-not $resumable -and $checkpoints.Count -gt 0) { Write-Host '      解析条件の変更または -Restart の指定により、最初から解析します。' }
+    foreach ($ck in $checkpoints) {
+        if (-not $resumable -or $ck.Name.EndsWith('.tmp', [StringComparison]::OrdinalIgnoreCase)) { $ck.Delete() }
+    }
+    if (-not $resumable) {
+        $sigTmp = Join-Path $workDir ([IO.Path]::GetRandomFileName())
+        try {
+            [IO.File]::WriteAllText($sigTmp, $signature, $script:Utf8NoBom)
+            Move-CompletedFile $sigTmp $sigFile
+        }
+        finally { [IO.File]::Delete($sigTmp) }
+    }
     if ($resumable) {
         Write-Host ('      前回の途中結果が見つかりました。解析済みのファイルを読み飛ばして再開します。(作業フォルダー: {0})' -f $workDir)
     }
@@ -5046,7 +5112,9 @@ try {
         }
 
         $fileWatch = [System.Diagnostics.Stopwatch]::StartNew()
+        $stream = $null
         $reader = $null
+        $readError = $null
         $script:Ckpt = $null
         $script:CkErr = 0; $script:CkWarn = 0; $script:CkSql = 0; $script:CkHit = 0; $script:CkTrace = 0; $script:CkAccess = 0; $script:CkGc = 0
         $isTrace = $f.Trace
@@ -5057,8 +5125,11 @@ try {
         $baseDate = $f.BaseDate
         $lineNo = 0
         $chars = [long]0
-        $firstM = $null
-        $lastM = $null
+        $lastTime = $null
+        $lastTicks = [long]0
+        $firstTicks = [long]::MaxValue
+        $maxTicks = [long]0
+        $parsedTime = [datetime]::MinValue
         $note = ''
         $fmtName = ''
         $fmtBy = ''
@@ -5070,24 +5141,34 @@ try {
                     $stream = New-Object System.IO.Compression.GZipStream($stream, [System.IO.Compression.CompressionMode]::Decompress)
                 }
                 $reader = New-Object System.IO.StreamReader($stream, $encoding, $true, 1048576)
+            }
+            catch [IO.InvalidDataException], [IO.IOException] {
+                $readError = $_.Exception.GetBaseException()
+            }
 
+            if ($null -eq $readError) {
                 if (-not $f.Analyze) {
                     # ----- 検索のみのファイル -----
                     $script:Ckpt = Open-CheckpointWriter $ckTmp $f '' ''
-                    while ($null -ne ($line = $reader.ReadLine())) {
+                    while ($true) {
+                        try { $line = $reader.ReadLine() }
+                        catch [IO.InvalidDataException], [IO.IOException], [Text.DecoderFallbackException] {
+                            $readError = $_.Exception.GetBaseException()
+                            break
+                        }
+                        if ($null -eq $line) { break }
                         $lineNo++
                         $chars += $line.Length + 1
-                        $m = $ReTs.Match($line)
+                        $m = Get-LineTimeMatch $line
                         if ($m.Success) {
-                            if ($null -eq $firstM) { $firstM = $m }
-                            $lastM = $m
-                        }
-                        for ($k = 0; $k -lt $nSearch; $k++) {
-                            if ($line.IndexOf($searchWords[$k], $searchCmp) -ge 0) {
-                                Write-HitRecord $line $lineNo $lastM $baseDate
-                                break
+                            $time = Get-MatchTime $m $baseDate
+                            if ($null -ne $time) {
+                                $lastTicks = $time.Ticks
+                                if ($lastTicks -lt $firstTicks) { $firstTicks = $lastTicks }
+                                if ($lastTicks -gt $maxTicks) { $maxTicks = $lastTicks }
                             }
                         }
+                        Write-HitRecord $line $lineNo $lastTicks
                         if (($lineNo % 200000) -eq 0) {
                             $progress['Status'] = ('{0}/{1}  {2}  ({3:N0} 行)' -f $fileNo, $nAll, $f.ZipPath, $lineNo)
                             if (-not $isGz) { $progress['PercentComplete'] = [int][Math]::Min(100, [Math]::Floor((($doneBytes + [Math]::Min($chars, [long]$f.Size)) * 100) / $totalBytes)) }
@@ -5099,7 +5180,12 @@ try {
                     # ----- 解析対象のファイル -----
                     # 先頭行を読み込み、ログ形式を決定する (同名ファイルで判定済みの場合はその形式を適用)
                     $sample.Clear()
-                    while ($sample.Count -lt $FormatSampleLines -and $null -ne ($line = $reader.ReadLine())) { $sample.Add($line) }
+                    try {
+                        while ($sample.Count -lt $FormatSampleLines -and $null -ne ($line = $reader.ReadLine())) { $sample.Add($line) }
+                    }
+                    catch [IO.InvalidDataException], [IO.IOException], [Text.DecoderFallbackException] {
+                        $readError = $_.Exception.GetBaseException()
+                    }
                     $detected = Get-LogFormat $sample
                     $cached = $formatCache[$f.FormatKey]
                     if ($null -ne $cached) {
@@ -5124,7 +5210,7 @@ try {
                     $pActive = $false
                     $pTime = $baseDate; $pLevel = ''; $pClass = $null; $pLineNo = 0; $pLogger = $null; $pThread = $null; $pRest = ''; $pMax = 0
                     $aActive = $false
-                    $aTm = $null; $aLineNo = 0; $aLines = 0; $aDepth = 0; $aSeenTag = $false
+                    $aTicks = [long]0; $aLineNo = 0; $aLines = 0; $aDepth = 0; $aSeenTag = $false
                     $si = 0
                     $sampleCount = $sample.Count
 
@@ -5134,7 +5220,12 @@ try {
                             $si++
                         }
                         else {
-                            $line = $reader.ReadLine()
+                            if ($null -ne $readError) { break }
+                            try { $line = $reader.ReadLine() }
+                            catch [IO.InvalidDataException], [IO.IOException], [Text.DecoderFallbackException] {
+                                $readError = $_.Exception.GetBaseException()
+                                break
+                            }
                             if ($null -eq $line) { break }
                         }
                         $lineNo++
@@ -5144,37 +5235,43 @@ try {
                         # GC ログ (gc.log*): GC の停止・並行サイクル・JVM の設定を解析する (エラー・警告の解析とは別に行う)
                         if ($isGc) { Read-GcLine $line $lineNo }
 
-                        if ($hasSearch) {
-                            for ($k = 0; $k -lt $nSearch; $k++) {
-                                if ($line.IndexOf($searchWords[$k], $searchCmp) -ge 0) {
-                                    Write-HitRecord $line $lineNo $lastM $baseDate
-                                    break
-                                }
+                        $m = $null
+                        if ($null -ne $fmtRegex) { $m = $fmtRegex.Match($line) }
+                        $knownHeader = $null -ne $m -and $m.Success
+                        if (-not $knownHeader) { $m = Get-LineTimeMatch $line }
+                        $lineTime = $null
+                        if ($m.Success) {
+                            # 通常の固定幅ヘッダーは .NET で直接変換し、大量の INFO 行ごとのグループ参照を省く。
+                            if ($len -ge 23 -and $line[4] -eq '-' -and [datetime]::TryParseExact($line.Substring(0, 23), $fixedTimeFormats, $script:Inv, 'None', [ref]$parsedTime)) {
+                                $lineTime = $parsedTime
+                            }
+                            else { $lineTime = Get-MatchTime $m $baseDate }
+                            if ($null -ne $lineTime) {
+                                $lastTime = $lineTime; $lastTicks = $lineTime.Ticks
+                                if ($lastTicks -lt $firstTicks) { $firstTicks = $lastTicks }
+                                if ($lastTicks -gt $maxTicks) { $maxTicks = $lastTicks }
                             }
                         }
+                        if ($hasSearch) { Write-HitRecord $line $lineNo $lastTicks }
 
                         # tracelog: ApiAuthInterceptor を含み、かつ RequestHeaders / 入力情報 を含む行を抽出する
                         if ($isTrace -and $line.IndexOf($TraceRequired, $TraceCmp) -ge 0) {
-                            Write-TraceRecord $line $lineNo $lastM $baseDate
+                            Write-TraceRecord $line $lineNo $lastTicks
                         }
 
                         # accesslog: タイムスタンプ行から XML の終わりまでを 1 件として読み込み、XML の内容を記録する
                         if ($isAccess) {
-                            $am = $ReTs.Match($line)
                             $aStart = $false
-                            if ($am.Success) {
-                                # タイムスタンプ行: 読み込み中の 1 件を確定し、新しい 1 件を開始する
-                                if ($aActive) { Write-AccessRecord ($aSb.ToString()) $aLineNo $aTm $baseDate }
-                                $aTm = $am
+                            if ($m.Success) {
+                                if ($aActive) { Write-AccessRecord ($aSb.ToString()) $aLineNo $aTicks }
                                 $aStart = $true
                             }
                             elseif (-not $aActive -and $ReXmlTagStart.IsMatch($line)) {
-                                # タイムスタンプのない行から始まる XML (時刻は直前のログの時刻)
-                                $aTm = $lastM
                                 $aStart = $true
                             }
                             if ($aStart) {
                                 $aActive = $true
+                                $aTicks = $lastTicks
                                 $aLineNo = $lineNo; $aLines = 0; $aDepth = 0; $aSeenTag = $false
                                 [void]$aSb.Clear()
                             }
@@ -5192,7 +5289,7 @@ try {
                                     }
                                 }
                                 if (($aSeenTag -and $aDepth -le 0) -or $aSb.Length -gt $MaxAccessEntryChars -or $aLines -ge $MaxAccessEntryLines) {
-                                    Write-AccessRecord ($aSb.ToString()) $aLineNo $aTm $baseDate
+                                    Write-AccessRecord ($aSb.ToString()) $aLineNo $aTicks
                                     $aActive = $false
                                 }
                             }
@@ -5204,37 +5301,32 @@ try {
                         }
 
                         # ----- 判定済みのログ形式 -----
-                        if ($null -ne $fmtRegex) {
-                            $m = $fmtRegex.Match($line)
-                            if ($m.Success) {
-                                if ($pActive) {
-                                    Complete-TextEntry $pTime $pLevel $pClass $pLineNo $pLogger $pRest $pCont ($lineNo - 1) $pThread
-                                    $pActive = $false
-                                }
-                                if ($null -eq $firstM) { $firstM = $m }
-                                $lastM = $m
-                                $g = $m.Groups
-                                $lv = $g['lv'].Value
-                                $cls = $LevelClass[$lv]
-                                # アプリケーションログ: 「例外が発生しました」を含む行は、レベルにかかわらずエラーとする
-                                if ($isAp -and $cls -ne 'ERROR' -and $line.IndexOf($ApErrorText, $OrdinalCmp) -ge 0) { $cls = 'ERROR' }
-                                if ($null -ne $cls) {
-                                    $pActive = $true; $pMax = $MaxContLinesEvent
-                                }
-                                elseif ($ReSqlHint.IsMatch($line)) {
-                                    $pActive = $true; $pMax = $MaxContLinesSql
-                                }
-                                if ($pActive) {
-                                    $pTime = Get-MatchTime $m $baseDate
-                                    if ($null -eq $pTime) { $pTime = $baseDate }
-                                    $pLevel = $lv.ToUpperInvariant(); $pClass = $cls; $pLineNo = $lineNo
-                                    $pLogger = $g['lg'].Value.Trim()
-                                    $pThread = $g['th'].Value.Trim()
-                                    $pRest = $g['msg'].Value
-                                    $pCont.Clear()
-                                }
-                                continue
+                        if ($knownHeader) {
+                            if ($pActive) {
+                                Complete-TextEntry $pTime $pLevel $pClass $pLineNo $pLogger $pRest $pCont ($lineNo - 1) $pThread
+                                $pActive = $false
                             }
+                            $g = $m.Groups
+                            $lv = $g['lv'].Value
+                            $cls = $LevelClass[$lv]
+                            # アプリケーションログ: 「例外が発生しました」を含む行は、レベルにかかわらずエラーとする
+                            if ($isAp -and $cls -ne 'ERROR' -and $line.IndexOf($ApErrorText, $OrdinalCmp) -ge 0) { $cls = 'ERROR' }
+                            if ($null -ne $cls) {
+                                $pActive = $true; $pMax = $MaxContLinesEvent
+                            }
+                            elseif ($ReSqlHint.IsMatch($line)) {
+                                $pActive = $true; $pMax = $MaxContLinesSql
+                            }
+                            if ($pActive) {
+                                $pTime = $lineTime
+                                if ($null -eq $pTime) { $pTime = $baseDate }
+                                $pLevel = $lv.ToUpperInvariant(); $pClass = $cls; $pLineNo = $lineNo
+                                $pLogger = $g['lg'].Value.Trim()
+                                $pThread = $g['th'].Value.Trim()
+                                $pRest = $g['msg'].Value
+                                $pCont.Clear()
+                            }
+                            continue
                         }
 
                         # ----- 汎用: JSON 形式 (1 行 1 エントリ) -----
@@ -5245,16 +5337,6 @@ try {
                                 if ($pActive) {
                                     Complete-TextEntry $pTime $pLevel $pClass $pLineNo $pLogger $pRest $pCont ($lineNo - 1) $pThread
                                     $pActive = $false
-                                }
-                                $jt = $ReJsonTs.Match($line)
-                                $tsm = $null
-                                if ($jt.Success) {
-                                    $tsm = $ReTs.Match($jt.Groups['v'].Value)
-                                    if ($tsm.Success) {
-                                        if ($null -eq $firstM) { $firstM = $tsm }
-                                        $lastM = $tsm
-                                    }
-                                    else { $tsm = $null }
                                 }
                                 $lv = $jm.Groups['lv'].Value.ToUpperInvariant()
                                 $cls = $LevelClass[$lv]
@@ -5269,8 +5351,7 @@ try {
                                 }
                                 $sqlHint = $ReSqlHint.IsMatch($line)
                                 if ($null -ne $cls -or $sqlHint) {
-                                    $time = $null
-                                    if ($null -ne $tsm) { $time = Get-MatchTime $tsm $baseDate }
+                                    $time = $lineTime
                                     if ($null -eq $time) { $time = $baseDate }
                                     $jmsg = ''
                                     $x = $ReJsonMsg.Match($line)
@@ -5303,16 +5384,12 @@ try {
                         }
 
                         # ----- テキスト形式 -----
-                        $m = $ReTs.Match($line)
-                        if ($m.Success) {
+                        if ($m.Success -and $line[0] -ne '{') {
                             # ヘッダー行: 直前のエントリを確定する
                             if ($pActive) {
                                 Complete-TextEntry $pTime $pLevel $pClass $pLineNo $pLogger $pRest $pCont ($lineNo - 1) $pThread
                                 $pActive = $false
                             }
-                            if ($null -eq $firstM) { $firstM = $m }
-                            $lastM = $m
-
                             $start = $m.Length
                             $lv = $null
                             $g = $m.Groups['plv']
@@ -5347,7 +5424,7 @@ try {
                                 $pActive = $true; $pMax = $MaxContLinesSql
                             }
                             if ($pActive) {
-                                $pTime = Get-MatchTime $m $baseDate
+                                $pTime = $lineTime
                                 if ($null -eq $pTime) { $pTime = $baseDate }
                                 $pLevel = $lv; $pClass = $cls; $pLineNo = $lineNo; $pLogger = $null; $pThread = $null
                                 $pRest = $line.Substring($start)
@@ -5366,8 +5443,7 @@ try {
                                 else {
                                     # 集計対象外のレベル (INFO など) のエントリの継続行: この行を先頭とするエラーとして扱う
                                     $pActive = $true; $pMax = $MaxContLinesEvent
-                                    $pTime = $null
-                                    if ($null -ne $lastM) { $pTime = Get-MatchTime $lastM $baseDate }
+                                    $pTime = $lastTime
                                     if ($null -eq $pTime) { $pTime = $baseDate }
                                     $pLevel = ''; $pClass = 'ERROR'; $pLineNo = $lineNo; $pLogger = $null; $pThread = $null; $pRest = $line
                                     $pCont.Clear()
@@ -5378,8 +5454,7 @@ try {
                                     Complete-TextEntry $pTime $pLevel $pClass $pLineNo $pLogger $pRest $pCont ($lineNo - 1) $pThread
                                 }
                                 $pActive = $true; $pMax = $MaxContLinesSql
-                                $pTime = $null
-                                if ($null -ne $lastM) { $pTime = Get-MatchTime $lastM $baseDate }
+                                $pTime = $lastTime
                                 if ($null -eq $pTime) { $pTime = $baseDate }
                                 $pLevel = ''; $pClass = $null; $pLineNo = $lineNo; $pLogger = $null; $pThread = $null; $pRest = $line
                                 $pCont.Clear()
@@ -5403,32 +5478,30 @@ try {
                         Complete-TextEntry $pTime $pLevel $pClass $pLineNo $pLogger $pRest $pCont $lineNo $pThread
                     }
                     if ($aActive) {
-                        Write-AccessRecord ($aSb.ToString()) $aLineNo $aTm $baseDate
+                        Write-AccessRecord ($aSb.ToString()) $aLineNo $aTicks
                     }
                     if ($isGc) { Complete-GcFile $f }
-                    if ($lineNo -gt 0 -and $null -eq $firstM) { $note = 'タイムスタンプ付きの行なし (解析対象外の形式)' }
+                    if ($lineNo -gt 0 -and $maxTicks -eq 0 -and -not ($isGc -and ($script:GcNeedAnchor -or $script:CkGc -gt 0))) { $note = 'タイムスタンプ付きの行なし (解析対象外の形式)' }
                 }
             }
-            catch {
-                # 読み込めたところまでの結果を残し、次のファイルへ進む
-                $note = '読み込みエラー: ' + $_.Exception.GetBaseException().Message
-                Write-Warning ('{0} の解析中にエラーが発生しました: {1}' -f $f.ZipPath, $_.Exception.GetBaseException().Message)
+            if ($null -ne $readError) {
+                # 入力を読めた範囲は集計する。解析処理とチェックポイント出力の例外は呼び出し元へ返す。
+                $note = '読み込みエラー: ' + $readError.Message
+                Write-Warning ('{0} の解析中にエラーが発生しました: {1}' -f $f.ZipPath, $readError.Message)
                 if ($null -eq $script:Ckpt) { $script:Ckpt = Open-CheckpointWriter $ckTmp $f '' '' }
             }
 
             # 終端レコード
-            $t1 = [long]0
-            $t2 = [long]0
-            if ($null -ne $firstM) { $t = Get-MatchTime $firstM $baseDate; if ($null -ne $t) { $t1 = $t.Ticks } }
-            if ($null -ne $lastM) { $t = Get-MatchTime $lastM $baseDate; if ($null -ne $t) { $t2 = $t.Ticks } }
+            if ($firstTicks -eq [long]::MaxValue) { $firstTicks = [long]0 }
             $script:Ckpt.Write([byte]9)
             $script:Ckpt.Write([int]$lineNo)
-            $script:Ckpt.Write([long]$t1)
-            $script:Ckpt.Write([long]$t2)
+            $script:Ckpt.Write([long]$firstTicks)
+            $script:Ckpt.Write([long]$maxTicks)
             $script:Ckpt.Write([string]$note)
         }
         finally {
             if ($null -ne $reader) { $reader.Dispose() }
+            elseif ($null -ne $stream) { $stream.Dispose() }
             if ($null -ne $script:Ckpt) {
                 $script:Ckpt.Dispose()
                 $script:Ckpt = $null
@@ -5530,6 +5603,10 @@ foreach ($f in $allFiles) {
 # 最後の JVM の GC イベントを確定する
 if ($null -ne $script:GcCur -and -not $script:GcCur.Done) { Complete-GcJvm $script:GcCur }
 Write-Progress -Activity '集計中' -Completed
+$partialFiles = @($allFiles | Where-Object { $_.Note.StartsWith('読み込みエラー:', [StringComparison]::Ordinal) })
+if ($partialFiles.Length -gt 0) {
+    Write-Warning ('読み込みエラーが {0:N0} ファイルあります。件数は途中までの値です。「対象ファイル」の備考を確認してください。' -f $partialFiles.Length)
+}
 
 $kindClasses = @(
     [pscustomobject]@{ Key = 'AP|ERROR'; Short = 'APエラー'; Long = 'アプリケーションログ：エラー'; Sheet = 'AP_エラー'; IsMw = $false; Word = 'エラー' },
@@ -5557,18 +5634,23 @@ foreach ($f in $files) {
     $totalLines += [long]$f.Lines
     if ($null -ne $f.First -and ($null -eq $periodFirst -or $f.First -lt $periodFirst)) { $periodFirst = $f.First }
     if ($null -ne $f.Last -and ($null -eq $periodLast -or $f.Last -gt $periodLast)) { $periodLast = $f.Last }
-    if ($null -ne $f.First -and ($null -eq $periodLast -or $f.First -gt $periodLast)) { $periodLast = $f.First }
-    if ($null -ne $f.Last -and ($null -eq $periodFirst -or $f.Last -lt $periodFirst)) { $periodFirst = $f.Last }
 }
-# 発生イベントの範囲も含める
-foreach ($minuteMap in $script:SeriesMap.Values) {
-    foreach ($k in $minuteMap.Keys) {
-        $t = New-Object datetime($k)
-        if ($null -eq $periodFirst -or $t -lt $periodFirst) { $periodFirst = $t }
-        if ($null -eq $periodLast -or $t -gt $periodLast) { $periodLast = $t }
-    }
+$hasLogPeriod = $null -ne $periodFirst
+$logPeriodText = '不明 (時刻を特定できるログなし)'
+if ($hasLogPeriod) {
+    $logPeriodText = '{0} ～ {1}' -f $periodFirst.ToString('yyyy/MM/dd HH:mm:ss'), $periodLast.ToString('yyyy/MM/dd HH:mm:ss')
 }
-if ($null -eq $periodFirst) { $periodFirst = (Get-Date).Date; $periodLast = $periodFirst }
+# 時刻不明のイベントに補った日付は、グラフに件数を残すための軸範囲だけに使う。
+foreach ($group in $script:Groups.Values) {
+    if ($null -eq $periodFirst -or $group.First -lt $periodFirst) { $periodFirst = $group.First }
+    if ($null -eq $periodLast -or $group.Last -gt $periodLast) { $periodLast = $group.Last }
+}
+if ($null -eq $periodFirst) {
+    # 空のグラフに必要な区間だけを入力ファイルの日付で作る。
+    $periodFirst = $files[0].BaseDate; $periodLast = $periodFirst
+}
+$lastDayText = '不明'
+if ($hasLogPeriod) { $lastDayText = $periodLast.ToString('yyyy/MM/dd') }
 
 # グラフ (時間帯別の推移) の集計単位
 #   1 時間 / 3 時間 / 6 時間 (-BucketMinutes を指定した場合はその単位も) ごとに集計して「グラフデータ」シートに表を出力し、
@@ -5725,26 +5807,24 @@ $gcUnitPhrase = ''               # 「1 分ごと」などの表示 (GC のイ�
 $gcSeriesRows = New-Object 'System.Collections.Generic.List[object[]]'
 $gcJvmsTimed = @()               # 時刻の分かる GC イベントがある JVM (GC時系列・GCグラフの対象)
 if ($GcLog -and $script:GcJvms.Count -gt 0) {
-    $gcMaxSpan = [long]0
-    foreach ($j in $script:GcJvms) {
-        if ($j.First -gt 0 -and ($j.Last - $j.First) -gt $gcMaxSpan) { $gcMaxSpan = $j.Last - $j.First }
-    }
-    if ($GcBucketMinutes -gt 0) {
-        $gcUnit = $GcBucketMinutes
-    }
-    else {
-        $gcUnit = $GcUnitCandidates[$GcUnitCandidates.Length - 1]
-        foreach ($u in $GcUnitCandidates) {
-            if (([double]$gcMaxSpan / ([long]$u * $MinuteTicks)) + 1 -le $GcMaxBuckets) { $gcUnit = $u; break }
+    $gcUnit = $GcBucketMinutes
+    if ($gcUnit -eq 0) {
+        foreach ($candidate in $GcUnitCandidates) {
+            $gcUnit = $candidate
+            $bucketCounts = Get-GcBucketCounts $gcUnit
+            if ($bucketCounts.Largest -le $GcMaxBuckets -and $bucketCounts.Total -le ($MaxSheetRows - 4)) { break }
         }
+    }
+    else { $bucketCounts = Get-GcBucketCounts $gcUnit }
+    if ($bucketCounts.Total -gt ($MaxSheetRows - 4)) {
+        throw ('GC時系列は {0:N0} データ行になり、Excel の上限を超えます。-GcBucketMinutes を大きくするか、対象サービス・コンテナを絞り込んでください。' -f $bucketCounts.Total)
     }
     if (($gcUnit % 1440) -eq 0) { $gcUnitText = ('{0} 日' -f ($gcUnit / 1440)) }
     elseif (($gcUnit % 60) -eq 0) { $gcUnitText = ('{0} 時間' -f ($gcUnit / 60)) }
     else { $gcUnitText = ('{0} 分' -f $gcUnit) }
     $gcUnitPhrase = $gcUnitText + 'ごと'
-    $gcBuckets = [double]$gcMaxSpan / ([long]$gcUnit * $MinuteTicks)
-    if ($gcBuckets -gt 5000) {
-        Write-Warning ('GC ログの期間に対して集計単位 ({0}) が小さく、1 JVM あたり最大 {1:N0} 区間になります。GC時系列シート・GCグラフの表示に時間がかかる場合は、-GcBucketMinutes を大きくしてください。' -f $gcUnitText, $gcBuckets)
+    if ($bucketCounts.Largest -gt 5000) {
+        Write-Warning ('GC ログの期間に対して集計単位 ({0}) が小さく、1 JVM あたり最大 {1:N0} 区間になります。GC時系列シート・GCグラフの表示に時間がかかる場合は、-GcBucketMinutes を大きくしてください。' -f $gcUnitText, $bucketCounts.Largest)
     }
     $gcSeriesRows = Get-GcSeriesRows $gcUnit
     $gcJvmsTimed = @($script:GcJvms | Where-Object { $_.SeriesCount -gt 0 })
@@ -5763,11 +5843,8 @@ $generatedAt = Get-Date
 $accessCondText = ('ファイル名に {0} を含むアプリケーションログ ({1:N0} ファイル) の XML を列に展開して出力: {2:N0} 行 / XML の項目 {3:N0} 列' -f $AccessFileWord, $accessFiles.Length, $script:AccessTotal, $script:AccessColNames.Count)
 $traceCondText = ('ファイル名に {0} を含むログ ({1:N0} ファイル) のうち、{2} を含み、かつ {3} のいずれかを含む行' -f $TraceFileWord, $traceFiles.Length, $TraceRequired, ($TraceKeywords -join ' / '))
 
-# 一時ファイルに書き出し、完成後に出力ファイル名へ改名する (途中で終了しても壊れた xlsx を残さない)
-$outTmp = $outFull + '.tmp'
-$outStream = New-Object System.IO.FileStream($outTmp, [System.IO.FileMode]::Create)
-$xlsx = New-Object System.IO.Compression.ZipArchive($outStream, [System.IO.Compression.ZipArchiveMode]::Create)
-try {
+function Write-LogWorkbook {
+    param([IO.Compression.ZipArchive]$Xlsx)
     # ===== サマリー =====
     $sheet = Open-XlsxSheet -Zip $xlsx -Name 'サマリー' -ColWidths @(30, 22, 15, 15, 15, 15, 15, 15) -Selected
     $merges = New-Object System.Collections.Generic.List[string]
@@ -5781,13 +5858,14 @@ try {
     $graphUnitNote = $bucketText
     if ($graphSwitchable) { $graphUnitNote = ('{0} (「グラフ」シートのプルダウンで {1} に切り替えられます)' -f $bucketText, ($unitTexts -join ' / ')) }
     elseif ($droppedUnits.Count -gt 0) { $graphUnitNote = ('{0} (ログ期間が長いため、この単位のみで集計しています)' -f $bucketText) }
-    $graphPeriodNote = ('{0} (「グラフ」シートのプルダウンで {1} に切り替えられます。直近 N 日間は、ログの最終日 {2} を含む N 日間)' -f $periodTexts[$periodInit], ($periodTexts -join ' / '), $periodLast.ToString('yyyy/MM/dd'))
+    $graphPeriodNote = ('{0} (「グラフ」シートのプルダウンで {1} に切り替えられます。直近 N 日間は、ログの最終日 {2} を含む N 日間)' -f $periodTexts[$periodInit], ($periodTexts -join ' / '), $lastDayText)
     $conditions = @(
         @('入力ファイル', $zipFull),
         @('対象コンテナ', $scopeContainerText),
         @('対象 ECS サービス', $scopeServiceText),
-        @('ログ期間', ('{0} ～ {1}' -f $periodFirst.ToString('yyyy/MM/dd HH:mm:ss'), $periodLast.ToString('yyyy/MM/dd HH:mm:ss'))),
+        @('ログ期間', $logPeriodText),
         @('対象ファイル数 / 総行数', ('{0:N0} ファイル / {1:N0} 行' -f $files.Count, $totalLines)),
+        @('読み込みエラー', ('{0:N0} ファイル' -f $partialFiles.Length)),
         @('グラフの集計単位', $graphUnitNote),
         @('グラフの表示期間', $graphPeriodNote),
         @('ログの文字コード', $encoding.WebName),
@@ -5819,7 +5897,12 @@ try {
     }
     foreach ($cnd in $conditions) {
         $r++
-        Write-XlsxRow $sheet $r @($cnd[0], $cnd[1], $null, $null, $null, $null, $null, $null) @($S_LABEL, $S_WRAP, $S_WRAP, $S_WRAP, $S_WRAP, $S_WRAP, $S_WRAP, $S_WRAP)
+        $valueStyle = $S_WRAP
+        if ($cnd[0] -eq '読み込みエラー' -and $partialFiles.Length -gt 0) {
+            $cnd[1] += ' (読めた範囲のみ集計。「対象ファイル」の備考を参照)'
+            $valueStyle = $S_ALERT_B
+        }
+        Write-XlsxRow $sheet $r @($cnd[0], $cnd[1], $null, $null, $null, $null, $null, $null) @($S_LABEL, $valueStyle, $S_WRAP, $S_WRAP, $S_WRAP, $S_WRAP, $S_WRAP, $S_WRAP)
         $merges.Add(('B{0}:H{0}' -f $r))
     }
 
@@ -5851,6 +5934,24 @@ try {
     $merges.Add(('A{0}:B{0}' -f $r))
     $r++
     Write-XlsxRow $sheet $r @(('※ MWエラーは、1 行ずつ出力されたスタックトレースを 1 件にまとめた件数 (1 行マージ後) です。まとめる前の行数: {0:N0} 行 (「{1}」シート)。グラフ・原因分類別件数も 1 行マージ後の件数です。' -f $script:RawErrTotal, $MwErrRawList)) @($S_NOTE)
+
+    if ($accessFiles.Length -gt 0) {
+        $r += 2
+        Write-XlsxRow $sheet $r @('■ accesslog の HTTP 応答状況') @($S_SECTION) 22
+        $merges.Add(('A{0}:H{0}' -f $r))
+        $r++
+        Write-XlsxRow $sheet $r @('コンテナ', 'ECS サービス', 'XML 件数', 'HTTP 判定数', '4xx 件数', '5xx 件数', '判定不能', '4xx + 5xx (%)') @($S_HEADER, $S_HEADER, $S_HEADER, $S_HEADER, $S_HEADER, $S_HEADER, $S_HEADER, $S_HEADER) 24
+        foreach ($group in ($accessFiles | Group-Object Container, Service)) {
+            $values = @($group.Group[0].Container, $group.Group[0].Service) + (Get-HttpSummaryValues $group.Group)
+            $r++
+            Write-XlsxRow $sheet $r $values @($S_TEXT, $S_TEXT, $S_INT, $S_INT, $S_INT, $S_INT, $S_INT, $S_DEC2)
+        }
+        $r++
+        $values = @('HTTP 合計', $null) + (Get-HttpSummaryValues $accessFiles)
+        Write-XlsxRow $sheet $r $values @($S_LABEL, $S_LABEL, $S_INT_LABEL, $S_INT_LABEL, $S_INT_LABEL, $S_INT_LABEL, $S_INT_LABEL, $S_DEC2)
+        $r++
+        Write-XlsxRow $sheet $r @('4xx + 5xx (%) は HTTP 判定数を分母とします。判定数が 0 の場合は空欄です。明細の出力上限を超えた XML も集計します。') @($S_NOTE)
+    }
 
     # GC の状況 (-GcLog 指定時): コンテナ × ECS サービスごと
     if ($GcLog) {
@@ -6044,7 +6145,6 @@ try {
     }
     $unitInit = $graphUnits[$graphInit]
     $periodSel = $graphPeriods[$periodInit]
-    $lastDayText = $periodLast.ToString('yyyy/MM/dd')
     # グラフデータのセル・範囲の参照 (列は 0 起点)
     $cellRef = { param([int]$Col, [int]$Row) ("'{0}'!`${1}`${2}" -f $dataSheetName, $script:ColNames[$Col], $Row) }
     $rangeRef = { param([int]$Col, [int]$Row1, [int]$Row2) ("'{0}'!`${1}`${2}:`${1}`${3}" -f $dataSheetName, $script:ColNames[$Col], $Row1, $Row2) }
@@ -6104,7 +6204,7 @@ try {
     $sheet = Open-XlsxSheet -Zip $xlsx -Name 'グラフ' -ColWidths $chartWidths -FreezeRow 3 -ActiveCell $activeCell
     $sheet.Def.TitleRow = 0                              # 印刷タイトルは設定しない
     Write-XlsxRow $sheet 1 @('エラー・警告 発生件数グラフ') @($S_TITLE) 27
-    Write-XlsxRow $sheet 2 @(('{0} ／ ログ期間: {1} ～ {2} (元データは「{3}」シート)' -f $scopeNote, $periodFirst.ToString('yyyy/MM/dd HH:mm'), $periodLast.ToString('yyyy/MM/dd HH:mm'), $dataSheetName)) @($S_NOTE)
+    Write-XlsxRow $sheet 2 @(('{0} ／ ログ期間: {1} (元データは「{2}」シート)' -f $scopeNote, $logPeriodText, $dataSheetName)) @($S_NOTE)
     # 3 行目: 集計単位 (C3。選択肢が 1 つの場合は表示のみ) と表示期間 (F3:G3 を結合) のプルダウン
     $hint = ('← ▼ から選ぶとグラフが切り替わります。直近 N 日間は、ログの最終日 ({0}) を含む N 日間です' -f $lastDayText)
     $unitStyle = $S_UNIT_INPUT
@@ -6442,7 +6542,6 @@ try {
             $jr1 = $listHdrRow + 1
             $jrN = $jr1 + $nJ - 1
             $gs = "'" + $GcSheetChart + "'"
-            $gcNames = New-Object System.Collections.Generic.List[object]
             $graphNames.Add(@{ Name = 'GcJvmNo'; Sheet = $null; F = ('IFERROR(MATCH({0}!$C$3,{0}!$B${1}:$B${2},0),{3})' -f $gs, $jr1, $jrN, ($initIdx + 1)) })
             $graphNames.Add(@{ Name = 'GcRow1'; Sheet = $null; F = ('INDEX({0}!$R${1}:$R${2},GcJvmNo)' -f $gs, $jr1, $jrN) })
             $graphNames.Add(@{ Name = 'GcRow2'; Sheet = $null; F = ('INDEX({0}!$S${1}:$S${2},GcJvmNo)' -f $gs, $jr1, $jrN) })
@@ -7121,15 +7220,35 @@ try {
     [void]$sb.Append('</Types>')
     Add-ZipTextEntry $xlsx '[Content_Types].xml' $sb.ToString()
 }
-finally {
-    $xlsx.Dispose()
-    $outStream.Dispose()
-}
-if (Test-Path -LiteralPath $outFull) { Remove-Item -LiteralPath $outFull -Force }
-Move-Item -LiteralPath $outTmp -Destination $outFull
 
-# レポートを出力できたので、再開用の作業フォルダーは不要
-if (-not $KeepWork) { Clear-WorkFiles $workDir -RemoveDir }
+# 同じフォルダーに書き出し、ブックを閉じてから一度の移動で公開する。
+$outTmp = Join-Path $outDir ([IO.Path]::GetRandomFileName())
+$outStream = [IO.FileStream]::new($outTmp, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+try {
+    $xlsx = [IO.Compression.ZipArchive]::new($outStream, [IO.Compression.ZipArchiveMode]::Create)
+    try { Write-LogWorkbook $xlsx } finally { $xlsx.Dispose() }
+    if ($autoReportName) {
+        try { [IO.File]::Move($outTmp, $outFull) }
+        catch [IO.IOException] {
+            if (-not [IO.File]::Exists($outFull)) { throw }
+            $stem = [IO.Path]::GetFileNameWithoutExtension($outFull)
+            $outFull = Join-Path $outDir ($stem + '_' + [guid]::NewGuid().ToString('N').Substring(0, 8) + '.xlsx')
+            [IO.File]::Move($outTmp, $outFull)
+        }
+    }
+    else { Move-CompletedFile $outTmp $outFull }
+}
+finally {
+    $outStream.Dispose()
+    [IO.File]::Delete($outTmp)
+}
+
+# ロックを保持したまま、この実行が使用したチェックポイントだけを片付ける。
+if (-not $KeepWork) {
+    foreach ($f in $allFiles) { [IO.File]::Delete((Join-Path $workDir $f.CkName)) }
+    [IO.File]::Delete($sigFile)
+    $removeEmptyWorkDir = $true
+}
 
 #endregion
 
@@ -7138,7 +7257,7 @@ if (-not $KeepWork) { Clear-WorkFiles $workDir -RemoveDir }
 Write-Host ''
 Write-Host '===== 解析結果 ====='
 Write-Host ('対象            : {0} ／ {1}' -f ($scopeContainers -join ', '), ($scopeServices -join ', '))
-Write-Host ('ログ期間        : {0} ～ {1}' -f $periodFirst.ToString('yyyy/MM/dd HH:mm:ss'), $periodLast.ToString('yyyy/MM/dd HH:mm:ss'))
+Write-Host ('ログ期間        : {0}' -f $logPeriodText)
 Write-Host ('対象ファイル    : {0:N0} ファイル / {1:N0} 行' -f $files.Count, $totalLines)
 Write-Host ('エラー / 警告   : AP エラー {0:N0} 件 / AP 警告 {1:N0} 件 / MW エラー {2:N0} 件 (1 行マージ前 {4:N0} 行) / MW 警告 {3:N0} 件' -f (Get-KindTotal 'AP|ERROR'), (Get-KindTotal 'AP|WARN'), (Get-KindTotal 'MW|ERROR'), (Get-KindTotal 'MW|WARN'), $script:RawErrTotal)
 if ($GcLog) {
@@ -7165,5 +7284,15 @@ if ($KeepWork) { Write-Host ('作業フォルダー  : {0}' -f $workDir) }
 Write-Host ('出力ファイル    : {0}' -f $outFull)
 
 if ($PassThru) { Get-Item -LiteralPath $outFull }
+}
+finally {
+    if ($null -ne $workLock) { $workLock.Dispose() }
+    if ($removeEmptyWorkDir -and [IO.Directory]::Exists($workDir)) {
+        try {
+            if ([IO.Directory]::GetFileSystemEntries($workDir).Length -eq 0) { [IO.Directory]::Delete($workDir) }
+        }
+        catch [IO.IOException] { Write-Warning ('空の作業フォルダーを削除できませんでした: {0}' -f $workDir) }
+    }
+}
 
 #endregion

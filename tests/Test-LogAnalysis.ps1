@@ -1,0 +1,328 @@
+﻿#Requires -Version 5.1
+# 実際の ZIP を CLI に渡し、生成された xlsx のセルを元ログと照合する。
+Set-StrictMode -Version 3.0
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+Add-Type -AssemblyName System.IO.Compression
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$toolRoot = Split-Path -Parent $PSScriptRoot
+$analyzer = Join-Path $toolRoot 'Invoke-LogAnalysis.ps1'
+. (Join-Path $toolRoot 'LogArchive.ps1')
+
+function New-LogZip($Path, $Entries) {
+    $zip = [IO.Compression.ZipFile]::Open($Path, [IO.Compression.ZipArchiveMode]::Create)
+    try {
+        foreach ($name in $Entries.Keys) {
+            $entry = $zip.CreateEntry($name)
+            $entry.LastWriteTime = [datetimeoffset]::new(2026, 11, 11, 10, 20, 0, [timespan]::Zero)
+            $stream = $entry.Open()
+            if ($Entries[$name] -is [byte[]]) {
+                try { $stream.Write($Entries[$name], 0, $Entries[$name].Length) } finally { $stream.Dispose() }
+                continue
+            }
+            if ($name.EndsWith('.gz')) {
+                $stream = [IO.Compression.GzipStream]::new($stream, [IO.Compression.CompressionMode]::Compress)
+            }
+            $writer = [IO.StreamWriter]::new($stream, [Text.UTF8Encoding]::new($false))
+            try { $writer.Write($Entries[$name]) } finally { $writer.Dispose() }
+        }
+    }
+    finally { $zip.Dispose() }
+}
+
+function Read-Report($Path) {
+    $zip = [IO.Compression.ZipFile]::OpenRead($Path)
+    try {
+        $parts = @{}
+        foreach ($entry in $zip.Entries) {
+            $stream = $entry.Open()
+            try {
+                $xml = [xml]::new()
+                $xml.Load($stream)
+                $parts[$entry.FullName] = $xml
+            }
+            finally { $stream.Dispose() }
+        }
+        $sheets = @{}
+        foreach ($sheet in $parts['xl/workbook.xml'].workbook.sheets.sheet) {
+            $id = $sheet.GetAttribute('sheetId')
+            $sheets[$sheet.GetAttribute('name')] = $parts["xl/worksheets/sheet$id.xml"].worksheet.sheetData
+        }
+        return $sheets
+    }
+    finally { $zip.Dispose() }
+}
+
+function Get-TableRow($Sheet, [int]$Number = 5) {
+    $record = @{}
+    $headers = @{}
+    foreach ($cell in ($Sheet.row | Where-Object r -eq 4).c) {
+        $headers[($cell.r -replace '\d+$')] = $cell.InnerText.Replace("`n", '')
+    }
+    foreach ($cell in ($Sheet.row | Where-Object r -eq $Number).c) {
+        $record[$headers[($cell.r -replace '\d+$')]] = $cell.InnerText
+    }
+    return $record
+}
+
+function Test-HttpSummary($Summary) {
+    $section = $Summary.row | Where-Object { $_.FirstChild.InnerText -eq '■ accesslog の HTTP 応答状況' }
+    $row = $section.NextSibling.NextSibling
+    $seen = @{}
+    while ($row.FirstChild.InnerText -ne 'HTTP 合計') {
+        $seen[$row.c[1].InnerText] = $row
+        $row = $row.NextSibling
+    }
+    Assert-Equal '6,3,1,1,3' (($seen.api.c[2..6] | ForEach-Object InnerText) -join ',') 'api の HTTP 内訳'
+    Assert-Equal 66.67 ([math]::Round([double]$seen.api.c[7].InnerText, 2)) 'api の HTTP エラー率'
+    Assert-Equal '' $seen.jobs.c[7].InnerText '判定可能な HTTP 応答がない場合の率'
+    Assert-Equal '8,4,1,1,4,50' (($row.c[2..7] | ForEach-Object InnerText) -join ',') 'HTTP 全体の件数と加重した率'
+}
+
+function Assert-Fails([scriptblock]$Action, [string]$MessagePart) {
+    try { & $Action | Out-Null }
+    catch {
+        if ($_.Exception.Message -notlike ('*' + $MessagePart + '*')) { throw }
+        return
+    }
+    throw "想定したエラーが発生しませんでした ($MessagePart)"
+}
+
+function Assert-Equal($Expected, $Actual, [string]$Label) {
+    if ($Expected -cne $Actual) { throw "$Label (期待値 [$Expected], 実際 [$Actual])" }
+}
+
+$tempRoot = [IO.Path]::GetTempPath()
+$caseDir = Join-Path $tempRoot ('LogAnalysis-Test-' + [guid]::NewGuid().ToString('N'))
+[void][IO.Directory]::CreateDirectory($caseDir)
+try {
+    $zipPath = Join-Path $caseDir 'logs.zip'
+    $report = Join-Path $caseDir 'report.xlsx'
+    $work = Join-Path $caseDir 'work'
+    New-LogZip $zipPath ([ordered]@{
+        'front/logs/api/app.log.gz' = @'
+2026-11-11 10:00:12,300 INFO [app] (t) SQL: select id from items where id = ?, 12
+2026-11-11 10:00:13,100 WARN [app] (t) warning
+2026-11-11 10:00:14,100 ERROR [app] (t) first error
+2026-11-11 10:00:15,100 ERROR [app] (t) second error
+2026-11-11 09:30:12,345 INFO [app] (t) earliest timestamp arrives late
+2026-11-11 10:20:34,567 INFO [app] (t) latest timestamp arrives early
+2026-11-11 10:00:16,100 INFO [app] (t) SQL: select 1
+2026-11-11 10:00:17,100 INFO [app] (t) SQL: select 'a;  b' from items -- explanation
+where enabled = 1
+2026-11-11 10:00:18,100 INFO [app] (t) SQL: select id from items where id = ? order by a, b
+2026-11-11 10:00:19,100 INFO [app] (t) SQL: create table audit_log (id integer)
+'@
+        'front/logs/api/accesslog.log' = @'
+2026-11-11 10:00:00 INFO [access] <log><status>200</status></log>
+2026-11-11 10:00:01 INFO [access] <log><response>
+<statusCode>404</statusCode></response></log>
+2026-11-11 10:00:02 INFO [access] <log><response status="503"/></log>
+2026-11-11 10:00:03 INFO [access] <log><request><status>500</status></request></log>
+2026-11-11 10:00:04 INFO [access] <log><status>200</status><httpStatus>503</httpStatus></log>
+2026-11-11 10:00:05 INFO [access] <log><status>200</status><unfinished></log>
+'@
+        'back/logs/jobs/accesslog.log' = '2026-11-11 10:01:00 INFO [access] <log><status>-</status></log>'
+        'back\logs\edge\accesslog.log' = '2026-11-11 10:00:00 INFO [access] <accessLog httpStatusCode="302"/>'
+        'front/logs/api/mid/task/image.png' = [byte[]](1, 2)
+        'front/logs/api/nested/other.log' = 'search only'
+        'front/logs/api/tracelog.log' = '2026-11-11 10:01:00 INFO [auth] ApiAuthInterceptor RequestHeaders'
+        'front/logs/api/mid/task/server.log' = @'
+2026-11-11 10:02:00,001 ERROR [stderr] (t) java.lang.IllegalStateException: failed
+2026-11-11 10:02:00,002 ERROR [stderr] (t)     at sample.Service.run(Service.java:2)
+'@
+        'front/logs/api/mid/task/gc.log' = @'
+[2026-11-11T10:00:00.000+0900][0.000s][info][gc] Using G1
+[2026-11-11T10:00:01.000+0900][1.000s][info][gc] GC(1) Pause Young (Normal) (G1 Evacuation Pause) 80M->64M(100M) 6000.0ms
+[2026-11-11T10:10:01.000+0900][601.000s][info][gc] GC(2) Pause Young (Normal) (G1 Evacuation Pause) 95M->75M(100M) 12.0ms
+'@
+        'front/logs/api/mid/task/perf/perf.log' = '2026-11-11 10:05:00 ERROR excluded NEEDLE'
+        'extra/other.log' = @'
+{"level":"INFO","timestamp":"2026-11-11T10:07:08.125","message":"header"}
+continuation NEEDLE
+'@
+    })
+    $params = @{ ZipPath = $zipPath; OutputPath = $report; WorkPath = $work; GcLog = $true
+        SearchText = 'NEEDLE'; MaxDetailRows = 1; MaxAccessRows = 1; KeepWork = $true; PassThru = $true }
+    $inventory = Get-ZipLogInventory $zipPath
+    Assert-Equal 5 $inventory.Containers.front 'GUI の front ファイル数'
+    Assert-Equal 2 $inventory.Containers.back 'GUI の back ファイル数'
+    Assert-Equal 1 ($inventory.Services | Where-Object { $_.Name -eq 'api' }).gc_front 'GUI の GC ファイル数'
+    Assert-Equal 1 $inventory.Excluded 'GUI の除外数'
+    [void][IO.Directory]::CreateDirectory($work)
+    $unrelated = Join-Path $work 'training.ckpt'
+    [IO.File]::WriteAllText($unrelated, 'preserve')
+    $file = & $analyzer @params
+    Assert-Equal $report $file.FullName 'PassThru'
+    $sheets = Read-Report $report
+    $apTotal = ($sheets['サマリー'].row | Where-Object { $_.FirstChild.InnerText -eq '合計' }).c
+    Assert-Equal '2' $apTotal[2].InnerText 'AP エラー全件'
+    Assert-Equal '1' $apTotal[3].InnerText 'AP 警告'
+    Assert-Equal '1' $apTotal[4].InnerText 'MW エラーのマージ'
+    Assert-Equal '2' (Get-TableRow $sheets['MW_エラー一覧(マージ後)'])['まとめた行数'] 'マージ元の行数'
+    Assert-Equal 1 @($sheets['accesslog一覧'].row | Where-Object { [int]$_.r -gt 4 }).Count 'accesslog の明細上限'
+    Assert-Equal '置換済' (Get-TableRow $sheets['SQL一覧'])['パラメーター(?) の置換'] 'SQL のバインド'
+    Assert-Equal 'RequestHeaders' (Get-TableRow $sheets['tracelog抽出'])['抽出区分'] 'tracelog'
+    Test-HttpSummary $sheets['サマリー']
+    $sqlTextHeader = 'SQL クエリ (パラメーター ? を実値に置き換えた、そのまま実行できる形式)'
+    Assert-Equal 'select 1' (Get-TableRow $sheets['SQL一覧'] 6)[$sqlTextHeader] '短い SQL'
+    Assert-Equal "select 'a;  b' from items /* explanation */ where enabled = 1" (Get-TableRow $sheets['SQL一覧'] 7)[$sqlTextHeader] 'リテラル内の区切り・空白と行コメント'
+    Assert-Equal '未置換' (Get-TableRow $sheets['SQL一覧'] 8)['パラメーター(?) の置換'] 'ORDER BY の列名とバインド値を区別'
+    Assert-Equal 'create table audit_log (id integer)' (Get-TableRow $sheets['SQL一覧'] 9)[$sqlTextHeader] 'SQL と明記された DDL'
+    $period = $sheets['サマリー'].row | Where-Object { $_.FirstChild.InnerText -eq 'ログ期間' }
+    Assert-Equal '2026/11/11 09:30:12 ～ 2026/11/11 10:20:34' $period.c[1].InnerText '全ログの時刻範囲'
+    $gc = Get-TableRow $sheets['GC分析']
+    Assert-Equal '2' $gc['GC 回数(停止)'] 'GC 回数'
+    Assert-Equal '75' $gc['生存データ量の推定 (MB)'] '区間の最初の GC 後ヒープ'
+    Assert-Equal 99.0 ([double]$gc['最低スループット(10 分間, %)']) '10 分間に 6 秒間停止'
+    $hit = Get-TableRow $sheets['検索結果']
+    Assert-Equal 'continuation NEEDLE' $hit['行の内容'] '検索専用ログと perf 除外'
+    Assert-Equal ([datetime]'2026-11-11T10:07:08.125') ([datetime]::FromOADate([double]$hit['時刻(時刻のない行は直前のログの時刻)'])) '検索専用 JSON の継続行時刻'
+
+    # 詳細の上限を変更しても、再開時の全件集計は同じになる。
+    $checkpoints = @(Get-ChildItem -LiteralPath $work -Filter '*.ckpt' | Where-Object { $_.Name -match '^[0-9]' })
+    $stamp = $checkpoints[0].LastWriteTimeUtc
+    $staleTemp = Join-Path $work '000001.CkPt.TmP'
+    [IO.File]::WriteAllText($staleTemp, 'unfinished')
+    $params.MaxAccessRows = 20
+    [void](& $analyzer @params)
+    Assert-Equal $stamp ([IO.File]::GetLastWriteTimeUtc($checkpoints[0].FullName)) 'チェックポイントの再利用'
+    Assert-Equal $false ([IO.File]::Exists($staleTemp)) '再開時に未完の一時ファイルを削除'
+    $resumed = Read-Report $report
+    Assert-Equal 8 @($resumed['accesslog一覧'].row | Where-Object { [int]$_.r -gt 4 }).Count '再開後の明細'
+    Test-HttpSummary $resumed['サマリー']
+
+    $signaturePath = Join-Path $work 'signature.txt'
+    $currentSignature = [IO.File]::ReadAllText($signaturePath)
+    [IO.File]::WriteAllText($signaturePath, ($currentSignature -replace '^LGCK[0-9]+', 'LGCK1'))
+    $oldStamp = [datetime]::UtcNow.Date.AddDays(-2)
+    [IO.File]::SetLastWriteTimeUtc($checkpoints[0].FullName, $oldStamp)
+    [void](& $analyzer @params)
+    Assert-Equal $currentSignature ([IO.File]::ReadAllText($signaturePath)) '旧形式から現行の署名へ更新'
+    Assert-Equal $true ([IO.File]::GetLastWriteTimeUtc($checkpoints[0].FullName) -gt $oldStamp) '旧形式の途中結果を再解析'
+    Test-HttpSummary (Read-Report $report)['サマリー']
+
+    $lockPath = Join-Path $work '.loganalysis.lock'
+    $lock = [IO.File]::Open($lockPath, 'CreateNew', 'Write', 'None')
+    try { Assert-Fails { & $analyzer @params } '作業フォルダーを確保できません' }
+    finally { $lock.Dispose(); [IO.File]::Delete($lockPath) }
+    $reportHash = (Get-FileHash -LiteralPath $report).Hash
+    $lockedReport = [IO.File]::Open($report, 'Open', 'Read', 'Read')
+    $params.KeepWork = $false
+    try {
+        $failure = $null
+        try { [void](& $analyzer @params) } catch { $failure = $_.Exception.GetBaseException() }
+        Assert-Equal $true ($failure -is [IO.IOException] -or $failure -is [UnauthorizedAccessException]) '使用中のレポートは上書きエラー'
+    }
+    finally { $lockedReport.Dispose() }
+    Assert-Equal $reportHash (Get-FileHash -LiteralPath $report).Hash '出力失敗時の既存レポート'
+    Assert-Equal $true ([IO.File]::Exists($checkpoints[0].FullName)) '出力失敗時の再開データ'
+    Assert-Equal 2 @([IO.Directory]::GetFiles($caseDir)).Count '出力失敗時の一時ファイルの清掃'
+    [void](& $analyzer @params)
+    Assert-Equal 'preserve' ([IO.File]::ReadAllText($unrelated)) '別用途の ckpt を保持'
+    Assert-Equal 1 @([IO.Directory]::GetFileSystemEntries($work)).Count '解析完了後の清掃'
+
+    foreach ($name in '000001.CKPT', '000001.CkPt.TmP') {
+        $foreignCheckpoint = Join-Path $work $name
+        [IO.File]::WriteAllText($foreignCheckpoint, 'different application')
+        Assert-Fails { & $analyzer @params } '識別情報のないチェックポイント'
+        Assert-Equal 'different application' ([IO.File]::ReadAllText($foreignCheckpoint)) "署名のない $name を保持"
+        [IO.File]::Delete($foreignCheckpoint)
+    }
+    [IO.File]::WriteAllText($signaturePath, 'different application')
+    Assert-Fails { & $analyzer @params -Restart } 'signature.txt'
+    Assert-Equal 'different application' ([IO.File]::ReadAllText($signaturePath)) '別用途の署名を保持'
+
+    $uptimeZip = Join-Path $caseDir 'uptime.zip'
+    New-LogZip $uptimeZip @{
+        'back/logs/api/mid/task/gc.log.gz' = @'
+[10.000s][info][gc] GC(0) Pause Young (Normal) (G1 Evacuation Pause) 20M->10M(50M) 5.0ms
+[70.000s][info][gc] GC(1) Pause Young (Normal) (G1 Evacuation Pause) 20M->12M(50M) 3.0ms
+'@
+    }
+    [void](& $analyzer -ZipPath $uptimeZip -OutputPath $report -GcLog)
+    $uptime = Read-Report $report
+    $fileRow = Get-TableRow $uptime['対象ファイル']
+    Assert-Equal '2' $fileRow['GCイベント数'] '稼働時間のみの GC'
+    Assert-Equal '' $fileRow['備考'] '解析済み GC の状態'
+    Assert-Equal ([datetime]'2026-11-11T10:19:00') ([datetime]::FromOADate([double]$fileRow['ログ開始時刻'])) 'ZIP 更新日時からの復元'
+    Assert-Equal $false ([IO.Directory]::Exists($uptimeZip + '.work')) '既定の作業フォルダーの清掃'
+
+    $restartZip = Join-Path $caseDir 'restart.zip'
+    New-LogZip $restartZip @{
+        'front/logs/api/mid/jvm/gc.log' = @'
+[2026-11-11T10:02:00.000+0900][100.000s][info][gc] GC(50) Pause Young (Normal) (G1 Evacuation Pause) 30M->10M(100M) 4.0ms
+[2026-11-11T10:02:30.000+0900][0.000s][info][gc] Using G1
+[2026-11-11T10:02:31.000+0900][1.000s][info][gc] GC(0) Pause Young (Normal) (G1 Evacuation Pause) 90M->80M(100M) 3.0ms
+'@
+        'back/logs/api/mid/jdk8/gc.log' = '2026-11-11T10:03:00.123+0900: 5.123: [GC (Allocation Failure) [PSYoungGen: 65536K->10720K(76288K)] 65536K->10728K(251392K), 0.0123456 secs] [Times: user=0.03 sys=0.01, real=0.01 secs]'
+    }
+    [void](& $analyzer -ZipPath $restartZip -OutputPath $report -GcLog)
+    $restartSheets = Read-Report $report
+    $jvms = @{}
+    foreach ($rowNo in 5, 6) {
+        $record = Get-TableRow $restartSheets['GC分析'] $rowNo
+        $jvms[$record['ECS タスクID']] = $record
+    }
+    Assert-Equal '80' $jvms.jvm['生存データ量の推定 (MB)'] '同じ分に再起動したときのヒープ'
+    Assert-Equal 12.3456 ([math]::Round([double]$jvms.jdk8['最大停止(ms)'], 4)) 'JDK 8 の停止時間'
+
+    $noTimeZip = Join-Path $caseDir 'no-time.zip'
+    New-LogZip $noTimeZip @{
+        'back/logs/jobs/app.log' = '処理中に例外が発生しました'
+        'back/logs/jobs/broken.log.gz' = [Text.Encoding]::ASCII.GetBytes('invalid gzip payload')
+        'front/logs/api/other.log' = 'NEEDLE'
+    }
+    [void](& $analyzer -ZipPath $noTimeZip -OutputPath $report -Container back -Service jobs -SearchText NEEDLE -SearchTargetOnly -WarningAction SilentlyContinue)
+    $noTime = Read-Report $report
+    $summary = $noTime['サマリー']
+    Assert-Equal '不明 (時刻を特定できるログなし)' ($summary.row | Where-Object { $_.FirstChild.InnerText -eq 'ログ期間' }).c[1].InnerText '時刻不明の表示'
+    Assert-Equal '1' ($summary.row | Where-Object { $_.FirstChild.InnerText -eq '合計' }).c[2].InnerText '時刻不明の AP エラーも件数に含める'
+    Assert-Equal $true (($summary.row | Where-Object { $_.FirstChild.InnerText -eq '読み込みエラー' }).c[1].InnerText.StartsWith('1 ファイル')) '部分的な解析の明示'
+    Assert-Equal $false ($noTime.ContainsKey('GC分析')) 'GC オプションなし'
+    Assert-Equal $false ($summary.InnerText.Contains('HTTP 合計')) 'accesslog なし'
+    Assert-Equal '該当するデータはありません。' ($noTime['検索結果'].row | Where-Object r -eq 5).InnerText '検索対象の限定'
+
+    # 最初の形式判定の最中に GZip の末尾で CRC 不一致が発生する。
+    $buffer = [IO.MemoryStream]::new()
+    $gzip = [IO.Compression.GZipStream]::new($buffer, [IO.Compression.CompressionMode]::Compress, $true)
+    $writer = [IO.StreamWriter]::new($gzip, [Text.UTF8Encoding]::new($false))
+    try {
+        $writer.WriteLine('2026-11-11 10:01:00,100 ERROR [app] (t) readable entry')
+        $writer.WriteLine('2026-11-11 10:01:01,100 INFO [app] (t) next')
+        $padding = 'x' * 12000
+        for ($i = 0; $i -lt 180; $i++) { $writer.WriteLine($padding) }
+    }
+    finally {
+        $writer.Dispose()
+        $bytes = $buffer.ToArray()
+        $buffer.Dispose()
+    }
+    $bytes[$bytes.Length - 8] = $bytes[$bytes.Length - 8] -bxor 1
+    $partialZip = Join-Path $caseDir 'partial.zip'
+    New-LogZip $partialZip @{ 'front/logs/api/app.log.gz' = $bytes; 'extra/trace.log.gz' = $bytes }
+    [void](& $analyzer -ZipPath $partialZip -OutputPath $report -SearchText 'readable entry' -WarningAction SilentlyContinue)
+    $partial = Read-Report $report
+    $summary = $partial['サマリー']
+    Assert-Equal '1' ($summary.row | Where-Object { $_.FirstChild.InnerText -eq '合計' }).c[2].InnerText '破損前に読み込めた AP エラー'
+    Assert-Equal $true (($summary.row | Where-Object { $_.FirstChild.InnerText -eq '読み込みエラー' }).c[1].InnerText.StartsWith('2 ファイル ')) '検索専用ログの読み込みエラーを含む'
+    Assert-Equal 2 @($partial['検索結果'].row | Where-Object { [int]$_.r -gt 4 }).Count '破損前に読み込めた検索結果'
+
+    $longZip = Join-Path $caseDir 'long.zip'
+    New-LogZip $longZip @{
+        'front/logs/api/mid/task/gc.log' = @'
+[2022-01-01T00:00:00.000Z] GC(1) Pause Young (Normal) 36M->8M(64M) 4.0ms
+[2026-01-01T00:00:00.000Z] GC(2) Pause Young (Normal) 32M->7M(64M) 3.0ms
+'@
+    }
+    Assert-Fails { & $analyzer -ZipPath $longZip -OutputPath $report -GcLog -GcBucketMinutes 1 -WarningAction SilentlyContinue } 'Excel の上限'
+    Assert-Equal $true ([IO.File]::Exists((Join-Path ($longZip + '.work') '000001.ckpt'))) '時系列の上限超過時にも再開データを保持'
+    Write-Host '回帰テストに成功しました。'
+}
+finally {
+    $resolved = [IO.Path]::GetFullPath($caseDir)
+    if ([IO.Path]::GetDirectoryName($resolved) -eq $tempRoot.TrimEnd('\', '/') -and
+        [IO.Path]::GetFileName($resolved) -match '^LogAnalysis-Test-[a-f0-9]{32}$') {
+        Remove-Item -LiteralPath $resolved -Recurse -Force
+    }
+}
