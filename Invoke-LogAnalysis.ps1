@@ -3462,7 +3462,8 @@ $GA_HBMAX = 9; $GA_HAMIN = 10; $GA_HAMAX = 11; $GA_HASUM = 12; $GA_HACNT = 13; $
 $GA_YALAST = 15; $GA_OALAST = 16; $GA_HUMLAST = 17; $GA_METALAST = 18; $GA_METACLAST = 19
 $GA_ALLOC = 20; $GA_PROMO = 21; $GA_USER = 22; $GA_SYS = 23; $GA_REAL = 24
 $GA_EVAC = 25; $GA_HUMGC = 26; $GA_SYSGC = 27; $GA_SPSUM = 28; $GA_SPMAX = 29; $GA_SPCNT = 30; $GA_LASTT = 31
-$GaCount = 32
+$GA_ALLOCMS = 32          # 割り当て量を測定した間隔 (ミリ秒)。速度は割り当て量 ÷ この間隔であり、60 秒では割らない
+$GaCount = 33
 $GaTemplate = New-Object double[] $GaCount
 foreach ($i in @($GA_PMAX, $GA_HBMAX, $GA_HAMIN, $GA_HAMAX, $GA_HCMAX, $GA_YALAST, $GA_OALAST, $GA_HUMLAST, $GA_METALAST, $GA_METACLAST, $GA_SPMAX, $GA_LASTT)) {
     $GaTemplate[$i] = [double]::NaN
@@ -3470,7 +3471,7 @@ foreach ($i in @($GA_PMAX, $GA_HBMAX, $GA_HAMIN, $GA_HAMAX, $GA_HCMAX, $GA_YALAS
 $GaMaxFields = @($GA_PMAX, $GA_HBMAX, $GA_HAMAX, $GA_HCMAX, $GA_SPMAX, $GA_LASTT)
 $GaLastFields = @($GA_YALAST, $GA_OALAST, $GA_HUMLAST, $GA_METALAST, $GA_METACLAST)
 $GaSumFields = @($GA_CNT, $GA_YOUNG, $GA_MIXED, $GA_FULL, $GA_CONCP, $GA_OTHER, $GA_CONC, $GA_PSUM, $GA_HASUM, $GA_HACNT,
-    $GA_ALLOC, $GA_PROMO, $GA_USER, $GA_SYS, $GA_REAL, $GA_EVAC, $GA_HUMGC, $GA_SYSGC, $GA_SPSUM, $GA_SPCNT)
+    $GA_ALLOC, $GA_ALLOCMS, $GA_PROMO, $GA_USER, $GA_SYS, $GA_REAL, $GA_EVAC, $GA_HUMGC, $GA_SYSGC, $GA_SPSUM, $GA_SPCNT)
 
 # 所見の重要度
 $SevInfo = 0; $SevNote = 1; $SevWarn = 2; $SevCrit = 3
@@ -3950,8 +3951,11 @@ function Complete-GcJvm {
             $alloc = $hb - $prevHa
             if ($alloc -lt 0) { $alloc = 0 }
             $allocSum += $alloc
-            $allocMs += ($ticks - $prevPauseTicks) / 10000.0
+            $deltaMs = ($ticks - $prevPauseTicks) / 10000.0
+            $allocMs += $deltaMs
+            # 測定した間隔を、その間隔が終わった分に載せる。速度は後で間隔の実長で割る。
             $agg[$script:GA_ALLOC] += $alloc
+            $agg[$script:GA_ALLOCMS] += $deltaMs
             $hasAlloc = $true
         }
         # 昇格量: Young GC で Old 世代へ移動した量 (Old 世代の増加分。Old の値がない場合は Young の減少分 - ヒープ全体の減少分)
@@ -4105,12 +4109,13 @@ function Complete-GcJvm {
             }
         }
     }
-    # 1 分ごとの割り当て速度の最大値
+    # 1 分ごとの割り当て速度の最大値。その分に終わった測定間隔の割り当て量 ÷ 測定した秒数。
+    # 間隔が 60 秒でないときに割り当て量を 60 で割ると、10 秒で 100 MB 増えた場合を 1.7 MB/秒と過小に、10 分の増加を 1 分に詰めて過大にする。
     $allocPeak = [double]::NaN; $allocPeakTicks = [long]0
     foreach ($kv in $mins.GetEnumerator()) {
-        $a = $kv.Value[$script:GA_ALLOC]
-        if ($a -gt 0) {
-            $r = $a / 60
+        $measuredMs = $kv.Value[$script:GA_ALLOCMS]
+        if ($measuredMs -gt 0) {
+            $r = $kv.Value[$script:GA_ALLOC] / ($measuredMs / 1000.0)
             if ([double]::IsNaN($allocPeak) -or $r -gt $allocPeak) { $allocPeak = $r; $allocPeakTicks = $kv.Key }
         }
     }
@@ -4129,7 +4134,8 @@ function Complete-GcJvm {
         MetaFirst = $metaFirst; MetaLast = $metaLast; MetaMax = $metaMax; MetaCMax = $metaCMax
         AllocRate = $(if ($allocMs -gt 0) { $allocSum / ($allocMs / 1000) } else { [double]::NaN }); AllocPeak = $allocPeak; AllocPeakTicks = $allocPeakTicks
         AllocSum = $allocSum
-        PromoRate = $(if ($elapsedMs -gt 0 -and $hasPromo) { $promoSum / ($elapsedMs / 1000) } else { [double]::NaN }); PromoSum = $promoSum
+        # 昇格速度の分母は割り当て速度と同じ測定間隔。ログ全体の経過時間で割ると、ヒープを測れなかった停止の分だけ割合が小さくなる。
+        PromoRate = $(if ($allocMs -gt 0 -and $hasPromo) { $promoSum / ($allocMs / 1000) } else { [double]::NaN }); PromoSum = $promoSum
         YoungInterval = $(if ($youngIntCnt -gt 0) { $youngIntSum / $youngIntCnt } else { [double]::NaN })
         Evac = $evac; EvacFirst = $evacFirst; PromoFail = $promoFail; CmFail = $cmFail; MarkAbort = $markAbort
         HumGc = $humGc; SysGc = $sysGc; SysTimes = $sysTimes; MetaGc = $metaGc; LastDitch = $lastDitch; DiagGc = $diagGc
@@ -4383,8 +4389,10 @@ function Get-GcFindings {
 
     # --- 割り当て速度・GC の頻度・昇格 ---
     if (-not [double]::IsNaN($st.AllocRate) -and $st.AllocRate -ge 1000) {
+        $peakText = ''
+        if (-not [double]::IsNaN($st.AllocPeak)) { $peakText = ('その間隔が終わった 1 分のうち最大は {0} MB/秒です (その 1 分を 60 秒として割った値ではありません)。' -f (Format-GcNum $st.AllocPeak 0)) }
         $list.Add(@($script:SevNote, '割り当て速度が高い',
-                ('オブジェクトの割り当て速度が平均 {0} MB/秒 (1 分間の最大 {1} MB/秒) です。' -f (Format-GcNum $st.AllocRate 0), (Format-GcNum $st.AllocPeak 0)),
+                ('オブジェクトの割り当て速度は、ヒープの前後を測定できた GC の間隔の平均で {0} MB/秒です。{1}' -f (Format-GcNum $st.AllocRate 0), $peakText),
                 '一時オブジェクトを大量に生成する処理 (文字列の連結・大きなコレクションのコピー・ログ出力・JSON / XML の変換など) が考えられます。GC の回数が増える原因になります。',
                 'プロファイラー (JFR など) で割り当ての多い処理を特定し、オブジェクトの生成を減らすことを検討してください。', (Format-GcTime $st.AllocPeakTicks)))
     }
@@ -4394,9 +4402,11 @@ function Get-GcFindings {
                 'Young 領域 (Eden) が割り当て速度に対して小さい可能性があります。',
                 'ヒープサイズ (Young 領域のサイズ) を大きくすると、GC の回数を減らせます。', ''))
     }
-    if (-not [double]::IsNaN($st.PromoRate) -and -not [double]::IsNaN($st.AllocRate) -and $st.AllocRate -ge 1 -and $st.PromoSum -ge 100 -and ($st.PromoRate / $st.AllocRate) -ge 0.2) {
+    $promoShare = [double]::NaN
+    if ($st.AllocSum -gt 0) { $promoShare = $st.PromoSum / $st.AllocSum * 100 }
+    if (-not [double]::IsNaN($st.PromoRate) -and -not [double]::IsNaN($st.AllocRate) -and $st.AllocRate -ge 1 -and $st.PromoSum -ge 100 -and $promoShare -ge 20) {
         $list.Add(@($script:SevNote, 'Old 領域への昇格が多い',
-                ('Young GC で Old 領域へ移動 (昇格) するデータが平均 {0} MB/秒 で、割り当て速度 ({1} MB/秒) の {2}% を占めています。' -f (Format-GcNum $st.PromoRate 2), (Format-GcNum $st.AllocRate 1), (Format-GcNum ($st.PromoRate / $st.AllocRate * 100) 0)),
+                ('ヒープの前後を測定できた GC の間隔で、割り当て量は {0} MB、そのうち Young GC で Old 領域へ昇格した量は {1} MB ({2}%) です。同じ間隔の平均は、割り当て速度 {3} MB/秒、昇格速度 {4} MB/秒です。割合は経過時間ではなく割り当て量に対する値です。' -f (Format-GcNum $st.AllocSum 0), (Format-GcNum $st.PromoSum 0), (Format-GcNum $promoShare 0), (Format-GcNum $st.AllocRate 1), (Format-GcNum $st.PromoRate 2)),
                 '短時間で不要になるオブジェクトが Old 領域に移動している (Survivor 領域が小さい、または一定時間保持されるデータが多い) 可能性があります。Old 領域が早く埋まり、Mixed / Full GC が増える原因になります。',
                 'Young 領域・Survivor 領域のサイズ (-XX:SurvivorRatio、-XX:MaxTenuringThreshold) の見直しを検討してください。', ''))
     }
@@ -4531,11 +4541,13 @@ function Get-GcSeriesRows {
             $r[26] = Get-GcCellValue $acc[$script:GA_METACLAST]
             if ($j.HasAlloc) {
                 $r[27] = $acc[$script:GA_ALLOC]
-                if ($aliveMs -gt 0) { $r[28] = $acc[$script:GA_ALLOC] / ($aliveMs / 1000) }
+                $measuredMs = $acc[$script:GA_ALLOCMS]
+                if ($measuredMs -gt 0) { $r[28] = $acc[$script:GA_ALLOC] / ($measuredMs / 1000) }
             }
             if ($j.HasPromo) {
                 $r[29] = $acc[$script:GA_PROMO]
-                if ($aliveMs -gt 0) { $r[30] = $acc[$script:GA_PROMO] / ($aliveMs / 1000) }
+                $measuredMs = $acc[$script:GA_ALLOCMS]
+                if ($measuredMs -gt 0) { $r[30] = $acc[$script:GA_PROMO] / ($measuredMs / 1000) }
             }
             if ($j.HasCpu) { $r[31] = $acc[$script:GA_USER]; $r[32] = $acc[$script:GA_SYS]; $r[33] = $acc[$script:GA_REAL] }
             $r[34] = [int]$acc[$script:GA_EVAC]; $r[35] = [int]$acc[$script:GA_HUMGC]; $r[36] = [int]$acc[$script:GA_SYSGC]
@@ -7840,6 +7852,153 @@ $traceCondText = ('ファイル名に {0} を含むログ ({1:N0} ファイル) 
 $taskCondText = ('tracelog {0:N0} ファイル (ファイル名の IP アドレスをタスクとし、{1} と {2} を含む行を 1 リクエストとして数える。ない場合は {3}) ／ access_log {4:N0} ファイル (mid/<ECSタスクID>/ 配下のファイル名が {5} で始まるログの 1 行を 1 リクエストとして数える。{6} を含む行は除く) ／ 時系列グラフの集計単位: {7}' -f $taskTraceFiles.Length, $TraceRequired, $TraceKeywords[0], (($TraceKeywords | Select-Object -Skip 1) -join ' / '), $taskAccessFiles.Length, $TaskAccessPrefix, $TaskHealthWord, $taskUnitText)
 $script:TaskDrawing = $null
 
+function Get-NoteHeight {
+    # 折り返す説明文が 1 行に潰れないよう、おおよその行数から高さを決める
+    param([string]$Text)
+    $lines = 1
+    foreach ($part in ($Text -split "`n")) {
+        $lines += [int][Math]::Max(0, [Math]::Ceiling($part.Length / 70.0) - 1)
+    }
+    return [Math]::Min(96, [Math]::Max(18, $lines * 15))
+}
+
+function Get-LogReportNotes {
+    # サマリー先頭の総合評価と、データ品質・解釈上の限界。数値は集計結果、基準は GC解説・タスク負荷の既存のしきい値だけを使う。
+    $apErr = Get-KindTotal 'AP|ERROR'
+    $apWarn = Get-KindTotal 'AP|WARN'
+    $mwErr = Get-KindTotal 'MW|ERROR'
+    $mwWarn = Get-KindTotal 'MW|WARN'
+    $errTotal = $apErr + $mwErr
+    $overview = New-Object System.Collections.Generic.List[object]
+    $quality = New-Object System.Collections.Generic.List[object]
+
+    $gcCrit = 0; $gcWarn = 0; $gcNote = 0; $gcGood = 0
+    if ($GcLog) {
+        foreach ($j in $script:GcJvms) {
+            if ($j.Severity -ge $script:SevCrit) { $gcCrit++ }
+            elseif ($j.Severity -ge $script:SevWarn) { $gcWarn++ }
+            elseif ($j.Severity -ge $script:SevNote) { $gcNote++ }
+            else { $gcGood++ }
+        }
+    }
+    $http = $null
+    if ($accessFiles.Length -gt 0) { $http = Get-HttpSummaryValues $accessFiles }
+    $taskSkew = @($taskGroups | Where-Object { $_.JudgeLevel -ge 2 })
+    $taskWatch = @($taskGroups | Where-Object { $_.JudgeLevel -eq 1 })
+    $taskEven = @($taskGroups | Where-Object { $_.JudgeLevel -le 0 })
+
+    $lead = New-Object System.Collections.Generic.List[string]
+    if ($gcCrit -gt 0) { $lead.Add(('総合評価が「重大」の JVM が {0:N0} 個あります。停止時間とヒープの所見を先に確認してください。' -f $gcCrit)) }
+    if ($errTotal -gt 0) { $lead.Add(('エラーは {0:N0} 件です。件数の多い原因分類から、分析シートの推奨対応を確認してください。' -f $errTotal)) }
+    else { $lead.Add('アプリケーションとミドルウェアのエラーは 0 件です。') }
+    if (-not $GcLog) { $lead.Add('GC ログは解析していません。停止時間とヒープは、このレポートでは評価できません。') }
+    elseif ($script:GcJvms.Count -eq 0) { $lead.Add('対象の gc.log から、時刻のある GC イベントは得られませんでした。') }
+    elseif ($gcCrit -eq 0 -and $gcWarn -gt 0) { $lead.Add(('GC の総合評価が警告の JVM が {0:N0} 個あります。' -f $gcWarn)) }
+    if ($null -ne $http -and $http[3] -gt 0) { $lead.Add(('accesslog の XML で 5xx と判定した応答が {0:N0} 件あります。' -f $http[3])) }
+    if ($taskSkew.Length -gt 0) { $lead.Add(('タスク間の偏りが「偏りあり」の集計が {0:N0} 件あります。' -f $taskSkew.Length)) }
+    $overview.Add(@('総合評価', ($lead.ToArray() -join ' '), ($gcCrit -gt 0 -or $partialFiles.Length -gt 0)))
+
+    $errText = ('アプリケーションのエラー {0:N0} 件、警告 {1:N0} 件、ミドルウェアのエラー {2:N0} 件 (1 行に分かれたスタックトレースを 1 件にまとめた後)、警告 {3:N0} 件です。' -f $apErr, $apWarn, $mwErr, $mwWarn)
+    $svcWithFiles = 0
+    $topN = -1; $topLabel = ''
+    foreach ($c in $scopeContainers) {
+        foreach ($s in $scopeServices) {
+            $fc = @($files | Where-Object { $_.Container -eq $c -and $_.Service -eq $s }).Count
+            if ($fc -eq 0) { continue }
+            $svcWithFiles++
+            $n = (Get-Count 'AP|ERROR' $c $s) + (Get-Count 'MW|ERROR' $c $s)
+            if ($n -gt $topN) { $topN = $n; $topLabel = ('{0} / {1}' -f $c, $s) }
+        }
+    }
+    if ($errTotal -gt 0 -and $svcWithFiles -gt 1 -and $topN -gt 0) {
+        $errText += (' 件数が最も多いのは {0} の {1:N0} 件で、エラー全体の {2:N1}% です。割合は発生場所の偏りであり、そのサービスが原因であることは意味しません。' -f $topLabel, $topN, ($topN * 100.0 / $errTotal))
+    }
+    elseif ($svcWithFiles -le 1) { $errText += ' 出力対象のコンテナとサービスが 1 組のため、サービス間の比較はできません。' }
+    $overview.Add(@('エラーと警告', $errText, ($errTotal -gt 0)))
+
+    if (-not $GcLog) {
+        $gcText = 'GC ログは出力していません。画面の「GC ログ」または -GcLog を付けると、JVM ごとの停止時間・スループット・ヒープを評価します。'
+    }
+    elseif ($script:GcJvms.Count -eq 0) {
+        $gcText = '出力対象に、ファイル名が gc.log で始まるログ、またはそこから読めた GC イベントがありません。'
+    }
+    else {
+        $gcText = ('JVM {0:N0} 個の総合評価は、重大 {1:N0} 個、警告 {2:N0} 個、注意 {3:N0} 個、良好 {4:N0} 個です。総合評価はその JVM の所見で最も高い重要度です。基準 (Full GC、停止時間 200 / 500 / 1,000 ms、スループット 95% / 90%、生存データ量 70% / 85% など) は「{5}」シートに書いてあります。' -f $script:GcJvms.Count, $gcCrit, $gcWarn, $gcNote, $gcGood, $GcSheetGuide)
+    }
+    $overview.Add(@('GC', $gcText, ($gcCrit -gt 0 -or $gcWarn -gt 0)))
+
+    if ($null -eq $http) {
+        $httpText = 'ファイル名に accesslog を含むアプリケーションログがないため、HTTP の 4xx / 5xx は集計していません。'
+    }
+    elseif ($null -eq $http[5]) {
+        $httpText = ('XML は {0:N0} 件ありますが、HTTP ステータスを判定できたものはありません。4xx と 5xx の割合は空欄です。' -f $http[0])
+    }
+    else {
+        $httpText = ('判定できた HTTP 応答 {0:N0} 件のうち、4xx は {1:N0} 件、5xx は {2:N0} 件で、4xx と 5xx の合計は {3:N2}% です。分母は HTTP 判定数です。3xx はエラーに含めていません。判定できない XML {4:N0} 件はこの割合に入っていません。このツールに HTTP エラー率の合否基準は定義されていません。' -f $http[1], $http[2], $http[3], $http[5], $http[4])
+    }
+    $overview.Add(@('HTTP 応答', $httpText, ($null -ne $http -and $http[3] -gt 0)))
+
+    if (($taskAccessFiles.Length + $taskTraceFiles.Length) -eq 0) {
+        $taskText = 'tracelog と access_log が出力対象にないため、タスクへの負荷分散は評価していません。'
+    }
+    elseif ($taskGroups.Length -eq 0) {
+        $taskText = 'tracelog または access_log はありましたが、リクエストの時刻を認識できた行がないため、負荷分散は評価していません。'
+    }
+    else {
+        $taskText = ('集計は {0:N0} 件 (サービス × 集計元) です。判定が偏りあり {1:N0} 件、やや偏り・1 タスクだけ・件数不足の参考値など {2:N0} 件、均等または判定不可 {3:N0} 件です。比は、リクエスト数 ÷ その時刻に稼働していたタスクへ均等に分けた件数です。最大 1.30 以上または最小 0.70 以下で偏りあり、1.10 以上または 0.90 以下でやや偏りです。1 タスクあたり {4:N0} 件未満は参考値に下げています。' -f $taskGroups.Length, $taskSkew.Length, $taskWatch.Length, $taskEven.Length, $script:TaskMinMeanCount)
+        if ($taskSkew.Length -gt 0) {
+            $names = @($taskSkew | ForEach-Object { '{0} / {1} ({2})' -f $_.Container, $_.Service, $_.SrcShort })
+            $taskText += (' 偏りあり: {0}。' -f ($names -join '、'))
+        }
+    }
+    $overview.Add(@('タスク負荷', $taskText, ($taskSkew.Length -gt 0)))
+
+    $next = New-Object System.Collections.Generic.List[string]
+    if ($errTotal -gt 0) { $next.Add('エラーの内容・考えられる原因・推奨対応は、AP_エラー分析と MW_エラー分析(マージ後) を件数の多い順に見てください。') }
+    if ($gcCrit -gt 0 -or $gcWarn -gt 0 -or $gcNote -gt 0) { $next.Add('GC の数値と時刻は GC所見、推移は GCグラフで確認してください。') }
+    if ($null -ne $http -and ($http[2] + $http[3]) -gt 0) { $next.Add('4xx / 5xx がどのタスクに寄っているかは、タスク負荷分散と ECS突合せで確認してください。') }
+    if ($taskSkew.Length -gt 0) { $next.Add('偏っているタスクの時間帯を、ECS の CPU・メモリと突き合わせてください。ログの偏りだけでは CPU の原因とは断定できません。') }
+    if ($partialFiles.Length -gt 0) { $next.Add('読み込みエラーのファイルは、対象ファイルシートの備考を見て、再取得が必要かを判断してください。') }
+    $next.Add('グラフシートの表示期間と集計単位を変えると、時間帯の偏りを同じ件数のまま切り替えられます。分析シートの最多発生時間帯は、初期表示の単位のままです。')
+    $overview.Add(@('次に確認すること', ($next.ToArray() -join ' '), $false))
+
+    $timed = @($allFiles | Where-Object { $null -ne $_.First }).Count
+    $periodNote = ('ログ期間は {0} です。時刻を特定できたファイルは {1:N0} / {2:N0} です。' -f $logPeriodText, $timed, $allFiles.Length)
+    if ($allFiles.Length -gt $timed) { $periodNote += (' 時刻のない {0:N0} ファイルはログ期間に含まれません。' -f ($allFiles.Length - $timed)) }
+    $periodNote += ' 時刻のないエラー行に補った日付は、件数には残し、ログ期間からは除いています。'
+    $quality.Add(@('時刻の範囲', $periodNote, $false))
+    if ($partialFiles.Length -gt 0) {
+        $quality.Add(@('読み込み', ('読み込みエラーは {0:N0} ファイルです。読めた行だけを集計しているため、件数はファイル全体の件数より少ないことがあります。対象ファイルシートの備考に理由があります。' -f $partialFiles.Length), $true))
+    }
+    else { $quality.Add(@('読み込み', '読み込みエラーはありません。対象ファイルは最後まで読んでいます。', $false)) }
+    $unparsed = 0L; $noStatus = 0L
+    foreach ($tl in $script:TaskLoads.Values) {
+        if ($tl.Src -eq 'ACCESS') { $unparsed += [long]$tl.Unparsed; $noStatus += [long]$tl.NoStatus }
+    }
+    if ($taskAccessFiles.Length -gt 0) {
+        $quality.Add(@('access_log', ('時刻を認識できない行は {0:N0} 行で、リクエスト数に含めていません。HTTP ステータスを読み取れない行は {1:N0} 行です。ステータスがなくても、時刻がある行はリクエスト数に含めています。' -f $unparsed, $noStatus), ($unparsed -gt 0)))
+    }
+    $cuts = New-Object System.Collections.Generic.List[string]
+    foreach ($kc in $kindClasses) {
+        $total = Get-KindTotal $kc.Key
+        $shown = $script:Details[$kc.Key].Count
+        if ($total -gt $shown) {
+            $sheetName = $kc.Sheet + '一覧'
+            if ($kc.Key -eq 'MW|ERROR') { $sheetName = $MwErrMergedList }
+            $cuts.Add(('{0} は {1:N0} 件中 {2:N0} 件' -f $sheetName, $total, $shown))
+        }
+    }
+    if ($script:SqlTotal -gt $script:SqlRows.Count) { $cuts.Add(('SQL一覧 は {0:N0} 件中 {1:N0} 件' -f $script:SqlTotal, $script:SqlRows.Count)) }
+    if ($script:TraceTotal -gt $script:TraceRows.Count) { $cuts.Add(('tracelog抽出 は {0:N0} 行中 {1:N0} 行' -f $script:TraceTotal, $script:TraceRows.Count)) }
+    if ($script:AccessTotal -gt $script:AccessRows.Count) { $cuts.Add(('accesslog一覧 は {0:N0} 件中 {1:N0} 件' -f $script:AccessTotal, $script:AccessRows.Count)) }
+    if ($script:SearchTotal -gt $script:SearchRows.Count) { $cuts.Add(('検索結果 は {0:N0} 行中 {1:N0} 行' -f $script:SearchTotal, $script:SearchRows.Count)) }
+    if ($GcLog -and $script:GcEventTotal -gt $script:GcListRows.Count) { $cuts.Add(('GC一覧 は {0:N0} 件中 {1:N0} 件' -f $script:GcEventTotal, $script:GcListRows.Count)) }
+    if ($cuts.Count -gt 0) { $quality.Add(@('一覧の上限', ('次の一覧は上限で省略しています。{0}。分析・グラフ・サマリーの件数は全件です。' -f ($cuts.ToArray() -join '、')), $true)) }
+    else { $quality.Add(@('一覧の上限', '一覧シートの出力上限による省略はありません。', $false)) }
+    $quality.Add(@('解釈上の限界', '時刻はログに書かれた値のままで、タイムゾーンの変換はしません。ECS突合せシートの UTC 列だけ、access_log に書かれた時差から換算します。原因分類はメッセージのパターン照合で、原因の確定ではありません。タスクの偏り、エラー、CPU の同時発生は、このレポートだけでは因果関係として断定できません。GC の所見は、ログの値と GC解説シートの基準による目安です。', $false))
+    return @{ Overview = $overview; Quality = $quality }
+}
+
 function Write-LogWorkbook {
     param([IO.Compression.ZipArchive]$Xlsx)
     # ===== サマリー =====
@@ -7848,7 +8007,17 @@ function Write-LogWorkbook {
     $r = 1
     Write-XlsxRow $sheet $r @('ログ調査レポート') @($S_TITLE) 30
     $r++
-    Write-XlsxRow $sheet $r @(('生成日時: {0}' -f $generatedAt.ToString('yyyy/MM/dd HH:mm:ss'))) @($S_NOTE)
+    Write-XlsxRow $sheet $r @(('生成日時: {0}  ／  対象: {1} ／ {2}  ／  ログ期間: {3}' -f $generatedAt.ToString('yyyy/MM/dd HH:mm:ss'), $scopeContainerText, $scopeServiceText, $logPeriodText)) @($S_NOTE)
+    $reportNotes = Get-LogReportNotes
+    $r += 2
+    Write-XlsxRow $sheet $r @('■ 総合評価', $null, $null, $null, $null, $null, $null, $null) @($S_SECTION, $S_SECTION, $S_SECTION, $S_SECTION, $S_SECTION, $S_SECTION, $S_SECTION, $S_SECTION) 22
+    foreach ($note in $reportNotes.Overview) {
+        $r++
+        $valueStyle = $S_WRAP
+        if ($note[2]) { $valueStyle = $S_ALERT_B }
+        Write-XlsxRow $sheet $r @($note[0], $note[1], $null, $null, $null, $null, $null, $null) @($S_LABEL, $valueStyle, $S_WRAP, $S_WRAP, $S_WRAP, $S_WRAP, $S_WRAP, $S_WRAP) (Get-NoteHeight $note[1])
+        $merges.Add(('B{0}:H{0}' -f $r))
+    }
 
     $r += 2
     Write-XlsxRow $sheet $r @('■ 解析条件', $null, $null, $null, $null, $null, $null, $null) @($S_SECTION, $S_SECTION, $S_SECTION, $S_SECTION, $S_SECTION, $S_SECTION, $S_SECTION, $S_SECTION) 22
@@ -7901,6 +8070,16 @@ function Write-LogWorkbook {
             $valueStyle = $S_ALERT_B
         }
         Write-XlsxRow $sheet $r @($cnd[0], $cnd[1], $null, $null, $null, $null, $null, $null) @($S_LABEL, $valueStyle, $S_WRAP, $S_WRAP, $S_WRAP, $S_WRAP, $S_WRAP, $S_WRAP)
+        $merges.Add(('B{0}:H{0}' -f $r))
+    }
+
+    $r += 2
+    Write-XlsxRow $sheet $r @('■ データ品質', $null, $null, $null, $null, $null, $null, $null) @($S_SECTION, $S_SECTION, $S_SECTION, $S_SECTION, $S_SECTION, $S_SECTION, $S_SECTION, $S_SECTION) 22
+    foreach ($note in $reportNotes.Quality) {
+        $r++
+        $valueStyle = $S_WRAP
+        if ($note[2]) { $valueStyle = $S_ALERT_B }
+        Write-XlsxRow $sheet $r @($note[0], $note[1], $null, $null, $null, $null, $null, $null) @($S_LABEL, $valueStyle, $S_WRAP, $S_WRAP, $S_WRAP, $S_WRAP, $S_WRAP, $S_WRAP) (Get-NoteHeight $note[1])
         $merges.Add(('B{0}:H{0}' -f $r))
     }
 
@@ -8839,8 +9018,8 @@ function Write-LogWorkbook {
             @('指標', '生存データ量の推定', ('最後に JVM が起動してからの、{0} 分ごとの GC 後ヒープの最小値のうち最大の値です。その時点でアプリケーションが保持しているデータ量の目安です。' -f $GcBaselineMinutes), '最大ヒープの 70% 以上で「警告」、85% 以上で「重大」 (空きが少なく、GC の頻発・Full GC・OutOfMemoryError につながる)。'),
             @('指標', '増加傾向', ('最後に JVM が起動してからの {0} 分ごとの GC 後ヒープの最小値の回帰直線の傾き (MB/時) と決定係数 (R²) です。生存データが時間とともに増え続けている場合は、メモリリークの可能性があります。' -f $GcBaselineMinutes), '2 時間以上・8 点以上で算出。R² が 0.6 以上で増加量が最大ヒープの 5% (最低 20 MB) 以上の場合に「警告」、24 時間以内に最大ヒープの 90% に達するペースの場合は「重大」。'),
             @('指標', 'ヒープ容量 / 最大ヒープ', 'ヒープ容量は JVM が OS から確保しているヒープの大きさ (コミット済み)、最大ヒープは -Xmx などで設定した上限です。ヒープ容量は最大ヒープまで自動で拡張します。', '最大ヒープは GC ログの Heap Max Capacity・CommandLine flags (-XX:MaxHeapSize) から取得。確認できない場合は、確保済みのヒープ容量の最大値で代用 (推定)。'),
-            @('指標', '割り当て速度', 'アプリケーションが新しいオブジェクトを生成する速さ (MB/秒) です。今回の GC 前のヒープ - 前回の GC 後のヒープ ÷ 経過時間。', '平均 1,000 MB/秒 以上で「注意」。負荷 (リクエスト数) に比例するのが正常。'),
-            @('指標', '昇格速度', 'Young GC で Old 領域へ移動 (昇格) したデータの量 (MB/秒) です。Old 領域が埋まる速さで、Mixed GC / Full GC の頻度に影響します。', '割り当て速度の 20% 以上で「注意」 (早期昇格の可能性)。'),
+            @('指標', '割り当て速度', 'アプリケーションが新しいオブジェクトを生成する速さ (MB/秒) です。今回の GC 前のヒープから前回の GC 後のヒープを引き、ヒープの前後を測定できた間隔の秒数で割ります。平均も 1 分ごとの最大も同じ間隔を使い、間隔が 60 秒でなくても 60 では割りません。測定していない区間の速度は空欄です。', '平均 1,000 MB/秒 以上で「注意」。負荷 (リクエスト数) に比例するのが正常。'),
+            @('指標', '昇格速度', 'Young GC で Old 領域へ移動 (昇格) した量を、割り当て速度と同じ測定間隔の秒数で割った値 (MB/秒) です。Old 領域が埋まる速さで、Mixed GC / Full GC の頻度に影響します。', '昇格量が見積もった割り当て量の 20% 以上 (昇格量 100 MB 以上) で「注意」。割合は二つの速度の比であり、ログ全体の経過時間では割りません。'),
             @('指標', 'Humongous', 'G1 GC で、リージョンサイズの半分以上の大きなオブジェクトです。Old 領域に直接割り当てられ、断片化や Full GC の原因になります。', 'Humongous の割り当てによる GC が 10 回以上 (または Young GC の 5% 以上)、または Humongous 領域が最大ヒープの 10% 以上で「注意」(25% 以上で「警告」)。'),
             @('指標', 'メタスペース', 'クラスのメタデータを格納するヒープ外の領域 (MB) です。', 'Last ditch collection で「重大」、Metadata GC Threshold が 3 回以上、または 20% 以上 (32 MB 以上) の増加で「注意」。'),
             @('指標', 'User / Sys / Real', 'GC のスレッドが使った CPU 時間 (User: ユーザー、Sys: カーネル) と、実際の経過時間 (Real) です。並列 GC では User + Sys が Real のワーカー数倍程度になるのが正常です。', '50 ms 以上の停止の 10% 以上で User + Sys < Real × 0.9 の場合は「警告」 (CPU 不足・ECS の CPU 制限)。Sys が User の 30% 以上で「注意」。'),

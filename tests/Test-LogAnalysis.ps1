@@ -385,6 +385,46 @@ continuation NEEDLE
     }
     Assert-Fails { & $analyzer -ZipPath $longZip -OutputPath $report -GcLog -GcBucketMinutes 1 -WarningAction SilentlyContinue } 'Excel の上限'
     Assert-Equal $true ([IO.File]::Exists((Join-Path ($longZip + '.work') '000001.ckpt'))) '時系列の上限超過時にも再開データを保持'
+
+    # 割り当て速度は測定した間隔で割り、昇格の割合は割り当て量に対する比にする。
+    # ヒープのない Remark が間にあると、ログ全体の経過時間 (10 秒) と測定できた間隔 (5 秒) がずれる。
+    $rateZip = Join-Path $caseDir 'rate.zip'
+    New-LogZip $rateZip @{
+        'front/logs/api/mid/fast/gc.log' = @'
+[2026-11-11T10:00:00.000+0900][0.000s][info][gc] Using G1
+[2026-11-11T10:00:00.000+0900][0.000s][info][gc] GC(0) Pause Young (Normal) (G1 Evacuation Pause) 10M->10M(2000M) 5.0ms
+[2026-11-11T10:00:10.000+0900][10.000s][info][gc] GC(1) Pause Young (Normal) (G1 Evacuation Pause) 10010M->10M(2000M) 5.0ms
+'@
+        'front/logs/api/mid/promo/gc.log' = @'
+[2026-11-11T10:00:00.000+0900][0.000s][info][gc,heap] Heap region size: 1M
+[2026-11-11T10:00:00.000+0900][0.000s][info][gc] GC(1) Old regions: 10->10
+[2026-11-11T10:00:00.000+0900][0.000s][info][gc] GC(1) Pause Young (Normal) (G1 Evacuation Pause) 20M->10M(2000M) 5.0ms
+[2026-11-11T10:00:05.000+0900][5.000s][info][gc] GC(2) Pause Remark 4.0ms
+[2026-11-11T10:00:10.000+0900][10.000s][info][gc] GC(3) Old regions: 10->260
+[2026-11-11T10:00:10.000+0900][10.000s][info][gc] GC(3) Pause Young (Normal) (G1 Evacuation Pause) 1010M->272M(2000M) 5.0ms
+'@
+    }
+    [void](& $analyzer -ZipPath $rateZip -OutputPath $report -GcLog)
+    $rate = Read-Report $report
+    $rateJvm = @{}
+    foreach ($rowNo in 5, 6) {
+        $record = Get-TableRow $rate['GC分析'] $rowNo
+        $rateJvm[$record['ECS タスクID']] = $record
+    }
+    Assert-Equal 1000 ([math]::Round([double]$rateJvm.fast['割り当て速度平均 (MB/秒)'])) '10 秒で 10,000 MB の割り当て速度'
+    Assert-Equal 200 ([math]::Round([double]$rateJvm.promo['割り当て速度平均 (MB/秒)'])) 'ヒープを測れなかった Remark の 5 秒を分母に含めない'
+    Assert-Equal 50 ([math]::Round([double]$rateJvm.promo['昇格速度平均 (MB/秒)'])) '昇格速度は割り当てと同じ測定間隔'
+    $findingRows = @((Get-SheetRows $rate['GC所見']).ToArray())
+    $fastFinding = @($findingRows | Where-Object { $_['E'] -eq 'fast' -and $_['F'] -eq '割り当て速度が高い' })
+    Assert-Equal 1 $fastFinding.Count '割り当て速度の所見'
+    Assert-Equal $true ($fastFinding[0]['G'].Contains('最大は 1,000 MB/秒')) '1 分の最大を 60 秒で割らない'
+    Assert-Equal $false ($fastFinding[0]['G'].Contains('167')) '60 秒で割った過大な値を出さない'
+    $promoFinding = @($findingRows | Where-Object { $_['E'] -eq 'promo' -and $_['F'] -eq 'Old 領域への昇格が多い' })
+    Assert-Equal 1 $promoFinding.Count '昇格量 25% の所見'
+    Assert-Equal $true ($promoFinding[0]['G'].Contains('1,000 MB') -and $promoFinding[0]['G'].Contains('250 MB') -and $promoFinding[0]['G'].Contains('25%')) '昇格割合は割り当て量に対する比'
+    $summaryText = ($rate['サマリー'].InnerText)
+    Assert-Equal $true ($summaryText.Contains('総合評価') -and $summaryText.Contains('データ品質') -and $summaryText.Contains('読み込みエラーはありません')) 'サマリーの評価とデータ品質'
+    Assert-Equal $true ($summaryText.Contains('重大 0 個、警告 0 個、注意 2 個、良好 0 個')) 'GC の総合評価の内訳'
     Write-Host '回帰テストに成功しました。'
 }
 finally {
