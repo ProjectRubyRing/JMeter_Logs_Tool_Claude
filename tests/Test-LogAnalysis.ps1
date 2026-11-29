@@ -79,6 +79,17 @@ function Test-HttpSummary($Summary) {
     Assert-Equal '8,4,1,1,4,50' (($row.c[2..7] | ForEach-Object InnerText) -join ',') 'HTTP 全体の件数と加重した率'
 }
 
+function Get-SheetRows($Sheet) {
+    # 行ごとの @{ 列名 (A, B, …) → セルの文字列 } (行の順)
+    $rows = [Collections.Generic.List[object]]::new()
+    foreach ($row in $Sheet.row) {
+        $cells = @{}
+        foreach ($cell in $row.c) { $cells[($cell.r -replace '\d+$')] = $cell.InnerText }
+        $rows.Add($cells)
+    }
+    return , $rows
+}
+
 function Assert-Fails([scriptblock]$Action, [string]$MessagePart) {
     try { & $Action | Out-Null }
     catch {
@@ -307,6 +318,63 @@ continuation NEEDLE
     Assert-Equal '1' ($summary.row | Where-Object { $_.FirstChild.InnerText -eq '合計' }).c[2].InnerText '破損前に読み込めた AP エラー'
     Assert-Equal $true (($summary.row | Where-Object { $_.FirstChild.InnerText -eq '読み込みエラー' }).c[1].InnerText.StartsWith('2 ファイル ')) '検索専用ログの読み込みエラーを含む'
     Assert-Equal 2 @($partial['検索結果'].row | Where-Object { [int]$_.r -gt 4 }).Count '破損前に読み込めた検索結果'
+
+    # タスク負荷分散: tracelog (ファイル名の IP アドレス = タスク) と access_log (mid/<ECSタスクID>/ = タスク) のタスク別の集計と、IP とタスクID の対応付け
+    $taskA = '0123456789abcdef0123456789abcdef'
+    $taskB = 'fedcba9876543210fedcba9876543210'
+    $traceA = [Text.StringBuilder]::new(); $traceB = [Text.StringBuilder]::new()
+    $accA = [Text.StringBuilder]::new(); $accB = [Text.StringBuilder]::new()
+    $sumA = 0; $sumB = 0
+    for ($m = 0; $m -lt 60; $m++) {
+        # 分ごとの件数をタスクごとに変えて、時系列の一致から対応付けられるようにする
+        $counts = @((1 + ($m % 3)), (1 + ((7 * $m) % 5)))
+        for ($q = 0; $q -lt 2; $q++) {
+            for ($k = 0; $k -lt $counts[$q]; $k++) {
+                $ts = '2026-11-11 10:{0:00}:{1:00},000' -f $m, $k
+                $tb = @($traceA, $traceB)[$q]
+                [void]$tb.AppendLine("$ts INFO [http-1] c.e.ApiAuthInterceptor - RequestHeaders: {host=api}")
+                [void]$tb.AppendLine("$ts INFO [http-1] c.e.ApiAuthInterceptor - 入力情報: {id=1}")
+                [void]@($accA, $accB)[$q].AppendLine(('10.9.0.{2} - - [11/Nov/2026:10:{0:00}:{1:00} +0900] "GET /api/items HTTP/1.1" 200 12' -f $m, $k, ($k + 1)))
+            }
+        }
+        $sumA += $counts[0]; $sumB += $counts[1]
+    }
+    [void]$accA.AppendLine('10.9.0.1 - - [11/Nov/2026:10:30:30 +0900] "GET /health HTTP/1.1" 200 2 "-" "ELB-HealthChecker/2.0"')
+    [void]$accA.AppendLine('access log line without a timestamp')
+    [void]$accB.AppendLine('10.9.0.1 - - [11/Nov/2026:10:59:59 +0900] "GET /api/items HTTP/1.1" 503 0')
+    $taskZip = Join-Path $caseDir 'task.zip'
+    New-LogZip $taskZip ([ordered]@{
+        'front/logs/api/tracelog-10.0.0.1' = $traceA.ToString()
+        'front/logs/api/tracelog-10.0.0.2.2026-11-11-10' = $traceB.ToString()
+        "front/logs/api/mid/$taskA/access_log.log" = $accA.ToString()
+        "front/logs/api/mid/$taskB/access_log.2026-11-11.log" = $accB.ToString()
+        'back/logs/web/tracelog-ip-10-0-5-5' = '2026-11-11 10:00:00,000 INFO [http-1] c.e.ApiAuthInterceptor - RequestHeaders: {host=web}'
+    })
+    [void](& $analyzer -ZipPath $taskZip -OutputPath $report)
+    $task = Read-Report $report
+    foreach ($name in 'タスク負荷分散', 'タスク負荷グラフ', 'タスク負荷時間帯', 'ECS突合せ', 'タスク負荷データ') {
+        Assert-Equal $true $task.ContainsKey($name) "タスク負荷分散のシート ($name)"
+    }
+    $ecs = @((Get-SheetRows $task['ECS突合せ']).ToArray())
+    $rowA = @($ecs | Where-Object { $_['E'] -eq $taskA -and $_['G'] -like '*時系列*' })
+    $rowB = @($ecs | Where-Object { $_['E'] -eq $taskB -and $_['G'] -like '*時系列*' })
+    Assert-Equal 1 $rowA.Count 'タスク一覧の access_log のタスク'
+    Assert-Equal '10.0.0.1' $rowA[0]['F'] 'tracelog の IP とタスクID の対応 (時系列の一致)'
+    Assert-Equal '10.0.0.2' $rowB[0]['F'] 'ローテーションした tracelog の IP とタスクID の対応'
+    Assert-Equal ([string]$sumA) $rowA[0]['L'] 'access_log のリクエスト数 (ヘルスチェック・時刻のない行を除く)'
+    Assert-Equal ([string]$sumA) $rowA[0]['O'] 'tracelog のリクエスト数 (RequestHeaders の行)'
+    Assert-Equal ([string]($sumB + 1)) $rowB[0]['L'] 'access_log の 5xx の行もリクエスト'
+    Assert-Equal '1' $rowB[0]['Q'] 'access_log の 5xx'
+    $web = @($ecs | Where-Object { $_['F'] -eq '10.0.5.5' -and $_['E'] -eq '(未特定)' })
+    Assert-Equal $true ($web.Count -ge 1) 'access_log のないサービスの tracelog (ホスト名形式の IP)'
+    $peak = @($ecs | Where-Object { $_['B'] -eq '1' -and $_['D'] -eq 'api' -and $_['E'] -like 'access_log*' })
+    Assert-Equal 1 $peak.Count 'ピーク時刻のタスク別リクエスト数'
+    $utcHours = ([datetime]::FromOADate([double]$peak[0]['H']) - [datetime]::FromOADate([double]$peak[0]['I'])).TotalHours
+    Assert-Equal 9 ([math]::Round($utcHours)) 'access_log のタイムゾーン (+0900) による UTC の換算'
+    $summaryRow = @((Get-SheetRows $task['タスク負荷分散']).ToArray() | Where-Object { $_['D'] -eq 'api' -and $_['E'] -like 'access_log*' })[0]
+    Assert-Equal ([string]($sumA + $sumB + 1)) $summaryRow['H'] 'サービス全体のリクエスト数'
+    $fileRows = @((Get-SheetRows $task['対象ファイル']).ToArray() | Where-Object { $_['G'] -like "*$taskA/access_log.log" })
+    Assert-Equal $true ($fileRows[0].Values -contains 'access_log の時刻を認識できない行: 1 行 (リクエスト数に含めていません)') 'access_log の時刻のない行の備考'
 
     $longZip = Join-Path $caseDir 'long.zip'
     New-LogZip $longZip @{

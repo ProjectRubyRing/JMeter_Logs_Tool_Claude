@@ -15,8 +15,18 @@
       サマリー / グラフ / AP_エラー分析 / AP_エラー一覧 / AP_警告分析 / AP_警告一覧 /
       MW_エラー分析(マージ後) / MW_エラー一覧(マージ後) / MW_警告分析 / MW_警告一覧 /
       GC分析 / GC所見 / GCグラフ / GC時系列 / GC一覧 / GC原因別 / GC解説 (-GcLog 指定時) /
-      SQL一覧 / SQL集計 / tracelog抽出 / accesslog一覧 / 検索結果 (-SearchText 指定時) / グラフデータ / 対象ファイル /
+      タスク負荷分散 / タスク負荷グラフ / タスク負荷時間帯 / ECS突合せ (tracelog・access_log がある場合) /
+      SQL一覧 / SQL集計 / tracelog抽出 / accesslog一覧 / 検索結果 (-SearchText 指定時) / グラフデータ / タスク負荷データ / 対象ファイル /
       MW_エラー分析(マージ前) / MW_エラー一覧(マージ前) (グレーアウト・参考)
+
+    タスク負荷分散: ECS サービスの各タスクへのリクエストの分散状況を、次の 2 つのログから集計します。
+      tracelog   : ファイル名に tracelog を含むログ (tracelog-10.3.193.122、日付ローテーション tracelog-10.3.193.122.2026-11-28-10 など)。
+                   ファイル名の IP アドレスをタスクとし、ApiAuthInterceptor と RequestHeaders を含む行を 1 リクエストとして数えます。
+      access_log : ミドルウェアログのうち、mid/<ECSタスクID>/ 配下のファイル名が access_log で始まるもの (access_log.log / access_log.YYYY-MM-DD.log)。
+                   ECS タスクID をタスクとし、1 行を 1 リクエストとして数えます (ELB のヘルスチェックの行は除く)。
+    タスクごとのリクエスト数・割合・偏り、1 タスクに集中した場合 (同時刻の全タスクの合計) と分散後の負荷の比較をグラフ・表・所見で示し、
+    ECS メトリクス (Container Insights の CPU・メモリ) と突き合わせるために確認すべきタスクID・時間帯・リクエスト数を ECS突合せ シートに出力します。
+    tracelog の IP アドレスと ECS タスクID は、access_log に記録された IP、または分ごとのリクエスト数の時系列の一致から対応付けます (推定)。
 
     ミドルウェアログのエラーは、JBoss の標準エラー出力 ([stderr]) などで 1 行ずつ別のログとして出力された
     スタックトレースを、Java のスタックトレースの出力形式 (at 行・Caused by: など) と出力元 (同じ時刻・ログファイル・
@@ -114,6 +124,11 @@
 .PARAMETER MaxGcRows
     GC一覧シートに出力する最大行数 (既定値 100000)。分析・時系列・グラフには全件が反映されます。
 
+.PARAMETER TaskBucketMinutes
+    タスク負荷グラフ・タスク負荷データシートの時系列の集計単位 (分)。0 (既定値) の場合は、ログの期間から自動で決めます
+    (1 / 2 / 5 / 10 / 15 / 30 / 60 / 120 / 180 / 360 / 720 / 1440 分のうち、1 サービスあたりの区間数が 180 以下になる最小の単位。1 日分のログは 10 分)。
+    ピーク 1 分・ピーク 1 時間の集計と、タスク負荷時間帯シート (1 時間ごと) には影響しません。
+
 .PARAMETER LogEncoding
     ログファイルの文字コード (既定値 utf-8)。例: shift_jis, euc-jp
 
@@ -159,6 +174,10 @@
 .EXAMPLE
     .\Invoke-LogAnalysis.ps1 -Container front -Service inter-api -GcLog
     GC ログ (gc.log*) も解析し、GC 分析のシートとグラフを出力します。
+
+.EXAMPLE
+    .\Invoke-LogAnalysis.ps1 -Container front -Service intra-api -TaskBucketMinutes 1
+    タスク負荷グラフの時系列を 1 分ごとにして出力します (CloudWatch の 1 分値と見比べる場合)。
 #>
 [CmdletBinding()]
 param(
@@ -209,6 +228,9 @@ param(
     [ValidateRange(1, 1000000)]
     [int]$MaxGcRows = 100000,
 
+    [ValidateRange(0, 1440)]
+    [int]$TaskBucketMinutes = 0,
+
     [string]$LogEncoding = 'utf-8',
 
     [string]$WorkPath,
@@ -257,7 +279,7 @@ $MaxContLinesSql = 200       # 複数行 SQL の最大行数
 $MaxCellChars = 32000
 $MaxSheetRows = 1048576       # Excel ワークシートの行数 (タイトル・ヘッダーも含む)
 $FormatSampleLines = 300     # ログ形式の判定に使う先頭行数
-$CkptMagic = 'LGCK7'         # 再開用ファイルの形式識別子 (保存内容を変更した場合は値を変えること)
+$CkptMagic = 'LGCK8'         # 再開用ファイルの形式識別子 (保存内容を変更した場合は値を変えること)
 
 # SQL のパラメーター (?) の置換の状態 (0: ? なし / 1: 実値に置換済 / 2: 実値を特定できないため未置換) の表示名
 $SqlBindLabels = @('-', '置換済', '未置換')
@@ -315,6 +337,43 @@ $GcBaselineMinutes = 10       # 生存データ量・増加傾向の算出に使
 # GC グラフの系列の色 (分類の色。順番どおりに割り当てる。白背景で色覚多様性の判定 (隣接 ΔE 9.1 以上) を確認済み)
 $GcPalette = @('2A78D6', 'EB6834', '1BAF7A', 'EDA100', 'E87BA4')
 $GcRefColor = '898781'        # 基準線 (最大ヒープ) の色 (破線)
+
+# タスク負荷分散: ECS サービスの各タスク (ECS タスク) へのリクエストの分散状況を、次のログから分ごとに集計する
+#   tracelog  : 出力対象のログのうち、ファイル名に $TraceFileWord を含むもの。ファイル名の IP アドレス (tracelog-10.3.193.122 など) をタスクとする
+#               (mid/<ECSタスクID>/ 配下の tracelog は ECS タスクID)。$TraceRequired と $TraceKeywords を含む行を 1 リクエストとして数える
+#               ($TraceKeywords のうち、サービス内で最初に件数のあるもの。どれもない場合はタイムスタンプ付きの行数で代用)
+#   access_log: 出力対象のミドルウェアログのうち、ファイル名が $TaskAccessPrefix で始まるもの (mid/<ECSタスクID>/access_log.log・
+#               access_log.YYYY-MM-DD.log)。ECS タスクID をタスクとし、[日/月/年:時:分:秒 タイムゾーン] の時刻を持つ 1 行を 1 リクエストとする
+#               (ELB のヘルスチェック ($TaskHealthWord を含む行) は除く)
+$TaskAccessPrefix = 'access_log'
+$TaskHealthWord = 'ELB-HealthChecker'
+$TaskSheetAnalysis = 'タスク負荷分散'
+$TaskSheetChart = 'タスク負荷グラフ'
+$TaskSheetHourly = 'タスク負荷時間帯'
+$TaskSheetEcs = 'ECS突合せ'
+$TaskSheetData = 'タスク負荷データ'
+$TaskUnitCandidates = @(1, 2, 5, 10, 15, 30, 60, 120, 180, 360, 720, 1440)   # 時系列グラフの集計単位 (分) の候補
+$TaskMaxBuckets = 180          # 時系列グラフ: 1 サービスあたりの区間数の目安 (集計単位を自動で決める場合。1 日分のログは 10 分ごと)
+$TaskMaxSeries = 8             # グラフにタスクごとの系列として表示する最大数 (超える場合は件数の少ないタスクを「その他」にまとめる)
+$TaskMaxHourlyCols = 24        # タスク負荷時間帯シートにタスクごとの列として表示する最大数 (同上)
+$TaskBalanceNote = 1.10        # 偏り: 平均との比 (リクエスト数 ÷ 均等に分散した場合の件数) の最大がこの値以上 (最小が 2 - この値以下) で「やや偏り」
+$TaskBalanceWarn = 1.30        # 同 この値以上 (2 - この値以下) で「偏りあり」
+$TaskMinMeanCount = 100        # 1 タスクあたりの平均件数がこの値未満の場合は、偏りの判定を参考値とする (偶然のばらつきが大きいため)
+$TaskShortLife = 0.90          # ログの期間がサービスの期間のこの割合未満のタスクは「ログの期間が短い」(期間の途中での起動・停止)
+$TaskEligibleLife = 0.25       # 偏りの判定の対象: 均等に分散した場合の件数が、1 タスクあたりの平均件数のこの割合以上のタスク (稼働時間が短すぎるタスクは除く)
+$TaskCheckLowRatio = 0.80      # ECS突合せ: 平均との比がこの値以下のタスクを「リクエストが少ない」として確認の対象にする
+$TaskMatchMin = 0.30           # tracelog の IP と access_log のタスクID の対応付け: 時系列の一致度 (相関係数) の下限
+$TaskIpCoverage = 0.90         # access_log の行のこの割合以上に出現する IP アドレスは、そのタスクの IP とみなす (書式に %A (ローカル IP) を含む場合)
+$TaskIpSampleLines = 5000      # IP アドレスの出現数を数える access_log の行数 (ファイルごとの先頭)
+$TaskCheckMinutes = 15         # ECS突合せ: ピーク時刻の前後に確認する時間 (分)
+# タスクの系列の色 (GC グラフの色 + 3 色。白背景で色覚多様性の判定 (隣接 ΔE 9.1 以上) を確認済み。表示順に割り当て、9 個目以降は「その他」)
+$TaskPalette = @('2A78D6', 'EB6834', '1BAF7A', 'EDA100', 'E87BA4', '008A17', '6A4CE2', 'EC4647')
+$TaskOtherColor = '898781'     # 「その他」の色
+$TaskColorTotal = '1A2B4C'     # 1 タスクに集中した場合 (全タスクの合計)・最大の割合・リクエスト数 の色
+$TaskColorMax = 'C0504D'       # 分散後の最大のタスクの色
+$TaskColorAvg = 'A6A6A6'       # 1 タスクあたり平均・均等に分散した場合 の色 (基準の値。折れ線は破線)
+$TaskColorMin = '5B7DB1'       # 最小の割合の色
+$TaskHeatColor = '84B9F3'      # タスク負荷時間帯シートの色 (件数が最大のセル。最小は白)
 
 #endregion
 
@@ -459,6 +518,14 @@ $ReXmlBareAmp   = New-Object regex('&(?![A-Za-z][A-Za-z0-9]{0,31};|#[0-9]{1,7};|
 $ReXmlLeaf      = New-Object regex('<(?<n>[A-Za-z_][\w.:-]*)(?:\s[^<>]*)?>(?<v>[^<>]*)</\k<n>\s*>', $roC)    # 簡易抽出用: <名前>値</名前>
 # 単一ルートの直下、または response の直下の HTTP ステータス (要素・属性) を認識する。
 $ReAccessStatus = [regex]::new('^(?:[^/@]+(?:[/@]|/response[/@]))?(?:httpStatus(?:Code)?|status(?:Code)?)\z', 'IgnoreCase, CultureInvariant')
+
+# タスク負荷分散
+#   access_log の時刻 (Undertow / Tomcat の %t: [20/Aug/2026:10:00:00 +0900]) と、リクエスト行 ("GET /path HTTP/1.1") に続く HTTP ステータス
+$ReTaskTs = New-Object regex('\[(?<d>\d{1,2})/(?<mon>[A-Za-z]{3})/(?<y>\d{4}):(?<h>\d{2}):(?<mi>\d{2}):(?<s>\d{2})(?:[.,](?<f>\d{1,9}))?(?:\s*(?<z>[+-]\d{2}:?\d{2}|Z))?\]', $roC)
+$ReTaskStatus = New-Object regex('"[A-Z][A-Z_-]{1,15} [^"]*"\s+(?<st>[1-5]\d\d)(?!\d)', $roC)
+#   IPv4 アドレス (tracelog のファイル名・access_log の行)。ホスト名の形式 ip-10-3-193-122 も認識する
+$ReIpv4 = New-Object regex('(?<![\d.])(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}(?!\d)', $roC)
+$ReIpHost = New-Object regex('(?<![\d])ip-(?<a>\d{1,3})-(?<b>\d{1,3})-(?<c>\d{1,3})-(?<d>\d{1,3})(?!\d)', $roIC)
 
 # ファイル名からサフィックス (圧縮拡張子・日付・タスクID・連番) を除くための正規表現
 $ReNameCompress = New-Object regex('\.(?:gz|bz2|z)$', $roIC)
@@ -878,6 +945,20 @@ function Get-FileNamePart {
     if ($used -eq 0) { return 'none' }
     if ($used -lt $Names.Length) { [void]$sb.Append(('+他{0}件' -f ($Names.Length - $used))) }
     return $sb.ToString()
+}
+
+function Get-TaskIpFromName {
+    # タスク負荷分散: ファイル名に含まれる IPv4 アドレス (tracelog-10.3.193.122 / tracelog-ip-10-3-193-122 など。ない場合は空文字)
+    param([string]$Name)
+    $m = $script:ReIpv4.Match($Name)
+    if ($m.Success) { return $m.Value }
+    $m = $script:ReIpHost.Match($Name)
+    if ($m.Success) {
+        $parts = @([int]$m.Groups['a'].Value, [int]$m.Groups['b'].Value, [int]$m.Groups['c'].Value, [int]$m.Groups['d'].Value)
+        foreach ($p in $parts) { if ($p -gt 255) { return '' } }
+        return ($parts -join '.')
+    }
+    return ''
 }
 
 function Get-MatchTime {
@@ -1750,11 +1831,26 @@ function Add-TraceHit {
 
     $File.TraceHits++
     $script:TraceTotal++
+    # タスク負荷分散: 抽出区分 (RequestHeaders / 入力情報) ごとの、分ごとの行数 (時刻不明の行は数えない)
+    $taskMin = $null
+    if ($Ticks -gt 0 -and $File.TaskSrc -eq 'TRACE') {
+        $tl = $File.TaskLoad
+        if ($null -eq $tl) { $tl = Get-TaskLoad $File }
+        $minute = $Ticks - ($Ticks % $script:MinuteTicks)
+        if (-not $tl.Min.TryGetValue($minute, [ref]$taskMin)) {
+            $taskMin = New-Object int[] $tl.Width
+            $tl.Min.Add($minute, $taskMin)
+        }
+    }
     $names = New-Object System.Collections.Generic.List[string]
     foreach ($p in $KeywordIndexes.Split(',')) {
         $i = [int]$p
         $script:TraceCounts[$i]++
         $names.Add($script:TraceKeywords[$i])
+        if ($null -ne $taskMin) {
+            $taskMin[$i]++
+            $File.TaskCounts[$i]++
+        }
     }
     if ($script:TraceRows.Count -lt $script:MaxTraceRows) {
         $time = $null
@@ -1943,6 +2039,8 @@ function Test-LogFormat {
 #   レコード: 1 = エラー/警告 (… 終了行番号, スレッド, 字下げ), 2 = SQL (SQL 文, 実値を埋め込む前の SQL 文, パラメーターの置換の状態),
 #             3 = 検索一致行, 4 = tracelog 抽出行, 5 = accesslog (XML を展開した 1 件),
 #             6 = GC イベント, 7 = JVM の設定 (GC ログ), 8 = 安全点の停止 (GC ログ), 10 = 稼働時間だけの GC ログの時刻の基準,
+#             11 = tracelog の分ごとのタイムスタンプ付きの行数 (タスク負荷分散),
+#             12 = access_log の分ごとのリクエスト数・4xx・5xx・ヘルスチェックと、行に出現する IP アドレス (タスク負荷分散),
 #             9 = 終端 (行数, 開始時刻, 終了時刻, 備考)
 
 function Open-CheckpointWriter {
@@ -2270,6 +2368,42 @@ function Write-HitRecord {
     $script:CkHit++
 }
 
+function Write-TaskLoadRecord {
+    # タスク負荷分散: 1 ファイル分の分ごとの件数を記録する
+    #   access_log (IsAccess): タイムゾーン, 時刻を認識できない行数, HTTP ステータスを認識できない行数, IP を数えた行数, IP アドレスと出現行数 (多い順に 32 件),
+    #                          分ごとの (リクエスト, 4xx, 5xx, ヘルスチェック)
+    #   tracelog            : 分ごとのタイムスタンプ付きの行数
+    param([bool]$IsAccess, $Minutes, $Ips, [string]$Zone, [int]$Unparsed, [int]$NoStatus, [int]$Sampled)
+    $w = $script:Ckpt
+    if ($IsAccess) {
+        $w.Write([byte]12)
+        $w.Write([string]$Zone)
+        $w.Write([int]$Unparsed)
+        $w.Write([int]$NoStatus)
+        $w.Write([int]$Sampled)
+        $top = @($Ips.GetEnumerator() | Sort-Object -Property Value -Descending | Select-Object -First 32)
+        $w.Write([int]$top.Length)
+        foreach ($p in $top) {
+            $w.Write([string]$p.Key)
+            $w.Write([int]$p.Value)
+        }
+        $w.Write([int]$Minutes.Count)
+        foreach ($p in $Minutes.GetEnumerator()) {
+            $c = $p.Value
+            $w.Write([long]$p.Key)
+            $w.Write([int]$c[0]); $w.Write([int]$c[1]); $w.Write([int]$c[2]); $w.Write([int]$c[3])
+        }
+    }
+    else {
+        $w.Write([byte]11)
+        $w.Write([int]$Minutes.Count)
+        foreach ($p in $Minutes.GetEnumerator()) {
+            $w.Write([long]$p.Key)
+            $w.Write([int]$p.Value[0])
+        }
+    }
+}
+
 function Read-Checkpoint {
     # 再開用ファイルを読み戻し、集計に反映する
     param($File, [string]$Path)
@@ -2391,6 +2525,48 @@ function Read-Checkpoint {
                 $maxUp = $br.ReadDouble()
                 Resolve-GcUptime $File $anchor $maxUp
             }
+            elseif ($tag -eq 11) {
+                # タスク負荷分散: tracelog の分ごとのタイムスタンプ付きの行数
+                $tl = Get-TaskLoad $File
+                $li = $tl.Width - 1
+                $n = $br.ReadInt32()
+                for ($ti = 0; $ti -lt $n; $ti++) {
+                    $mk = $br.ReadInt64()
+                    $mc = $br.ReadInt32()
+                    $arr = $null
+                    if (-not $tl.Min.TryGetValue($mk, [ref]$arr)) { $arr = New-Object int[] $tl.Width; $tl.Min.Add($mk, $arr) }
+                    $arr[$li] += $mc
+                    $File.TaskCounts[$li] += $mc
+                }
+            }
+            elseif ($tag -eq 12) {
+                # タスク負荷分散: access_log の分ごとのリクエスト数・4xx・5xx・ヘルスチェックと、行に出現する IP アドレス
+                $tl = Get-TaskLoad $File
+                $zone = $br.ReadString()
+                if ($zone.Length -gt 0 -and -not $tl.Zones.Contains($zone)) { $tl.Zones.Add($zone) }
+                $tl.Unparsed += $br.ReadInt32()
+                $tl.NoStatus += $br.ReadInt32()
+                $tl.Sampled += $br.ReadInt32()
+                $n = $br.ReadInt32()
+                for ($ti = 0; $ti -lt $n; $ti++) {
+                    $ip = $br.ReadString()
+                    $ic = $br.ReadInt32()
+                    $prev = 0
+                    [void]$tl.IpCounts.TryGetValue($ip, [ref]$prev)
+                    $tl.IpCounts[$ip] = $prev + $ic
+                }
+                $n = $br.ReadInt32()
+                for ($ti = 0; $ti -lt $n; $ti++) {
+                    $mk = $br.ReadInt64()
+                    $arr = $null
+                    if (-not $tl.Min.TryGetValue($mk, [ref]$arr)) { $arr = New-Object int[] $tl.Width; $tl.Min.Add($mk, $arr) }
+                    for ($q = 0; $q -lt 4; $q++) {
+                        $v = $br.ReadInt32()
+                        $arr[$q] += $v
+                        $File.TaskCounts[$q] += $v
+                    }
+                }
+            }
             elseif ($tag -eq 9) {
                 $File.Lines = $br.ReadInt32()
                 $t1 = $br.ReadInt64()
@@ -2413,6 +2589,10 @@ function Read-Checkpoint {
                     $File.Format = 'JVM GC ログ'
                     $File.FormatBy = 'GC の記録から判定'
                     if ($File.Note -eq 'タイムスタンプ付きの行なし (解析対象外の形式)') { $File.Note = '' }
+                }
+                if ($File.TaskSrc -eq 'ACCESS' -and $t1 -gt 0) {
+                    $File.Format = 'アクセスログ (access_log: [日/月/年:時:分:秒 タイムゾーン] の時刻、1 行 = 1 リクエスト)'
+                    $File.FormatBy = 'access_log の行の時刻から判定'
                 }
                 if ($t1 -gt 0) { $File.First = [datetime]::new($t1) }
                 if ($t2 -gt 0) { $File.Last = [datetime]::new($t2) }
@@ -4394,6 +4574,8 @@ $S_CENTER = 14; $S_INT_ALERT = 15; $S_INT_LABEL = 16; $S_UNIT_LABEL = 17; $S_UNI
 $S_G_TITLE = 19; $S_G_HEADER = 20; $S_G_WRAP = 21; $S_G_TEXT = 22; $S_G_INT = 23; $S_G_DT = 24; $S_G_CENTER = 25
 # 小数 (GC の停止時間・使用量など) / 所見の重要度
 $S_DEC1 = 26; $S_DEC2 = 27; $S_DEC3 = 28; $S_SEV_CRIT = 29; $S_SEV_INFO = 30; $S_DEC1_ALERT = 31; $S_DT_MIN = 32
+# 小数 2 桁 (警告・太字) / 数値の入力欄 (ECS突合せの試算) / 判定 (折り返し・中央: 均等・参考 / やや偏り・中 / 偏りあり・高)
+$S_DEC2_ALERT = 33; $S_INPUT_NUM = 34; $S_JUDGE0 = 35; $S_JUDGE1 = 36; $S_JUDGE2 = 37
 $SevStyles = @($S_SEV_INFO, $S_CENTER, $S_ALERT_C, $S_SEV_CRIT)      # 所見の重要度 (情報 / 注意 / 警告 / 重大) のスタイル
 # グレーアウトするときのスタイルの置き換え (元のスタイル番号 → グレーのスタイル番号)
 $GrayStyleMap = @{
@@ -4486,8 +4668,16 @@ function Write-XlsxRow {
             [void]$sb.Append('><v>').Append($v.ToOADate().ToString('R', $script:Inv)).Append('</v></c>')
         }
         elseif ($v -is [hashtable]) {
-            # 文字列を返す数式 (V は Excel が再計算するまでの表示値)
-            [void]$sb.Append(' t="str"><f>').Append((ConvertTo-XmlText $v.F)).Append('</f><v>').Append((ConvertTo-XmlText $v.V)).Append('</v></c>')
+            if ($v.ContainsKey('N')) {
+                # 数値を返す数式 (N は Excel が再計算するまでの表示値。$null の場合は値なし)
+                [void]$sb.Append('><f>').Append((ConvertTo-XmlText $v.F)).Append('</f>')
+                if ($null -ne $v.N) { [void]$sb.Append('<v>').Append(([double]$v.N).ToString('R', $script:Inv)).Append('</v>') }
+                [void]$sb.Append('</c>')
+            }
+            else {
+                # 文字列を返す数式 (V は Excel が再計算するまでの表示値)
+                [void]$sb.Append(' t="str"><f>').Append((ConvertTo-XmlText $v.F)).Append('</f><v>').Append((ConvertTo-XmlText $v.V)).Append('</v></c>')
+            }
         }
         else {
             [void]$sb.Append('><v>').Append(([double]$v).ToString('R', $script:Inv)).Append('</v></c>')
@@ -4498,8 +4688,8 @@ function Write-XlsxRow {
 }
 
 function Close-XlsxSheet {
-    # ValidationXml: 入力規則 (<dataValidations> 要素)
-    param($Sheet, [string]$AutoFilterRef, [string[]]$Merges, [int]$DrawingNo = 0, [string]$ValidationXml)
+    # ValidationXml: 入力規則 (<dataValidations> 要素) / CondFormatXml: 条件付き書式 (<conditionalFormatting> 要素の並び)
+    param($Sheet, [string]$AutoFilterRef, [string[]]$Merges, [int]$DrawingNo = 0, [string]$ValidationXml, [string]$CondFormatXml)
 
     $sb = New-Object System.Text.StringBuilder
     [void]$sb.Append('</sheetData>')
@@ -4512,6 +4702,7 @@ function Close-XlsxSheet {
         foreach ($mref in $Merges) { [void]$sb.Append('<mergeCell ref="').Append($mref).Append('"/>') }
         [void]$sb.Append('</mergeCells>')
     }
+    if ($CondFormatXml) { [void]$sb.Append($CondFormatXml) }
     if ($ValidationXml) { [void]$sb.Append($ValidationXml) }
     [void]$sb.Append('<pageMargins left="0.4" right="0.4" top="0.6" bottom="0.6" header="0.3" footer="0.3"/>')
     [void]$sb.Append('<pageSetup paperSize="9" orientation="landscape" fitToWidth="1" fitToHeight="0"/>')
@@ -4639,7 +4830,7 @@ function Get-StylesXml {
         param([int]$NumFmt, [int]$Font, [int]$Fill, [int]$Border, [string]$Align)
         '<xf numFmtId="{0}" fontId="{1}" fillId="{2}" borderId="{3}" xfId="0" applyNumberFormat="1" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment {4}/></xf>' -f $NumFmt, $Font, $Fill, $Border, $Align
     }
-    [void]$sb.Append('<cellXfs count="33">')
+    [void]$sb.Append('<cellXfs count="38">')
     [void]$sb.Append((& $xf 0 0 0 0 'vertical="center"'))                                   # 0 標準
     [void]$sb.Append((& $xf 0 2 0 0 'vertical="center"'))                                   # 1 タイトル
     [void]$sb.Append((& $xf 0 6 0 2 'vertical="center"'))                                   # 2 セクション見出し
@@ -4673,6 +4864,11 @@ function Get-StylesXml {
     [void]$sb.Append((& $xf 0 7 0 1 'horizontal="center" vertical="top"'))                  # 30 重要度: 情報・良好 (注記・中央)
     [void]$sb.Append((& $xf 166 4 0 1 'horizontal="right" vertical="top"'))                 # 31 小数 1 桁 (警告・太字)
     [void]$sb.Append((& $xf 169 0 0 1 'horizontal="left" vertical="top"'))                  # 32 日時 (分まで)
+    [void]$sb.Append((& $xf 167 4 0 1 'horizontal="right" vertical="top"'))                 # 33 小数 2 桁 (警告・太字)
+    [void]$sb.Append((& $xf 166 1 0 3 'horizontal="center" vertical="center"'))             # 34 数値の入力欄 (小数 1 桁・太字・ネイビーの枠)
+    [void]$sb.Append((& $xf 0 7 0 1 'horizontal="center" vertical="top" wrapText="1"'))     # 35 判定: 均等・参考 (注記・中央・折り返し)
+    [void]$sb.Append((& $xf 0 5 0 1 'horizontal="center" vertical="top" wrapText="1"'))     # 36 判定: やや偏り・中 (警告・中央・折り返し)
+    [void]$sb.Append((& $xf 0 4 0 1 'horizontal="center" vertical="top" wrapText="1"'))     # 37 判定: 偏りあり・高 (警告・太字・中央・折り返し)
     [void]$sb.Append('</cellXfs>')
     [void]$sb.Append('<cellStyles count="1"><cellStyle name="標準" xfId="0" builtinId="0"/></cellStyles>')
     [void]$sb.Append('<dxfs count="0"/><tableStyles count="0" defaultTableStyle="TableStyleMedium2" defaultPivotStyle="PivotStyleLight16"/>')
@@ -4699,8 +4895,10 @@ function Get-ChartXml {
     # CatNumCache: 項目が日時 (数値) の場合の項目のキャッシュ (OLE オートメーション日付)。CatFormat: 項目軸の日時の表示形式
     #   (項目軸は日付軸にせず、区間を等間隔に並べる)
     # ValMin: 数値軸の最小値 ($null は自動)。ValFormat: 数値軸の表示形式。PlotVisibleOnly: 非表示の行・列の値を描画しない
+    # TickSkip: 項目軸のラベル・目盛りを表示する間隔 (項目の数。0 は自動)
     param([string]$Title, [string]$CatRef, [object[]]$Series, [bool]$Stacked, [int]$AxisId, [bool]$Outline = $true, [string]$TitleRef, [string[]]$CatCache,
-        [string]$Kind = 'bar', [double[]]$CatNumCache, [string]$CatFormat = 'm/d h:mm', $ValMin = 0, [string]$ValFormat = '#,##0', [bool]$PlotVisibleOnly = $true, $ValMax = $null)
+        [string]$Kind = 'bar', [double[]]$CatNumCache, [string]$CatFormat = 'm/d h:mm', $ValMin = 0, [string]$ValFormat = '#,##0', [bool]$PlotVisibleOnly = $true, $ValMax = $null,
+        [int]$TickSkip = 0)
 
     $txPr = '<c:txPr><a:bodyPr/><a:lstStyle/><a:p><a:pPr>' + (Get-ChartTextXml 'a:defRPr' 900 $false $script:ColorText) + '</a:pPr><a:endParaRPr lang="ja-JP"/></a:p></c:txPr>'
     $numCat = ($null -ne $CatNumCache)
@@ -4812,7 +5010,9 @@ function Get-ChartXml {
     [void]$sb.Append('<c:spPr><a:ln w="9525"><a:solidFill><a:srgbClr val="A6A6A6"/></a:solidFill></a:ln></c:spPr>').Append($txPr)
     [void]$sb.Append('<c:crossAx val="').Append($AxisId + 1).Append('"/><c:crosses val="autoZero"/>')
     if ($numCat) { [void]$sb.Append('<c:auto val="0"/>') } else { [void]$sb.Append('<c:auto val="1"/>') }
-    [void]$sb.Append('<c:lblAlgn val="ctr"/><c:lblOffset val="100"/><c:noMultiLvlLbl val="0"/></c:catAx>')
+    [void]$sb.Append('<c:lblAlgn val="ctr"/><c:lblOffset val="100"/>')
+    if ($TickSkip -gt 1) { [void]$sb.Append('<c:tickLblSkip val="').Append($TickSkip).Append('"/><c:tickMarkSkip val="').Append($TickSkip).Append('"/>') }
+    [void]$sb.Append('<c:noMultiLvlLbl val="0"/></c:catAx>')
     # 数値軸
     [void]$sb.Append('<c:valAx><c:axId val="').Append($AxisId + 1).Append('"/><c:scaling><c:orientation val="minMax"/>')
     if ($null -ne $ValMax) { [void]$sb.Append('<c:max val="').Append(([double]$ValMax).ToString('R', $script:Inv)).Append('"/>') }
@@ -4844,6 +5044,1644 @@ function Get-AnchorXml {
         '<xdr:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/></xdr:xfrm><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/chart">' +
         '<c:chart xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" r:id="rId{0}"/>' +
         '</a:graphicData></a:graphic></xdr:graphicFrame><xdr:clientData/></xdr:twoCellAnchor>') -f $ChartNo, $Col1, $Row1, $Col2, $Row2, ($ChartNo + 1)
+}
+
+#endregion
+
+#region ---------- タスク負荷分散 (集計) ----------
+# tracelog (ファイル名の IP アドレス = タスク) / access_log (mid/<ECSタスクID>/ = タスク) の分ごとのリクエスト数から、
+# 集計元・コンテナ・ECS サービスごとに、タスク別のリクエスト数・割合・偏り・ピーク (1 分 / 1 時間) と、
+# 1 タスクに集中した場合の負荷 (= 同時刻の全タスクの合計) を求める
+
+$TaskSrcLabels = @{ ACCESS = 'access_log (ECS タスクID 別)'; TRACE = 'tracelog (IP アドレス別)' }
+$TaskSrcShort = @{ ACCESS = 'access_log'; TRACE = 'tracelog' }
+$TaskJudgeStyles = @($S_JUDGE0, $S_JUDGE1, $S_JUDGE2)             # 判定のレベル (0 均等・平均的 / 1 やや偏り / 2 偏りあり) のスタイル
+$TaskPrioLabels = @('参考', '中', '高')                            # ECS突合せ: 確認の優先度
+$TaskPrioStyles = @($S_JUDGE0, $S_JUDGE1, $S_JUDGE2)
+
+function Get-TaskLoad {
+    # ファイルのタスク (集計元 / コンテナ / サービス / ECS タスクID または IP アドレス) の集計先を返す (なければ作成する)
+    param($File)
+    $tl = $File.TaskLoad
+    if ($null -ne $tl) { return $tl }
+    $key = $File.TaskSrc + '|' + $File.Container + '|' + $File.Service + '|' + $File.TaskKey
+    if (-not $script:TaskLoads.TryGetValue($key, [ref]$tl)) {
+        # 分ごとの件数の区分: access_log = 0 リクエスト / 1 4xx / 2 5xx / 3 ヘルスチェック、tracelog = 抽出区分ごとの行数 + タイムスタンプ付きの行数
+        $width = 4
+        if ($File.TaskSrc -eq 'TRACE') { $width = $script:TraceKeywords.Length + 1 }
+        $taskId = ''
+        if ($File.TaskSrc -eq 'ACCESS' -or $File.Kind -eq 'MW') { $taskId = $File.TaskKey }
+        $tl = @{
+            Src = $File.TaskSrc; Container = $File.Container; Service = $File.Service; Key = $File.TaskKey; Ip = $File.TaskIp; TaskId = $taskId
+            Width = $width
+            Files = (New-Object System.Collections.Generic.List[object])
+            Min = (New-Object 'System.Collections.Generic.Dictionary[long,int[]]')
+            Zones = (New-Object System.Collections.Generic.List[string])
+            Unparsed = 0; NoStatus = 0; Sampled = 0
+            IpCounts = (New-Object 'System.Collections.Generic.Dictionary[string,int]')
+        }
+        $script:TaskLoads.Add($key, $tl)
+    }
+    $tl.Files.Add($File)
+    $File.TaskLoad = $tl
+    $File.TaskCounts = New-Object long[] $tl.Width
+    return $tl
+}
+
+function Get-TaskShortId {
+    # グラフ・表の表示名: ECS タスクID (32 桁の 16 進数など) は先頭 8 文字
+    param([string]$Key)
+    if ($Key.Length -ge 32 -and $Key -match '^[0-9a-fA-F-]+$') { return $Key.Substring(0, 8) }
+    return $Key
+}
+
+function Get-TaskZoneOffset {
+    # access_log のタイムゾーン (+0900 / +09:00 / Z) の時差 (解釈できない場合は $null)
+    param([string]$Zone)
+    if ($Zone -ceq 'Z') { return [TimeSpan]::Zero }
+    $m = [regex]::Match($Zone, '^(?<s>[+-])(?<h>\d{2}):?(?<m>\d{2})$')
+    if (-not $m.Success) { return $null }
+    $ts = New-Object TimeSpan([int]$m.Groups['h'].Value, [int]$m.Groups['m'].Value, 0)
+    if ($m.Groups['s'].Value -eq '-') { $ts = $ts.Negate() }
+    return $ts
+}
+
+function Get-TaskNum {
+    # セルに出力する数値 (NaN・無限大は $null)
+    param([double]$Value)
+    if ([double]::IsNaN($Value) -or [double]::IsInfinity($Value)) { return $null }
+    return $Value
+}
+
+function Get-TaskDate {
+    # Ticks の日時 (不明な場合は $null)
+    param([long]$Ticks)
+    if ($Ticks -le 0 -or $Ticks -eq [long]::MaxValue) { return $null }
+    return New-Object datetime($Ticks)
+}
+
+function Get-TaskUtc {
+    # ログの時刻を UTC に換算した日時 (タイムゾーンが不明な場合は $null)
+    param($G, [long]$Ticks)
+    if ($null -eq $G.ZoneOffset -or $Ticks -le 0 -or $Ticks -eq [long]::MaxValue) { return $null }
+    return New-Object datetime(($Ticks - $G.ZoneOffset.Ticks))
+}
+
+function Get-TaskTimeText {
+    param([long]$Ticks, [string]$Format = 'yyyy/MM/dd HH:mm')
+    if ($Ticks -le 0 -or $Ticks -eq [long]::MaxValue) { return '' }
+    return (New-Object datetime($Ticks)).ToString($Format)
+}
+
+function Get-TaskPeriodText {
+    # 期間の表示 (開始 ～ 終了の 2 行。終了が同じ年の場合は年を省く。Short: 開始も月日から)
+    param([long]$First, [long]$Last, [switch]$Short)
+    $a = New-Object datetime($First)
+    $b = New-Object datetime($Last)
+    $f1 = 'yyyy/MM/dd HH:mm'
+    $f2 = 'yyyy/MM/dd HH:mm'
+    if ($Short -or $a.Year -eq $b.Year) { $f2 = 'MM/dd HH:mm' }
+    if ($Short) { $f1 = 'MM/dd HH:mm' }
+    $fmt = '{0}' + "`n" + '～ {1}'
+    return ($fmt -f $a.ToString($f1), $b.ToString($f2))
+}
+
+function Get-TaskRange {
+    # タスクの、From から To の直前までのリクエスト数 (計数の基準の件数)
+    param($Task, [long]$From, [long]$To)
+    if ($From -le $Task.LifeFirst -and $To -gt $Task.LifeLast) { return [long]$Task.Total }
+    $c = [long]0
+    $arr = $null
+    $b = $Task.Basis
+    $min = $Task.Min
+    $step = $script:MinuteTicks
+    for ($m = $From - ($From % $step); $m -lt $To; $m += $step) {
+        if ($min.TryGetValue($m, [ref]$arr)) { $c += $arr[$b] }
+    }
+    return $c
+}
+
+function Get-TaskFairShare {
+    # タスク T の、From から To の直前までの「均等に分散した場合の件数」
+    # (各分の全タスクの合計を、その分に稼働していたタスクで均等に分けた件数を、T が稼働していた分だけ合計する)
+    param($G, $T, [long]$From, [long]$To)
+    $step = $script:MinuteTicks
+    $first = [Math]::Max($From - ($From % $step), $T.LifeFirst)
+    $last = [Math]::Min($To - $step, $T.LifeLast)
+    $sum = 0.0
+    $tot = [long]0
+    for ($m = $first; $m -le $last; $m += $step) {
+        if (-not $G.TotalMin.TryGetValue($m, [ref]$tot)) { continue }
+        $na = 0
+        foreach ($x in $G.Tasks) { if ($x.LifeFirst -le $m -and $x.LifeLast -ge $m) { $na++ } }
+        if ($na -gt 0) { $sum += $tot / [double]$na }
+    }
+    return $sum
+}
+
+function Get-TaskPeakInfo {
+    # From から Span の間の、タスク別の件数と、合計 (= 1 タスクに集中した場合)・稼働タスク数・最大・最小・1 タスク平均
+    param([object[]]$Tasks, [long]$From, [long]$Span)
+    $to = $From + $Span
+    $counts = New-Object long[] $Tasks.Length
+    $total = [long]0; $act = 0
+    $maxV = [long]0; $maxTask = $null; $minV = [long]0; $minTask = $null
+    for ($i = 0; $i -lt $Tasks.Length; $i++) {
+        $t = $Tasks[$i]
+        $c = Get-TaskRange $t $From $to
+        $counts[$i] = $c
+        $total += $c
+        if ($t.LifeFirst -lt $to -and $t.LifeLast -ge $From) {
+            $act++
+            if ($null -eq $maxTask -or $c -gt $maxV) { $maxV = $c; $maxTask = $t }
+            if ($null -eq $minTask -or $c -lt $minV) { $minV = $c; $minTask = $t }
+        }
+    }
+    $avg = [double]::NaN
+    if ($act -gt 0) { $avg = $total / [double]$act }
+    return @{ Ticks = $From; Span = $Span; Total = $total; Tasks = $Tasks; Counts = $counts; Active = $act; Max = $maxV; MaxTask = $maxTask; Min = $minV; MinTask = $minTask; Avg = $avg }
+}
+
+function Get-TaskJudge {
+    # サービス (集計元) の判定: @(表示, レベル (0 均等 / 1 やや偏り / 2 偏りあり))
+    param($G)
+    if ($G.N -le 1) { return , @('分散なし (1 タスク)', 1) }
+    if ($G.EligibleCount -le 1) { return , @('判定不可 (期間の重なるタスクが 1 つ)', 0) }
+    $level = 0
+    if ($G.RatioMax -ge $script:TaskBalanceWarn -or $G.RatioMin -le (2 - $script:TaskBalanceWarn)) { $level = 2 }
+    elseif ($G.RatioMax -ge $script:TaskBalanceNote -or $G.RatioMin -le (2 - $script:TaskBalanceNote)) { $level = 1 }
+    $text = @('均等', 'やや偏り', '偏りあり')[$level]
+    if ($G.MeanCount -lt $script:TaskMinMeanCount) {
+        $text += ' (参考: 件数が少ない)'
+        if ($level -gt 1) { $level = 1 }
+    }
+    return , @($text, $level)
+}
+
+function Get-TaskJudgeTask {
+    # タスクの判定: @(表示, レベル)。リクエスト数 ÷ 均等に分散した場合の件数 (平均との比) で判定する
+    param($T, $G)
+    if ($T.Total -eq 0) { return , @('リクエストなし', 2) }
+    if ($G.N -le 1) { return , @('-', 0) }
+    if (-not $T.Eligible) { return , @('ログの期間が短い (判定の対象外)', 1) }
+    $r = $T.Ratio
+    $res = @('平均的', 0)
+    if ($r -ge $script:TaskBalanceWarn) { $res = @('多い (偏り)', 2) }
+    elseif ($r -ge $script:TaskBalanceNote) { $res = @('やや多い', 1) }
+    elseif ($r -le (2 - $script:TaskBalanceWarn)) { $res = @('少ない (偏り)', 2) }
+    elseif ($r -le (2 - $script:TaskBalanceNote)) { $res = @('やや少ない', 1) }
+    if ($G.MeanCount -lt $script:TaskMinMeanCount -and $res[1] -gt 0) {
+        $res[0] = $res[0] + ' (参考)'
+        $res[1] = 1
+    }
+    if ($T.Short) {
+        $res[0] = $res[0] + ' ／ ログの期間が短い'
+        if ($res[1] -lt 1) { $res[1] = 1 }
+    }
+    return , $res
+}
+
+function New-TaskGroup {
+    # 集計元・コンテナ・サービスが同じタスクをまとめて、タスク別・サービス全体の統計を求める (リクエストがない場合は $null)
+    param([object[]]$Tasks)
+    $minT = $script:MinuteTicks
+    $hourT = 60 * $minT
+    $src = $Tasks[0].Src
+    $width = $Tasks[0].Width
+
+    # 計数の基準: access_log はリクエスト (ヘルスチェックを除く)。tracelog は抽出区分のうちサービス内で最初に件数のある区分 (なければタイムスタンプ付きの行)
+    $basis = 0
+    $basisText = ('access_log の 1 行 = 1 リクエスト ({0} を含む行 (ELB のヘルスチェック) は除く)' -f $script:TaskHealthWord)
+    if ($src -eq 'TRACE') {
+        $sums = New-Object long[] $width
+        foreach ($t in $Tasks) {
+            foreach ($arr in $t.Min.Values) { for ($k = 0; $k -lt $width; $k++) { $sums[$k] += $arr[$k] } }
+        }
+        $basis = $width - 1
+        $basisText = 'タイムスタンプ付きの行 = 1 リクエスト (抽出条件に一致する行がないため、ログの行数で代用)'
+        for ($k = 0; $k -lt $width - 1; $k++) {
+            if ($sums[$k] -gt 0) {
+                $basis = $k
+                $basisText = ('{0} と {1} を含む行 = 1 リクエスト' -f $script:TraceRequired, $script:TraceKeywords[$k])
+                break
+            }
+        }
+    }
+
+    $gTotal = [long]0; $g4 = [long]0; $g5 = [long]0; $gh = [long]0; $unparsed = 0; $noStatus = 0
+    $reqFirst = [long]::MaxValue; $reqLast = [long]0
+    $totalMin = New-Object 'System.Collections.Generic.Dictionary[long,long]'
+    $totalHour = New-Object 'System.Collections.Generic.Dictionary[long,long]'
+    $zones = New-Object System.Collections.Generic.List[string]
+    $live = New-Object System.Collections.Generic.List[object]
+    foreach ($t in $Tasks) {
+        $total = [long]0; $c4 = [long]0; $c5 = [long]0; $ch = [long]0
+        $tf = [long]::MaxValue; $tz = [long]0; $pk = [long]0; $pv = [long]0
+        $hours = New-Object 'System.Collections.Generic.Dictionary[long,long]'
+        $err5 = New-Object 'System.Collections.Generic.Dictionary[long,long]'
+        foreach ($p in $t.Min.GetEnumerator()) {
+            $mk = $p.Key
+            $arr = $p.Value
+            $hk = $mk - ($mk % $hourT)
+            if ($src -eq 'ACCESS') {
+                $c4 += $arr[1]; $c5 += $arr[2]; $ch += $arr[3]
+                if ($arr[2] -gt 0) { $cur = [long]0; [void]$err5.TryGetValue($hk, [ref]$cur); $err5[$hk] = $cur + $arr[2] }
+            }
+            $v = [long]$arr[$basis]
+            if ($v -le 0) { continue }
+            $total += $v
+            if ($mk -lt $tf) { $tf = $mk }
+            if ($mk -gt $tz) { $tz = $mk }
+            if ($v -gt $pv -or ($v -eq $pv -and $mk -lt $pk)) { $pk = $mk; $pv = $v }
+            $cur = [long]0; [void]$totalMin.TryGetValue($mk, [ref]$cur); $totalMin[$mk] = $cur + $v
+            $cur = [long]0; [void]$hours.TryGetValue($hk, [ref]$cur); $hours[$hk] = $cur + $v
+            $cur = [long]0; [void]$totalHour.TryGetValue($hk, [ref]$cur); $totalHour[$hk] = $cur + $v
+        }
+        # 稼働期間: ログの期間 (ファイルの最初・最後の時刻) とリクエストの期間を合わせた範囲 (分単位)
+        $lf = [long]::MaxValue; $ll = [long]0
+        foreach ($f in $t.Files) {
+            if ($null -ne $f.First -and $f.First.Ticks -lt $lf) { $lf = $f.First.Ticks }
+            if ($null -ne $f.Last -and $f.Last.Ticks -gt $ll) { $ll = $f.Last.Ticks }
+        }
+        if ($total -gt 0) {
+            if ($tf -lt $lf) { $lf = $tf }
+            if ($tz -gt $ll) { $ll = $tz }
+        }
+        if ($ll -le 0 -or $lf -eq [long]::MaxValue) { continue }      # 時刻の分かるログがないタスクは対象外
+        $lf -= $lf % $minT
+        $ll -= $ll % $minT
+        $phk = [long]0; $phv = [long]0
+        foreach ($p in $hours.GetEnumerator()) { if ($p.Value -gt $phv -or ($p.Value -eq $phv -and $p.Key -lt $phk)) { $phk = $p.Key; $phv = $p.Value } }
+        $t.Basis = $basis; $t.Total = $total; $t.C4xx = $c4; $t.C5xx = $c5; $t.Health = $ch
+        $t.ReqFirst = $tf; $t.ReqLast = $tz; $t.PeakMin = $pk; $t.PeakMinCount = $pv; $t.PeakHour = $phk; $t.PeakHourCount = $phv
+        $t.Hours = $hours; $t.Err5Hours = $err5
+        $t.LifeFirst = $lf; $t.LifeLast = $ll; $t.LifeMinutes = [long](($ll - $lf) / $minT) + 1
+        $t.MatchTask = $null; $t.MatchMethod = ''; $t.MatchScore = [double]::NaN; $t.MatchConf = ''
+        $t.SeriesIdx = -1; $t.Color = $script:TaskOtherColor
+        $live.Add($t)
+        $gTotal += $total; $g4 += $c4; $g5 += $c5; $gh += $ch
+        $unparsed += $t.Unparsed; $noStatus += $t.NoStatus
+        if ($total -gt 0) {
+            if ($tf -lt $reqFirst) { $reqFirst = $tf }
+            if ($tz -gt $reqLast) { $reqLast = $tz }
+        }
+        foreach ($z in $t.Zones) { if (-not $zones.Contains($z)) { $zones.Add($z) } }
+    }
+    if ($gTotal -le 0 -or $live.Count -eq 0) { return $null }
+
+    $liveTasks = @($live.ToArray() | Sort-Object { $_.LifeFirst }, { $_.Key })
+    $n = $liveTasks.Length
+    $winF = [long]::MaxValue; $winL = [long]0
+    foreach ($t in $liveTasks) {
+        if ($t.LifeFirst -lt $winF) { $winF = $t.LifeFirst }
+        if ($t.LifeLast -gt $winL) { $winL = $t.LifeLast }
+    }
+    $winMin = [long](($winL - $winF) / $minT) + 1
+
+    # 表示名 (tracelog は IP アドレス、access_log は ECS タスクID の先頭 8 文字)
+    $usedLabels = @{}
+    foreach ($t in $liveTasks) {
+        if ($t.Src -eq 'TRACE' -and $t.TaskId.Length -eq 0 -and $t.Ip.Length -gt 0) { $label = $t.Ip } else { $label = Get-TaskShortId $t.Key }
+        if ($usedLabels.ContainsKey($label)) { $label = $t.Key }
+        $usedLabels[$label] = 1
+        $t.Label = $label
+    }
+
+    # 均等に分散した場合の件数: 各分の全タスクの合計を、その分に稼働していたタスクで均等に分けた件数の合計
+    # (タスクの入れ替わりと、時間帯による負荷の増減を考慮する。平均との比 = リクエスト数 ÷ 均等に分散した場合の件数)
+    foreach ($t in $liveTasks) { $t.Even = 0.0 }
+    $alive = New-Object 'object[]' $n
+    foreach ($p in $totalMin.GetEnumerator()) {
+        $mk = $p.Key
+        $na = 0
+        for ($i = 0; $i -lt $n; $i++) {
+            $t = $liveTasks[$i]
+            if ($t.LifeFirst -le $mk -and $t.LifeLast -ge $mk) { $alive[$na] = $t; $na++ }
+        }
+        if ($na -eq 0) { continue }
+        $part = $p.Value / [double]$na
+        for ($i = 0; $i -lt $na; $i++) { $x = $alive[$i]; $x.Even = $x.Even + $part }
+    }
+    $meanCount = $gTotal / [double]$n
+    $el = New-Object System.Collections.Generic.List[object]
+    $topTask = $null
+    foreach ($t in $liveTasks) {
+        $t.Share = $t.Total * 100.0 / $gTotal
+        $t.Ratio = [double]::NaN
+        if ($t.Even -gt 0) { $t.Ratio = $t.Total / $t.Even }
+        $t.Rate = $t.Total / [double]$t.LifeMinutes
+        $t.Short = ($winMin -gt 10 -and $t.LifeMinutes -lt $script:TaskShortLife * $winMin)
+        $t.Eligible = ($t.Even -gt 0 -and ($winMin -le 10 -or $t.Even -ge $script:TaskEligibleLife * $meanCount))
+        if ($t.Eligible) { $el.Add($t) }
+        if ($null -eq $topTask -or $t.Total -gt $topTask.Total) { $topTask = $t }
+    }
+    # 最大・最小の割合は、期間のほぼすべてで稼働していたタスクで比べる (途中で入れ替わったタスクは割合が小さくなるため)
+    $full = @($liveTasks | Where-Object { -not $_.Short })
+    if ($full.Length -eq 0) { $full = $liveTasks }
+    $maxShare = [double]::NaN; $minShare = [double]::NaN
+    foreach ($t in $full) {
+        if ([double]::IsNaN($maxShare) -or $t.Share -gt $maxShare) { $maxShare = $t.Share }
+        if ([double]::IsNaN($minShare) -or $t.Share -lt $minShare) { $minShare = $t.Share }
+    }
+    $ratioMax = [double]::NaN; $ratioMin = [double]::NaN; $maxTask = $null; $minTask = $null; $cv = [double]::NaN
+    if ($el.Count -gt 0) {
+        $sum = 0.0
+        foreach ($t in $el) {
+            $sum += $t.Ratio
+            if ($null -eq $maxTask -or $t.Ratio -gt $ratioMax) { $ratioMax = $t.Ratio; $maxTask = $t }
+            if ($null -eq $minTask -or $t.Ratio -lt $ratioMin) { $ratioMin = $t.Ratio; $minTask = $t }
+        }
+        $mean = $sum / $el.Count
+        $var = 0.0
+        foreach ($t in $el) { $var += ($t.Ratio - $mean) * ($t.Ratio - $mean) }
+        if ($el.Count -gt 1 -and $mean -gt 0) { $cv = [Math]::Sqrt($var / $el.Count) / $mean * 100 }
+    }
+
+    # 同時に稼働していたタスク数の最大
+    $starts = New-Object long[] $n
+    $ends = New-Object long[] $n
+    for ($i = 0; $i -lt $n; $i++) { $starts[$i] = $liveTasks[$i].LifeFirst; $ends[$i] = $liveTasks[$i].LifeLast + $minT }
+    [Array]::Sort($starts)
+    [Array]::Sort($ends)
+    $i = 0; $j = 0; $act = 0; $maxAct = 0
+    while ($i -lt $n) {
+        if ($starts[$i] -lt $ends[$j]) {
+            $act++
+            if ($act -gt $maxAct) { $maxAct = $act }
+            $i++
+        }
+        else { $act--; $j++ }
+    }
+
+    # ピーク 1 分 (全タスクの合計の多い順に 3 つ。前後 30 分以内は同じピークとみなす) と、ピーク 1 時間
+    $peaks = New-Object System.Collections.Generic.List[object]
+    $sep = 30 * $minT
+    for ($round = 0; $round -lt 3; $round++) {
+        $bk = [long]0; $bv = [long]0
+        foreach ($p in $totalMin.GetEnumerator()) {
+            if ($p.Value -lt $bv -or ($p.Value -eq $bv -and $p.Key -gt $bk)) { continue }
+            $near = $false
+            foreach ($q in $peaks) { if ([Math]::Abs($p.Key - $q.Ticks) -lt $sep) { $near = $true; break } }
+            if (-not $near) { $bk = $p.Key; $bv = $p.Value }
+        }
+        if ($bv -le 0) { break }
+        $peaks.Add((Get-TaskPeakInfo $liveTasks $bk $minT))
+    }
+    $hk = [long]0; $hv = [long]0
+    foreach ($p in $totalHour.GetEnumerator()) { if ($p.Value -gt $hv -or ($p.Value -eq $hv -and $p.Key -lt $hk)) { $hk = $p.Key; $hv = $p.Value } }
+    $peakHour = Get-TaskPeakInfo $liveTasks $hk $hourT
+
+    $g = @{
+        Src = $src; Container = $Tasks[0].Container; Service = $Tasks[0].Service
+        SrcLabel = $script:TaskSrcLabels[$src]; SrcShort = $script:TaskSrcShort[$src]
+        Label = ('{0} / {1} ／ {2}' -f $Tasks[0].Container, $Tasks[0].Service, $script:TaskSrcShort[$src])
+        Tasks = $liveTasks; N = $n; Basis = $basis; BasisText = $basisText
+        Total = $gTotal; C4xx = $g4; C5xx = $g5; Health = $gh; Unparsed = $unparsed; NoStatus = $noStatus
+        ReqFirst = $reqFirst; ReqLast = $reqLast; WinFirst = $winF; WinLast = $winL; WinMinutes = $winMin
+        Concurrent = $maxAct; EligibleCount = $el.Count; MeanCount = $meanCount
+        RatioMax = $ratioMax; RatioMin = $ratioMin; RatioMaxTask = $maxTask; RatioMinTask = $minTask; Cv = $cv
+        MaxShare = $maxShare; MinShare = $minShare; EvenShare = (100.0 / [Math]::Max(1, $maxAct)); TopTask = $topTask
+        Peaks = $peaks.ToArray(); Peak = $peaks[0]; PeakHour = $peakHour
+        Zone = ''; ZoneOffset = $null; Pair = $null; Findings = ''; Judge = ''; JudgeLevel = 0
+        Shown = @(); Others = @(); TotalMin = $totalMin
+    }
+    if ($zones.Count -eq 1) { $g.Zone = $zones[0]; $g.ZoneOffset = Get-TaskZoneOffset $zones[0] }
+    elseif ($zones.Count -gt 1) { $g.Zone = ($zones.ToArray() -join ' / ') }
+    $jr = Get-TaskJudge $g
+    $g.Judge = $jr[0]; $g.JudgeLevel = [int]$jr[1]
+    foreach ($t in $liveTasks) {
+        $jt = Get-TaskJudgeTask $t $g
+        $t.Judge = $jt[0]; $t.JudgeLevel = [int]$jt[1]
+    }
+    return $g
+}
+
+function Set-TaskSeries {
+    # グラフの系列 (色) の割り当て。表示順に 0 から割り当て、タスクが $TaskMaxSeries を超える場合は、件数の多い ($TaskMaxSeries - 1) タスク
+    # 以外を「その他」(-1) にまとめる。tracelog のタスクは、対応付けた access_log のタスクと同じ系列 (色) にする
+    param($G)
+    $max = $script:TaskMaxSeries
+    $tasks = $G.Tasks
+    $shown = $tasks
+    if ($tasks.Length -gt $max) {
+        $top = @($tasks | Sort-Object { $_.Total } -Descending | Select-Object -First ($max - 1))
+        $shown = @($tasks | Where-Object { $top -contains $_ })
+    }
+    foreach ($t in $tasks) { $t.SeriesIdx = -1; $t.Color = $script:TaskOtherColor }
+    $usedIdx = New-Object bool[] $max
+    if ($G.Src -eq 'TRACE') {
+        foreach ($t in $shown) {
+            $a = $t.MatchTask
+            if ($null -ne $a -and $a.SeriesIdx -ge 0 -and -not $usedIdx[$a.SeriesIdx]) { $t.SeriesIdx = $a.SeriesIdx; $usedIdx[$a.SeriesIdx] = $true }
+        }
+    }
+    $k = 0
+    foreach ($t in $shown) {
+        if ($t.SeriesIdx -ge 0) { continue }
+        while ($k -lt $max -and $usedIdx[$k]) { $k++ }
+        if ($k -ge $max) { break }
+        $t.SeriesIdx = $k
+        $usedIdx[$k] = $true
+    }
+    foreach ($t in $tasks) { if ($t.SeriesIdx -ge 0) { $t.Color = $script:TaskPalette[$t.SeriesIdx] } }
+    $G.Shown = @($tasks | Where-Object { $_.SeriesIdx -ge 0 } | Sort-Object { $_.SeriesIdx })
+    $G.Others = @($tasks | Where-Object { $_.SeriesIdx -lt 0 })
+}
+
+function Get-TaskVectors {
+    # タスクごとの、W1 ～ W2 の区間 (Bt ごと。M 区間) のリクエスト数
+    param([object[]]$Tasks, [long]$W1, [long]$W2, [long]$Bt, [int]$M)
+    $vecs = New-Object 'object[]' $Tasks.Length
+    for ($i = 0; $i -lt $Tasks.Length; $i++) {
+        $t = $Tasks[$i]
+        $v = New-Object double[] $M
+        $b = $t.Basis
+        foreach ($p in $t.Min.GetEnumerator()) {
+            $mk = $p.Key
+            if ($mk -lt $W1 -or $mk -gt $W2) { continue }
+            $off = $mk - $W1
+            $v[[int](($off - ($off % $Bt)) / $Bt)] += $p.Value[$b]
+        }
+        $vecs[$i] = $v
+    }
+    return , $vecs
+}
+
+function Get-TaskResiduals {
+    # 相関係数を求めるための、長さ 1 に正規化したベクトル (すべて 0 の場合は $null)
+    #   Resid: サービス全体の増減を除く (各タスクの値 - 全タスクの合計 × そのタスクの割合)。そうでない場合は平均を引く
+    param([object[]]$Vecs, [int]$M, [bool]$Resid)
+    $tot = New-Object double[] $M
+    foreach ($v in $Vecs) { for ($k = 0; $k -lt $M; $k++) { $tot[$k] += $v[$k] } }
+    $sumTot = 0.0
+    for ($k = 0; $k -lt $M; $k++) { $sumTot += $tot[$k] }
+    $res = New-Object 'object[]' $Vecs.Length
+    for ($i = 0; $i -lt $Vecs.Length; $i++) {
+        $v = $Vecs[$i]
+        $s = 0.0
+        for ($k = 0; $k -lt $M; $k++) { $s += $v[$k] }
+        $e = New-Object double[] $M
+        if ($Resid) {
+            $share = 0.0
+            if ($sumTot -gt 0) { $share = $s / $sumTot }
+            for ($k = 0; $k -lt $M; $k++) { $e[$k] = $v[$k] - $share * $tot[$k] }
+        }
+        else {
+            $mean = $s / $M
+            for ($k = 0; $k -lt $M; $k++) { $e[$k] = $v[$k] - $mean }
+        }
+        $norm = 0.0
+        for ($k = 0; $k -lt $M; $k++) { $norm += $e[$k] * $e[$k] }
+        if ($norm -le 1e-12) { $res[$i] = $null; continue }
+        $norm = [Math]::Sqrt($norm)
+        for ($k = 0; $k -lt $M; $k++) { $e[$k] = $e[$k] / $norm }
+        $res[$i] = $e
+    }
+    return , $res
+}
+
+function Set-TaskMatch {
+    # tracelog のタスク (T) と access_log のタスク (A) を対応付ける
+    param($T, $A, [string]$Method, [double]$Score, [string]$Conf)
+    $T.MatchTask = $A; $T.MatchMethod = $Method; $T.MatchScore = $Score; $T.MatchConf = $Conf
+    $A.MatchTask = $T; $A.MatchMethod = $Method; $A.MatchScore = $Score; $A.MatchConf = $Conf
+}
+
+function Resolve-TaskIpMap {
+    # tracelog の IP アドレス (タスク) と、同じコンテナ・サービスの access_log の ECS タスクID を対応付ける
+    #   1. access_log の行のほぼすべて ($TaskIpCoverage 以上) に tracelog の IP アドレスが出現する (アクセスログの書式に %A (ローカル IP) を含む場合など)
+    #   2. tracelog・access_log ともタスクが 1 つ (期間が重なる場合)
+    #   3. 分ごとのリクエスト数の時系列の一致度: サービス全体の増減 (各タスクの割合で按分した値) を除いた残差の相関係数が大きい順に対応付ける
+    #      (同じタスクに届いたリクエストは両方のログに出力されるため、偶然のばらつきまで一致する)
+    param($TraceGroup, $AccessGroup)
+    $tt = $TraceGroup.Tasks; $at = $AccessGroup.Tasks
+    $nT = $tt.Length; $nA = $at.Length
+    $usedT = New-Object bool[] $nT
+    $usedA = New-Object bool[] $nA
+    # (mid/<ECSタスクID>/ 配下の tracelog は、同じ ECS タスクID の access_log と対応する)
+    for ($i = 0; $i -lt $nT; $i++) {
+        if ($tt[$i].TaskId.Length -eq 0) { continue }
+        for ($j = 0; $j -lt $nA; $j++) {
+            if ($usedA[$j] -or $at[$j].Key -ne $tt[$i].TaskId) { continue }
+            Set-TaskMatch $tt[$i] $at[$j] '同じ ECS タスクID のフォルダー' 1.0 '高'
+            $usedT[$i] = $true
+            $usedA[$j] = $true
+            break
+        }
+    }
+    for ($j = 0; $j -lt $nA; $j++) {
+        $a = $at[$j]
+        if ($usedA[$j] -or $a.Sampled -le 0) { continue }
+        $best = -1; $bestCov = 0.0
+        for ($i = 0; $i -lt $nT; $i++) {
+            if ($usedT[$i] -or $tt[$i].Ip.Length -eq 0) { continue }
+            $c = 0
+            if ($a.IpCounts.TryGetValue($tt[$i].Ip, [ref]$c)) {
+                $cov = $c / [double]$a.Sampled
+                if ($cov -ge $script:TaskIpCoverage -and $cov -gt $bestCov) { $best = $i; $bestCov = $cov }
+            }
+        }
+        if ($best -ge 0) {
+            Set-TaskMatch $tt[$best] $a ('access_log の行に記録された IP アドレス ({0:N0}% の行に出現)' -f [Math]::Min(100.0, $bestCov * 100)) $bestCov '高'
+            $usedT[$best] = $true
+            $usedA[$j] = $true
+        }
+    }
+    if ($nT -eq 1 -and $nA -eq 1) {
+        if (-not $usedT[0] -and $tt[0].LifeFirst -le $at[0].LifeLast -and $at[0].LifeFirst -le $tt[0].LifeLast) {
+            Set-TaskMatch $tt[0] $at[0] '1 対 1 (tracelog・access_log ともタスクが 1 つ)' 1.0 '高'
+        }
+        return
+    }
+    $remT = @(for ($i = 0; $i -lt $nT; $i++) { if (-not $usedT[$i]) { $i } })
+    $remA = @(for ($j = 0; $j -lt $nA; $j++) { if (-not $usedA[$j]) { $j } })
+    if ($remT.Length -eq 0 -or $remA.Length -eq 0) { return }
+    $minT = $script:MinuteTicks
+    $w1 = [Math]::Max($TraceGroup.ReqFirst, $AccessGroup.ReqFirst)
+    $w2 = [Math]::Min($TraceGroup.ReqLast, $AccessGroup.ReqLast)
+    if ($w2 -lt $w1) { return }
+    $minutes = [long](($w2 - $w1) / $minT) + 1
+    if ($minutes -lt 10) { return }
+    # 区間数は最大 4,320 (3 日分の 1 分ごと) に抑える
+    $bt = [long][Math]::Max(1, [Math]::Ceiling($minutes / 4320.0)) * $minT
+    $m = [int](((($w2 - $w1) - (($w2 - $w1) % $bt)) / $bt)) + 1
+    $resid = ($nT -ge 2 -and $nA -ge 2)
+    $eT = Get-TaskResiduals (Get-TaskVectors $tt $w1 $w2 $bt $m) $m $resid
+    $eA = Get-TaskResiduals (Get-TaskVectors $at $w1 $w2 $bt $m) $m $resid
+    $sc = New-Object 'object[]' $nT
+    for ($i = 0; $i -lt $nT; $i++) {
+        $row = New-Object double[] $nA
+        for ($j = 0; $j -lt $nA; $j++) {
+            $row[$j] = [double]::NaN
+            $x = $eT[$i]; $y = $eA[$j]
+            if ($null -eq $x -or $null -eq $y) { continue }
+            $s = 0.0
+            for ($k = 0; $k -lt $m; $k++) { $s += $x[$k] * $y[$k] }
+            $row[$j] = $s
+        }
+        $sc[$i] = $row
+    }
+    $pairs = New-Object System.Collections.Generic.List[object]
+    foreach ($i in $remT) {
+        foreach ($j in $remA) {
+            $v = $sc[$i][$j]
+            if (-not [double]::IsNaN($v) -and $v -ge $script:TaskMatchMin) { $pairs.Add(@($v, $i, $j)) }
+        }
+    }
+    foreach ($p in @($pairs.ToArray() | Sort-Object { $_[0] } -Descending)) {
+        $v = [double]$p[0]; $i = [int]$p[1]; $j = [int]$p[2]
+        if ($usedT[$i] -or $usedA[$j]) { continue }
+        # 次点 (同じ IP の他のタスクID・同じタスクID の他の IP の最大値) との差で信頼度を決める
+        $second = -1.0
+        for ($q = 0; $q -lt $nA; $q++) { if ($q -ne $j -and -not [double]::IsNaN($sc[$i][$q]) -and $sc[$i][$q] -gt $second) { $second = $sc[$i][$q] } }
+        for ($q = 0; $q -lt $nT; $q++) { if ($q -ne $i -and -not [double]::IsNaN($sc[$q][$j]) -and $sc[$q][$j] -gt $second) { $second = $sc[$q][$j] } }
+        $margin = $v - $second
+        $conf = '低'
+        if ($v -ge 0.7 -and $margin -ge 0.2) { $conf = '高' }
+        elseif ($v -ge 0.5 -and $margin -ge 0.1) { $conf = '中' }
+        Set-TaskMatch $tt[$i] $at[$j] ('分ごとのリクエスト数の時系列の一致 (相関係数 {0:N2})' -f $v) $v $conf
+        $usedT[$i] = $true
+        $usedA[$j] = $true
+    }
+}
+
+function Get-TaskFindingText {
+    # 所見 (状況の説明)
+    param($G)
+    $lines = New-Object System.Collections.Generic.List[string]
+    $p = $G.Peak
+    $ph = $G.PeakHour
+    # 分散の状況
+    if ($G.N -le 1) {
+        $lines.Add(('ログ上のタスクは 1 つ ({0}) のみで、リクエスト {1:N0} 件はすべてこのタスクが処理しています (分散されていません)。' -f $G.Tasks[0].Label, $G.Total))
+    }
+    elseif ($G.EligibleCount -le 1) {
+        $lines.Add(('{0} タスクのログがありますが、期間の重なるタスクが 1 つのため、偏りは判定できません。' -f $G.N))
+    }
+    else {
+        $s = ('{0} タスク (同時に稼働していたタスクは最大 {1}) でリクエスト {2:N0} 件を処理しています。均等に分散した場合 (各時刻に稼働していたタスクで均等に分けた場合) の件数に対して、最も多いタスクが {3:N2} 倍、最も少ないタスクが {4:N2} 倍 (変動係数 {5:N1}%) で、' -f $G.N, $G.Concurrent, $G.Total, $G.RatioMax, $G.RatioMin, $G.Cv)
+        if ($G.JudgeLevel -eq 0) { $s += '各タスクにほぼ均等に分散しています。' }
+        else {
+            $deg = 'やや'
+            if ($G.JudgeLevel -ge 2) { $deg = '' }
+            $s += ('タスク間に{0}偏りがあります (最も多い {1} ／ 最も少ない {2})。' -f $deg, $G.RatioMaxTask.Label, $G.RatioMinTask.Label)
+        }
+        if ($G.MeanCount -lt $script:TaskMinMeanCount) { $s += 'ただし、1 タスクあたりの件数が少ないため、偶然のばらつきを含む参考値です。' }
+        $lines.Add($s)
+        if ($G.JudgeLevel -ge 1 -and $G.MeanCount -ge $script:TaskMinMeanCount) {
+            $lines.Add('偏りの原因として、ALB のターゲットグループのヘルスチェック・登録状態 (登録の遅れ・draining)、スティッキーセッション (維持時間)、クライアントの接続の再利用 (Keep-Alive による同じタスクへの集中) が考えられます。')
+        }
+    }
+    # 1 タスクに集中した場合と分散後
+    $s = ('1 タスクに集中した場合、ピーク時 ({0}) は 1 タスクで {1:N0} 件/分 (毎秒 {2:N1} 件) を処理する必要があります。' -f (Get-TaskTimeText $p.Ticks), $p.Total, ($p.Total / 60.0))
+    if ($G.N -gt 1 -and $p.Max -gt 0 -and $null -ne $p.MaxTask) {
+        $s += ('{0} タスクへの分散により、同時刻の負荷は 1 タスクあたり平均 {1:N1} 件/分、最大 {2:N0} 件/分 ({3}) となり、集中した場合の {4:N1}% ({5:N1} 分の 1) に抑えられています。' -f $p.Active, $p.Avg, $p.Max, $p.MaxTask.Label, ($p.Max * 100.0 / $p.Total), ($p.Total / [double]$p.Max))
+    }
+    $lines.Add($s)
+    if ($ph.Total -gt 0) {
+        $s = ('ピーク 1 時間 ({0} 台) は全タスクの合計 {1:N0} 件 (1 タスクに集中した場合の 1 時間の件数) ' -f (Get-TaskTimeText $ph.Ticks 'yyyy/MM/dd HH:00'), $ph.Total)
+        if ($G.N -gt 1 -and $ph.Max -gt 0 -and $ph.Avg -gt 0 -and $null -ne $ph.MaxTask) {
+            $s += ('で、最も多いタスクは {0:N0} 件 ({1}: 同じ時間帯の 1 タスク平均の {2:N2} 倍) です。' -f $ph.Max, $ph.MaxTask.Label, ($ph.Max / $ph.Avg))
+        }
+        else { $s += 'です。' }
+        $lines.Add($s)
+    }
+    # リクエストがないタスク・ログの期間が短いタスク
+    $zero = @($G.Tasks | Where-Object { $_.Total -eq 0 } | ForEach-Object { $_.Label })
+    if ($zero.Length -gt 0) {
+        $lines.Add(('リクエストが記録されていないタスクがあります ({0})。タスクの状態と、ALB のターゲットグループへの登録状態・ヘルスチェックの結果を確認してください。' -f ($zero -join '、')))
+    }
+    $short = @($G.Tasks | Where-Object { $_.Short } | ForEach-Object { '{0}: {1} ～ {2}' -f $_.Label, (Get-TaskTimeText $_.LifeFirst 'MM/dd HH:mm'), (Get-TaskTimeText $_.LifeLast 'MM/dd HH:mm') })
+    if ($short.Length -gt 0) {
+        $lines.Add(('ログの期間が短いタスクがあります ({0})。期間の途中でタスクが起動・停止した (デプロイ・ヘルスチェックの失敗・スケーリングによる入れ替わり) か、ログの一部がない可能性があります。ECS のサービスのイベントと、停止したタスクの停止理由を確認してください。' -f ($short -join '、')))
+    }
+    # access_log: 5xx・ヘルスチェック
+    if ($G.Src -eq 'ACCESS') {
+        if ($G.C5xx -gt 0) {
+            $top = $null
+            foreach ($t in $G.Tasks) { if ($null -eq $top -or $t.C5xx -gt $top.C5xx) { $top = $t } }
+            $pct = $top.C5xx * 100.0 / $G.C5xx
+            if ($G.N -gt 1 -and $G.C5xx -ge 10 -and $pct -ge 50) {
+                $lines.Add(('5xx 応答 {0:N0} 件 (リクエストの {1:N2}%) のうち {2:N0}% がタスク {3} に集中しています。このタスクのエラー (MW_エラー一覧の同じ ECS タスクID) と、同時刻の CPU・メモリを確認してください。' -f $G.C5xx, ($G.C5xx * 100.0 / $G.Total), $pct, $top.Label))
+            }
+            else { $lines.Add(('5xx 応答は {0:N0} 件 (リクエストの {1:N2}%) です。' -f $G.C5xx, ($G.C5xx * 100.0 / $G.Total))) }
+        }
+        if ($G.Health -gt 0) { $lines.Add(('ELB のヘルスチェック ({0} を含む行) の {1:N0} 件は、リクエスト数に含めていません。' -f $script:TaskHealthWord, $G.Health)) }
+    }
+    # tracelog: 計数の基準・access_log との比較・ECS タスクID との対応
+    if ($G.Src -eq 'TRACE') {
+        $lines.Add(('tracelog のリクエスト数は「{0}」で数えています。' -f $G.BasisText))
+        if ($null -ne $G.Pair) {
+            $lines.Add(('同じサービスの access_log のリクエスト数に対する比率は {0:N2} です (access_log には、tracelog に出力されないリクエスト (静的ファイル・認証の対象外の URL など) も含まれます)。' -f ($G.Total / [double]$G.Pair.Total)))
+            $mapped = @($G.Tasks | Where-Object { $null -ne $_.MatchTask }).Length
+            $lines.Add(('IP アドレスと ECS タスクID の対応: {0} タスクのうち {1} タスクを対応付けました (方法・信頼度は「{2}」シートを参照。ECS コンソールのタスクの詳細 (プライベート IP) で確認してください)。' -f $G.N, $mapped, $script:TaskSheetEcs))
+        }
+        else {
+            $lines.Add('同じサービスの access_log がないため、IP アドレスに対応する ECS タスクID は特定できません。ECS コンソールのタスクの詳細 (ネットワークのプライベート IP) で確認してください。')
+        }
+    }
+    return [string]::Join("`n", $lines.ToArray())
+}
+
+function Get-TaskGroups {
+    # 集計元・コンテナ・サービスごとのタスクの集計 (表示順: コンテナ → サービス → access_log → tracelog)。
+    # 同じサービスの tracelog の IP アドレスと access_log の ECS タスクID の対応付け・グラフの系列 (色)・所見も求める
+    $byKey = @{}
+    $keys = New-Object System.Collections.Generic.List[string]
+    foreach ($tl in $script:TaskLoads.Values) {
+        $gk = $tl.Src + '|' + $tl.Container + '|' + $tl.Service
+        if (-not $byKey.ContainsKey($gk)) { $byKey[$gk] = New-Object System.Collections.Generic.List[object]; $keys.Add($gk) }
+        $byKey[$gk].Add($tl)
+    }
+    $list = New-Object System.Collections.Generic.List[object]
+    foreach ($gk in $keys) {
+        $g = New-TaskGroup $byKey[$gk].ToArray()
+        if ($null -ne $g) { $list.Add($g) }
+    }
+    $groups = @($list.ToArray() | Sort-Object @{ Expression = { [Array]::IndexOf($script:KnownContainers, $_.Container) } }, @{ Expression = { $_.Service } }, @{ Expression = { if ($_.Src -eq 'ACCESS') { 0 } else { 1 } } })
+    foreach ($ag in $groups) { if ($ag.Src -eq 'ACCESS') { Set-TaskSeries $ag } }
+    foreach ($tg in $groups) {
+        if ($tg.Src -ne 'TRACE') { continue }
+        foreach ($ag in $groups) {
+            if ($ag.Src -ne 'ACCESS' -or $ag.Container -ne $tg.Container -or $ag.Service -ne $tg.Service) { continue }
+            $tg.Pair = $ag
+            $ag.Pair = $tg
+            if ($null -eq $tg.ZoneOffset) { $tg.Zone = $ag.Zone; $tg.ZoneOffset = $ag.ZoneOffset }
+            Resolve-TaskIpMap $tg $ag
+            # tracelog のタスクを、対応付けた access_log のタスクの表示順に並べる (対応しないタスクは後ろ)
+            $ordered = New-Object System.Collections.Generic.List[object]
+            foreach ($a in $ag.Tasks) { if ($null -ne $a.MatchTask) { $ordered.Add($a.MatchTask) } }
+            foreach ($t in $tg.Tasks) { if ($null -eq $t.MatchTask) { $ordered.Add($t) } }
+            $tg.Tasks = $ordered.ToArray()
+        }
+        Set-TaskSeries $tg
+    }
+    foreach ($g in $groups) { $g.Findings = Get-TaskFindingText $g }
+    return , $groups
+}
+
+function Get-TaskBuckets {
+    # 時系列 (Unit ごと): 系列 (Shown のタスク + Others をまとめた「その他」) ごとの件数・全タスクの合計・最大のタスク・稼働タスク数・1 タスク平均
+    #   Align: 最初の区間の開始時刻をそろえる単位 (グラフの項目軸のラベルをきりのよい時刻にするため。0 は Unit)
+    #   値は double の配列で、タスクが稼働していない区間 (ログの期間外) は NaN (グラフでは線を描かず、表では空欄にする)
+    param($G, [long]$Unit, [object[]]$Shown, [object[]]$Others, [long]$Align = 0)
+    if ($Align -le 0) { $Align = $Unit }
+    $first = $G.WinFirst - ($G.WinFirst % $Align)
+    $last = $G.WinLast - ($G.WinLast % $Unit)
+    $count = [int](($last - $first) / $Unit) + 1
+    $nS = $Shown.Length
+    $cols = $nS
+    if ($Others.Length -gt 0) { $cols++ }
+    $data = New-Object 'object[]' $cols
+    $alive = New-Object 'object[]' $cols
+    for ($c = 0; $c -lt $cols; $c++) { $data[$c] = New-Object double[] $count; $alive[$c] = New-Object bool[] $count }
+    $sum = New-Object long[] $count
+    $top = New-Object long[] $count
+    $maxTask = New-Object 'object[]' $count
+    $active = New-Object int[] $count
+    $all = New-Object System.Collections.Generic.List[object]
+    foreach ($t in $Shown) { $all.Add($t) }
+    foreach ($t in $Others) { $all.Add($t) }
+    for ($i = 0; $i -lt $all.Count; $i++) {
+        $t = $all[$i]
+        $col = [Math]::Min($i, $nS)
+        $out = $data[$col]
+        $live = $alive[$col]
+        $own = New-Object long[] $count
+        $b = $t.Basis
+        foreach ($p in $t.Min.GetEnumerator()) {
+            $v = $p.Value[$b]
+            if ($v -le 0) { continue }
+            $off = $p.Key - $first
+            $idx = [int](($off - ($off % $Unit)) / $Unit)
+            if ($idx -ge 0 -and $idx -lt $count) { $own[$idx] += $v }
+        }
+        $off = $t.LifeFirst - $first
+        $lb = [int](($off - ($off % $Unit)) / $Unit)
+        $off = $t.LifeLast - $first
+        $le = [int](($off - ($off % $Unit)) / $Unit)
+        for ($k = 0; $k -lt $count; $k++) {
+            $v = $own[$k]
+            if ($v -gt 0) {
+                $out[$k] += $v
+                $sum[$k] += $v
+                if ($v -gt $top[$k]) { $top[$k] = $v; $maxTask[$k] = $t }
+            }
+            if ($k -ge $lb -and $k -le $le) { $active[$k]++; $live[$k] = $true }
+        }
+    }
+    # 稼働していない区間は NaN にする (系列ごと / 全タスクの合計・最大・平均は、稼働しているタスクがない区間)
+    $total = New-Object double[] $count
+    $max = New-Object double[] $count
+    $avg = New-Object double[] $count
+    for ($k = 0; $k -lt $count; $k++) {
+        for ($c = 0; $c -lt $cols; $c++) { if (-not $alive[$c][$k]) { $data[$c][$k] = [double]::NaN } }
+        if ($active[$k] -gt 0) {
+            $total[$k] = $sum[$k]; $max[$k] = $top[$k]; $avg[$k] = $sum[$k] / [double]$active[$k]
+        }
+        else { $total[$k] = [double]::NaN; $max[$k] = [double]::NaN; $avg[$k] = [double]::NaN }
+    }
+    return @{ First = $first; Unit = $Unit; Count = $count; Data = $data; Total = $total; Max = $max; MaxTask = $maxTask; Active = $active; Avg = $avg }
+}
+
+function Get-TaskTickInfo {
+    # 時系列グラフの項目軸: ラベルを表示する間隔 (区間の数) と、きりのよい時刻にそろえる単位 (Ticks)・ラベルの表示形式
+    param($G, [long]$Unit)
+    $minT = $script:MinuteTicks
+    $unitMin = [long]($Unit / $minT)
+    $spanMin = [long](($G.WinLast - $G.WinFirst) / $minT) + $unitMin
+    $label = $unitMin
+    foreach ($cand in @(5, 10, 15, 30, 60, 120, 180, 360, 720, 1440, 2880, 10080)) {
+        if ($cand -lt $unitMin -or ($cand % $unitMin) -ne 0) { continue }
+        $label = $cand
+        if (($spanMin / [double]$cand) -le 14) { break }
+    }
+    $fmt = 'm/d h:mm'
+    if ($unitMin -ge 1440) { $fmt = 'yyyy/m/d' }
+    elseif ((New-Object datetime($G.WinFirst)).Date -eq (New-Object datetime($G.WinLast)).Date) { $fmt = 'h:mm' }
+    return @{ Skip = [int]($label / $unitMin); Align = $label * $minT; Format = $fmt }
+}
+
+function Get-TaskLayout {
+    # タスク負荷データシートの配置 (グラフが参照する行・列) と時系列 (Unit ごと)
+    #   1 ～ 3 行目: タイトル・注記 / 4 行目～: 全サービスの比較 / その下: サービス (集計元) ごとの時系列の表 (見出し + 区間ごとの行)
+    param([object[]]$Groups, [long]$Unit)
+    $ovFirst = 6
+    $lay = @{ Overview = @{ First = $ovFirst; Last = $ovFirst + $Groups.Length - 1 }; Groups = (New-Object System.Collections.Generic.List[object]) }
+    $r = $ovFirst + $Groups.Length + 2
+    foreach ($g in $Groups) {
+        $tick = Get-TaskTickInfo $g $Unit
+        $bk = Get-TaskBuckets $g $Unit $g.Shown $g.Others $tick.Align
+        $names = New-Object System.Collections.Generic.List[string]
+        foreach ($t in $g.Shown) { $names.Add($t.Label) }
+        if ($g.Others.Length -gt 0) { $names.Add(('その他 ({0} タスク)' -f $g.Others.Length)) }
+        $nS = $names.Count
+        $lay.Groups.Add(@{
+                Section = $r; Header = $r + 1; First = $r + 2; Last = $r + 1 + $bk.Count
+                SeriesCount = $nS; ShownCount = $g.Shown.Length; SeriesNames = $names.ToArray()
+                TotalCol = 1 + $nS; MaxCol = 2 + $nS; AvgCol = 3 + $nS; ActiveCol = 4 + $nS; MaxNameCol = 5 + $nS
+                Bk = $bk; Tick = $tick
+            })
+        $r = $r + 2 + $bk.Count + 2
+    }
+    return $lay
+}
+
+function Get-TaskIdText {
+    # タスクの ECS タスクID (tracelog は対応付けたタスクID。特定できない場合は「(未特定)」)
+    param($T)
+    if ($T.TaskId.Length -gt 0) { return $T.TaskId }
+    if ($null -ne $T.MatchTask) { return $T.MatchTask.Key }
+    return '(未特定)'
+}
+
+function Get-TaskIpText {
+    # タスクの IP アドレス (access_log は対応付けた tracelog の IP アドレス)
+    param($T)
+    if ($T.Src -eq 'TRACE') { return $T.Ip }
+    if ($null -ne $T.MatchTask) { return $T.MatchTask.Ip }
+    return ''
+}
+
+function Get-TaskPrimaryGroups {
+    # コンテナ・サービスごとの代表の集計 (access_log があれば access_log、なければ tracelog)
+    param([object[]]$Groups)
+    $list = New-Object System.Collections.Generic.List[object]
+    foreach ($g in $Groups) {
+        if ($g.Src -eq 'TRACE' -and $null -ne $g.Pair) { continue }
+        $list.Add($g)
+    }
+    return , $list.ToArray()
+}
+
+#endregion
+
+#region ---------- タスク負荷分散 (Excel 出力) ----------
+
+function Write-TaskSection {
+    # セクションの見出しの行
+    param($Sheet, [int]$Row, [string]$Text, [int]$Cols)
+    $v = New-Object object[] $Cols
+    $s = New-Object int[] $Cols
+    for ($i = 0; $i -lt $Cols; $i++) { $s[$i] = $script:S_SECTION }
+    $v[0] = $Text
+    Write-XlsxRow $Sheet $Row $v $s 22
+}
+
+function Write-TaskTable {
+    # 見出し (Row 行目) と行 (Row + 1 行目以降) の表を出力し、最後の行の番号を返す
+    #   Columns: @{ H = 見出し; S = スタイル番号 } の配列
+    #   Rows   : 行の値 (列と同じ数の object[]) の並び。値が @{ V = 値; S = スタイル番号 } の場合は、そのセルのスタイルを変える
+    param($Sheet, [int]$Row, [object[]]$Columns, $Rows, [double]$HeaderHeight = 32)
+    $n = $Columns.Length
+    $hv = New-Object object[] $n
+    $hs = New-Object int[] $n
+    for ($i = 0; $i -lt $n; $i++) { $hv[$i] = $Columns[$i].H; $hs[$i] = $script:S_HEADER }
+    Write-XlsxRow $Sheet $Row $hv $hs $HeaderHeight
+    $r = $Row
+    foreach ($item in $Rows) {       # (変数名は大文字・小文字を区別しないため、$row は [int]$Row と同じ変数になる。別の名前にすること)
+        $r++
+        $vals = New-Object object[] $n
+        $sts = New-Object int[] $n
+        for ($i = 0; $i -lt $n; $i++) {
+            $v = $item[$i]
+            if ($v -is [hashtable] -and $v.ContainsKey('S')) { $vals[$i] = $v.V; $sts[$i] = [int]$v.S }
+            else { $vals[$i] = $v; $sts[$i] = [int]$Columns[$i].S }
+        }
+        Write-XlsxRow $Sheet $r $vals $sts
+    }
+    return $r
+}
+
+function Get-TaskTextHeight {
+    # 折り返して表示する文字列の行の高さの目安 (Width: 結合したセルの列幅の合計)
+    param([string]$Text, [double]$Width)
+    $lines = 0
+    foreach ($ln in $Text.Split("`n")) {
+        $units = 0.0
+        foreach ($ch in $ln.ToCharArray()) { if ([int]$ch -lt 0x80) { $units += 1.0 } else { $units += 1.7 } }
+        $lines += [Math]::Max(1, [int][Math]::Ceiling($units / ($Width * 0.98)))
+    }
+    return [Math]::Max(18.0, $lines * 14.5 + 5)
+}
+
+function Write-TaskSheets {
+    # タスク負荷分散のシート (タスク負荷分散 / タスク負荷グラフ / タスク負荷時間帯 / ECS突合せ)。グラフの描画は $script:TaskDrawing に設定する
+    param($Xlsx)
+    Write-TaskAnalysisSheet $Xlsx $script:taskGroups
+    Write-TaskChartSheet $Xlsx $script:taskGroups $script:taskLayout
+    Write-TaskHourlySheet $Xlsx $script:taskGroups
+    Write-TaskEcsSheet $Xlsx $script:taskGroups
+}
+
+function Write-TaskAnalysisSheet {
+    # タスク負荷分散: サービス別の負荷分散の状況 / 1 タスクに集中した場合と分散後の比較 / 所見
+    param($Xlsx, [object[]]$Groups)
+    $widths = [double[]]@(6, 14, 9, 13, 18, 14, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 17)
+    $nc = $widths.Length
+    $sheet = Open-XlsxSheet -Zip $Xlsx -Name $script:TaskSheetAnalysis -ColWidths $widths
+    $sheet.Def.TitleRow = 0
+    $merges = New-Object System.Collections.Generic.List[string]
+    Write-XlsxRow $sheet 1 @('タスク負荷分散 (ECS タスクごとのリクエスト数と、1 タスクに集中した場合の負荷)') @($script:S_TITLE) 27
+    Write-XlsxRow $sheet 2 @(('{0} ／ tracelog {1:N0} ファイル (ファイル名の IP アドレス = タスク) ／ access_log {2:N0} ファイル (mid/<ECSタスクID>/ = タスク)' -f $script:scopeNote, $script:taskTraceFiles.Length, $script:taskAccessFiles.Length)) @($script:S_NOTE)
+    $note3 = ('偏り = リクエスト数 ÷ 均等に分散した場合の件数 (各時刻の全タスクの合計を、その時刻に稼働していたタスクで均等に分けた件数) の最大 (最小) ({0:N2} 以上 / {1:N2} 以下: やや偏り、{2:N2} 以上 / {3:N2} 以下: 偏りあり) ／ 1 タスクに集中した場合 = 同時刻の全タスクの合計 ／ グラフは「{4}」、1 時間ごとの表は「{5}」、ECS メトリクスとの突き合わせは「{6}」シート' -f $script:TaskBalanceNote, (2 - $script:TaskBalanceNote), $script:TaskBalanceWarn, (2 - $script:TaskBalanceWarn), $script:TaskSheetChart, $script:TaskSheetHourly, $script:TaskSheetEcs)
+    Write-XlsxRow $sheet 3 @($note3) @($script:S_NOTE)
+
+    # ----- サービス別の負荷分散の状況 -----
+    $r = 5
+    Write-TaskSection $sheet $r '■ サービス別の負荷分散の状況' $nc
+    $r++
+    $cols = @(
+        @{ H = 'No'; S = $script:S_INT }, @{ H = '判定'; S = $script:S_JUDGE0 }, @{ H = 'コンテナ'; S = $script:S_CENTER }, @{ H = 'ECS サービス'; S = $script:S_TEXT },
+        @{ H = '集計元'; S = $script:S_WRAP }, @{ H = 'タスク数'; S = $script:S_INT }, @{ H = ('同時稼働' + "`n" + 'タスク数 (最大)'); S = $script:S_INT },
+        @{ H = ('リクエスト数' + "`n" + '(合計)'); S = $script:S_INT }, @{ H = ('1 タスク' + "`n" + '平均'); S = $script:S_DEC1 },
+        @{ H = ('最大の' + "`n" + '割合 (%)'); S = $script:S_DEC1 }, @{ H = ('最小の' + "`n" + '割合 (%)'); S = $script:S_DEC1 }, @{ H = ('均等時の' + "`n" + '割合 (%)'); S = $script:S_DEC1 },
+        @{ H = ('偏り' + "`n" + '(最大 ÷ 平均)'); S = $script:S_DEC2 }, @{ H = ('偏り' + "`n" + '(最小 ÷ 平均)'); S = $script:S_DEC2 }, @{ H = ('変動係数' + "`n" + '(%)'); S = $script:S_DEC1 },
+        @{ H = ('5xx' + "`n" + '(access_log)'); S = $script:S_INT }, @{ H = '期間'; S = $script:S_WRAP }
+    )
+    $rows = New-Object System.Collections.Generic.List[object]
+    $no = 0
+    foreach ($g in $Groups) {
+        $no++
+        $hiS = $script:S_DEC2
+        if ($g.RatioMax -ge $script:TaskBalanceNote) { $hiS = $script:S_DEC2_ALERT }
+        $loS = $script:S_DEC2
+        if ($g.RatioMin -le (2 - $script:TaskBalanceNote)) { $loS = $script:S_DEC2_ALERT }
+        $c5 = $null
+        if ($g.Src -eq 'ACCESS') { $c5 = $g.C5xx }
+        $rows.Add([object[]]@($no, @{ V = $g.Judge; S = $script:TaskJudgeStyles[$g.JudgeLevel] }, $g.Container, $g.Service, $g.SrcLabel, $g.N, $g.Concurrent, $g.Total, $g.MeanCount,
+                $g.MaxShare, $g.MinShare, $g.EvenShare, @{ V = (Get-TaskNum $g.RatioMax); S = $hiS }, @{ V = (Get-TaskNum $g.RatioMin); S = $loS }, (Get-TaskNum $g.Cv), $c5,
+                (Get-TaskPeriodText $g.WinFirst $g.WinLast)))
+    }
+    $r = Write-TaskTable $sheet $r $cols $rows
+
+    # ----- 1 タスクに集中した場合と分散後の比較 -----
+    $r += 2
+    Write-TaskSection $sheet $r '■ 1 タスクに集中した場合と、タスクに分散した場合の負荷の比較' $nc
+    $r++
+    $cols = @(
+        @{ H = 'No'; S = $script:S_INT }, @{ H = '指標'; S = $script:S_LABEL }, @{ H = 'コンテナ'; S = $script:S_CENTER }, @{ H = 'ECS サービス'; S = $script:S_TEXT },
+        @{ H = '集計元'; S = $script:S_WRAP }, @{ H = '時刻'; S = $script:S_WRAP },
+        @{ H = ('1 タスクに' + "`n" + '集中した場合' + "`n" + '(全タスクの合計)'); S = $script:S_INT_ALERT_B },
+        @{ H = ('毎秒換算' + "`n" + '(件/秒)'); S = $script:S_DEC1 },
+        @{ H = ('分散後:' + "`n" + '最大のタスク'); S = $script:S_INT },
+        @{ H = ('最大の' + "`n" + 'タスク'); S = $script:S_WRAP },
+        @{ H = ('分散後:' + "`n" + '1 タスク平均'); S = $script:S_DEC1 },
+        @{ H = ('稼働' + "`n" + 'タスク数'); S = $script:S_INT },
+        @{ H = ('最大のタスク' + "`n" + 'の負荷 (集中時' + "`n" + 'に対する %)'); S = $script:S_DEC1 },
+        @{ H = ('集中時は' + "`n" + '最大のタスク' + "`n" + 'の何倍か'); S = $script:S_DEC1 }
+    )
+    $rows = New-Object System.Collections.Generic.List[object]
+    $no = 0
+    foreach ($g in $Groups) {
+        $no++
+        $p = $g.Peak
+        $ph = $g.PeakHour
+        $specs = @(
+            @(('ピーク 1 分' + "`n" + '(件/分)'), (Get-TaskTimeText $p.Ticks 'MM/dd HH:mm'), $p.Total, ($p.Total / 60.0), $p.Max, $p.MaxTask, $p.Avg, $p.Active),
+            @(('ピーク 1 時間' + "`n" + '(件/時)'), (Get-TaskTimeText $ph.Ticks 'MM/dd HH:00'), $ph.Total, ($ph.Total / 3600.0), $ph.Max, $ph.MaxTask, $ph.Avg, $ph.Active),
+            @(('期間全体' + "`n" + '(件)'), (Get-TaskPeriodText $g.WinFirst $g.WinLast -Short), $g.Total, ($g.Total / ($g.WinMinutes * 60.0)), $g.TopTask.Total, $g.TopTask, ($g.Total / [double]$g.N), $g.N)
+        )
+        foreach ($sp in $specs) {
+            $label = ''
+            if ($null -ne $sp[5]) { $label = $sp[5].Label }
+            $pct = $null; $times = $null
+            if ($sp[2] -gt 0) { $pct = $sp[4] * 100.0 / $sp[2] }
+            if ($sp[4] -gt 0) { $times = $sp[2] / [double]$sp[4] }
+            $rows.Add([object[]]@($no, $sp[0], $g.Container, $g.Service, $g.SrcLabel, $sp[1], $sp[2], $sp[3], $sp[4], $label, (Get-TaskNum $sp[6]), $sp[7], $pct, $times))
+        }
+    }
+    $r = Write-TaskTable $sheet $r $cols $rows 44
+
+    # ----- 所見 -----
+    $r += 2
+    Write-TaskSection $sheet $r '■ 所見 (状況の説明)' $nc
+    $r++
+    $hv = New-Object object[] $nc
+    $hs = New-Object int[] $nc
+    for ($i = 0; $i -lt $nc; $i++) { $hs[$i] = $script:S_HEADER }
+    $hv[0] = 'No'; $hv[1] = '判定'; $hv[2] = 'コンテナ'; $hv[3] = 'ECS サービス'; $hv[4] = '集計元'
+    $hv[5] = '状況 (分散の状況・1 タスクに集中した場合の負荷・確認すること)'
+    Write-XlsxRow $sheet $r $hv $hs 24
+    $merges.Add(('F{0}:Q{0}' -f $r))
+    $textWidth = 0.0
+    for ($i = 5; $i -lt $nc; $i++) { $textWidth += $widths[$i] }
+    $no = 0
+    foreach ($g in $Groups) {
+        $no++
+        $r++
+        $rv = New-Object object[] $nc
+        $rs = New-Object int[] $nc
+        for ($i = 0; $i -lt $nc; $i++) { $rs[$i] = $script:S_WRAP }
+        $rv[0] = $no; $rs[0] = $script:S_INT
+        $rv[1] = $g.Judge; $rs[1] = $script:TaskJudgeStyles[$g.JudgeLevel]
+        $rv[2] = $g.Container; $rs[2] = $script:S_CENTER
+        $rv[3] = $g.Service; $rs[3] = $script:S_TEXT
+        $rv[4] = $g.SrcLabel
+        $rv[5] = $g.Findings
+        Write-XlsxRow $sheet $r $rv $rs (Get-TaskTextHeight $g.Findings $textWidth)
+        $merges.Add(('F{0}:Q{0}' -f $r))
+    }
+    Close-XlsxSheet $sheet $null $merges.ToArray()
+}
+
+function Write-TaskChartSheet {
+    # タスク負荷グラフ: 全サービスの比較と、サービス (集計元) ごとのグラフ 3 つ (タスク別の推移 / 1 タスクに集中した場合と分散後 / タスク別の件数) と表
+    param($Xlsx, [object[]]$Groups, $Layout)
+    $cw = New-Object double[] 24
+    for ($i = 0; $i -lt 24; $i++) { $cw[$i] = 9.5 }
+    $cw[23] = 18                       # 表の「判定」の列 (グラフの右端の列を兼ねる)
+    $sheet = Open-XlsxSheet -Zip $Xlsx -Name $script:TaskSheetChart -ColWidths $cw
+    $sheet.Def.TitleRow = 0
+    $merges = New-Object System.Collections.Generic.List[string]
+    $anchors = New-Object System.Text.StringBuilder
+    $charts = New-Object System.Collections.Generic.List[string]
+    $ds = "'" + $script:TaskSheetData + "'"
+    $cs = "'" + $script:TaskSheetChart + "'"
+    $unitText = $script:taskUnitText
+    Write-XlsxRow $sheet 1 @('タスク負荷グラフ (タスクごとのリクエスト数と、1 タスクに集中した場合の負荷)') @($script:S_TITLE) 27
+    Write-XlsxRow $sheet 2 @(('{0} ／ 時系列は {1}ごとに集計 ／ 元データは「{2}」シート、1 時間ごとの表は「{3}」シート' -f $script:scopeNote, $unitText, $script:TaskSheetData, $script:TaskSheetHourly)) @($script:S_NOTE)
+    Write-XlsxRow $sheet 3 @('1 タスクに集中した場合 = 同時刻の全タスクの合計 (すべてのリクエストが 1 つのタスクに届いた場合の負荷) ／ 均等に分散した場合 = 各時刻の全タスクの合計を、その時刻に稼働していたタスクで均等に分けた件数 (タスクの入れ替わりと時間帯による増減を考慮) ／ access_log と tracelog で対応付けたタスクは同じ色') @($script:S_NOTE)
+
+    # ----- 全サービスの比較 -----
+    $r = 5
+    Write-TaskSection $sheet $r '■ 全サービスの比較' 24
+    $ov = $Layout.Overview
+    $nG = $Groups.Length
+    $catRef = ('{0}!$A${1}:$A${2}' -f $ds, $ov.First, $ov.Last)
+    $catCache = New-Object string[] $nG
+    $cTot = New-Object double[] $nG; $cMax = New-Object double[] $nG; $cAvg = New-Object double[] $nG
+    $cHi = New-Object double[] $nG; $cEven = New-Object double[] $nG; $cLo = New-Object double[] $nG
+    for ($i = 0; $i -lt $nG; $i++) {
+        $g = $Groups[$i]
+        $catCache[$i] = $g.Label
+        $cTot[$i] = $g.Peak.Total; $cMax[$i] = $g.Peak.Max; $cAvg[$i] = $g.Peak.Avg
+        $cHi[$i] = $g.MaxShare; $cEven[$i] = $g.EvenShare; $cLo[$i] = $g.MinShare
+    }
+    $ovRef = { param([string]$Col) ('{0}!${1}${2}:${1}${3}' -f $ds, $Col, $ov.First, $ov.Last) }
+    $series = @(
+        @{ Name = '1 タスクに集中した場合 (全タスクの合計)'; Color = $script:TaskColorTotal; ValRef = (& $ovRef 'B'); Cache = $cTot },
+        @{ Name = '分散後: 最大のタスク'; Color = $script:TaskColorMax; ValRef = (& $ovRef 'C'); Cache = $cMax },
+        @{ Name = '分散後: 1 タスク平均'; Color = $script:TaskColorAvg; ValRef = (& $ovRef 'D'); Cache = $cAvg }
+    )
+    $charts.Add((Get-ChartXml -Title 'ピーク 1 分のリクエスト数: 1 タスクに集中した場合と分散後 (件/分)' -CatRef $catRef -CatCache $catCache -Series $series -Stacked $false -AxisId 3000))
+    [void]$anchors.Append((Get-AnchorXml $charts.Count 0 $r 12 ($r + 18)))
+    $series = @(
+        @{ Name = '最大のタスク'; Color = $script:TaskColorTotal; ValRef = (& $ovRef 'E'); Cache = $cHi },
+        @{ Name = '均等に分散した場合'; Color = $script:TaskColorAvg; ValRef = (& $ovRef 'F'); Cache = $cEven },
+        @{ Name = '最小のタスク'; Color = $script:TaskColorMin; ValRef = (& $ovRef 'G'); Cache = $cLo }
+    )
+    $charts.Add((Get-ChartXml -Title 'タスクごとのリクエスト数の割合: 最大・最小と均等時 (%)' -CatRef $catRef -CatCache $catCache -Series $series -Stacked $false -AxisId 3010 -ValFormat '0.0'))
+    [void]$anchors.Append((Get-AnchorXml $charts.Count 12 $r 24 ($r + 18)))
+    $r += 20
+
+    # ----- サービス (集計元) ごと -----
+    for ($gi = 0; $gi -lt $nG; $gi++) {
+        $g = $Groups[$gi]
+        $gl = $Layout.Groups[$gi]
+        $bk = $gl.Bk
+        Write-TaskSection $sheet $r ('■ {0}  ／ {1} タスク ／ リクエスト {2:N0} 件 ／ 判定: {3}' -f $g.Label, $g.N, $g.Total, $g.Judge) 24
+        $fv = New-Object object[] 24
+        $fs = New-Object int[] 24
+        for ($i = 0; $i -lt 24; $i++) { $fs[$i] = $script:S_WRAP }
+        $fv[0] = $g.Findings
+        Write-XlsxRow $sheet ($r + 1) $fv $fs (Get-TaskTextHeight $g.Findings 228)
+        $merges.Add(('A{0}:X{0}' -f ($r + 1)))
+        $top = $r + 1                  # グラフの上端 (0 起点の行位置。所見の行の次の行)
+        $catRef = ('{0}!$A${1}:$A${2}' -f $ds, $gl.First, $gl.Last)
+        $catNum = New-Object double[] $bk.Count
+        for ($b = 0; $b -lt $bk.Count; $b++) { $catNum[$b] = (New-Object datetime($bk.First + [long]$b * $bk.Unit)).ToOADate() }
+        $colRef = { param([int]$Col) ('{0}!${1}${2}:${1}${3}' -f $ds, $script:ColNames[$Col], $gl.First, $gl.Last) }
+        # (a) タスク別のリクエスト数の推移 (タスクごとの色は表示順に固定。9 個目以降は「その他」)
+        $series = @()
+        for ($s = 0; $s -lt $gl.SeriesCount; $s++) {
+            $color = $script:TaskOtherColor
+            if ($s -lt $gl.ShownCount) { $color = $g.Shown[$s].Color }
+            $series += @{ Name = $gl.SeriesNames[$s]; Color = $color; ValRef = (& $colRef (1 + $s)); Cache = $bk.Data[$s] }
+        }
+        $charts.Add((Get-ChartXml -Title ('タスク別のリクエスト数の推移 ({0}ごと)' -f $unitText) -CatRef $catRef -CatNumCache $catNum -CatFormat $gl.Tick.Format -TickSkip $gl.Tick.Skip -Series $series -Stacked $false `
+                    -AxisId (3100 + $gi * 30) -Kind 'line' -PlotVisibleOnly $false))
+        [void]$anchors.Append((Get-AnchorXml $charts.Count 0 $top 12 ($top + 18)))
+        # (b) 1 タスクに集中した場合 (全タスクの合計) と、分散後の最大のタスク・1 タスクあたり平均
+        $series = @(
+            @{ Name = '全タスクの合計 (1 タスクに集中した場合)'; Color = $script:TaskColorTotal; ValRef = (& $colRef $gl.TotalCol); Cache = $bk.Total },
+            @{ Name = '分散後: 最大のタスク'; Color = $script:TaskColorMax; ValRef = (& $colRef $gl.MaxCol); Cache = $bk.Max },
+            @{ Name = '分散後: 1 タスクあたり平均'; Color = $script:TaskColorAvg; Dash = $true; ValRef = (& $colRef $gl.AvgCol); Cache = $bk.Avg }
+        )
+        $charts.Add((Get-ChartXml -Title ('1 タスクに集中した場合と分散後の負荷 ({0}ごと)' -f $unitText) -CatRef $catRef -CatNumCache $catNum -CatFormat $gl.Tick.Format -TickSkip $gl.Tick.Skip -Series $series -Stacked $false `
+                    -AxisId (3110 + $gi * 30) -Kind 'line' -PlotVisibleOnly $false))
+        [void]$anchors.Append((Get-AnchorXml $charts.Count 12 $top 24 ($top + 18)))
+        # (c) タスク別のリクエスト数 (期間全体) と均等に分散した場合。右側にタスク別の表
+        $th = $top + 21                # 表の見出しの行 (1 起点。グラフ (c) の上端と同じ高さ)
+        $hv = New-Object object[] 24
+        $hs = New-Object int[] 24
+        for ($i = 0; $i -lt 24; $i++) { $hs[$i] = -1 }
+        $hv[12] = 'タスク (表示名)'
+        $hv[14] = 'ECS タスクID'
+        if ($g.Src -eq 'TRACE') { $hv[14] = 'ECS タスクID (対応付けの結果)' }
+        $hv[18] = 'リクエスト数'; $hv[19] = ('割合' + "`n" + '(%)'); $hv[20] = ('均等に分散' + "`n" + 'した場合'); $hv[21] = ('平均' + "`n" + 'との比'); $hv[22] = ('ピーク' + "`n" + '1 分'); $hv[23] = '判定'
+        for ($i = 12; $i -lt 24; $i++) { $hs[$i] = $script:S_HEADER }
+        Write-XlsxRow $sheet $th $hv $hs 30
+        $merges.Add(('M{0}:N{0}' -f $th)); $merges.Add(('O{0}:R{0}' -f $th))
+        $rr = $th
+        $labels = New-Object string[] $g.N
+        $totals = New-Object double[] $g.N
+        $evens = New-Object double[] $g.N
+        for ($q = 0; $q -lt $g.N; $q++) {
+            $t = $g.Tasks[$q]
+            $rr++
+            $rv = New-Object object[] 24
+            $rs = New-Object int[] 24
+            for ($i = 0; $i -lt 24; $i++) { $rs[$i] = -1 }
+            $rv[12] = $t.Label; $rs[12] = $script:S_TEXT; $rs[13] = $script:S_TEXT
+            $rv[14] = (Get-TaskIdText $t)
+            for ($i = 14; $i -le 17; $i++) { $rs[$i] = $script:S_TEXT }
+            $rv[18] = $t.Total; $rs[18] = $script:S_INT
+            $rv[19] = $t.Share; $rs[19] = $script:S_DEC1
+            $rv[20] = $t.Even; $rs[20] = $script:S_INT
+            $rv[21] = (Get-TaskNum $t.Ratio); $rs[21] = $script:S_DEC2
+            if ($g.N -gt 1 -and ($t.Ratio -ge $script:TaskBalanceNote -or $t.Ratio -le (2 - $script:TaskBalanceNote))) { $rs[21] = $script:S_DEC2_ALERT }
+            $rv[22] = $t.PeakMinCount; $rs[22] = $script:S_INT
+            $rv[23] = $t.Judge; $rs[23] = $script:TaskJudgeStyles[$t.JudgeLevel]
+            Write-XlsxRow $sheet $rr $rv $rs
+            $merges.Add(('M{0}:N{0}' -f $rr)); $merges.Add(('O{0}:R{0}' -f $rr))
+            $labels[$q] = $t.Label; $totals[$q] = $t.Total; $evens[$q] = $t.Even
+        }
+        $rr++
+        $rv = New-Object object[] 24
+        $rs = New-Object int[] 24
+        for ($i = 0; $i -lt 24; $i++) { $rs[$i] = -1 }
+        $rv[12] = '合計'
+        for ($i = 12; $i -le 17; $i++) { $rs[$i] = $script:S_LABEL }
+        $rv[18] = $g.Total; $rs[18] = $script:S_INT_LABEL
+        $rv[19] = 100; $rs[19] = $script:S_INT_LABEL
+        $rv[20] = $g.Total; $rs[20] = $script:S_INT_LABEL
+        Write-XlsxRow $sheet $rr $rv $rs
+        $merges.Add(('M{0}:N{0}' -f $rr)); $merges.Add(('O{0}:R{0}' -f $rr))
+        $series = @(
+            @{ Name = 'リクエスト数'; Color = $script:TaskColorTotal; ValRef = ('{0}!$S${1}:$S${2}' -f $cs, ($th + 1), ($th + $g.N)); Cache = $totals },
+            @{ Name = '均等に分散した場合 (各時刻の稼働タスクで均等割)'; Color = $script:TaskColorAvg; ValRef = ('{0}!$U${1}:$U${2}' -f $cs, ($th + 1), ($th + $g.N)); Cache = $evens }
+        )
+        $charts.Add((Get-ChartXml -Title 'タスク別のリクエスト数 (期間全体)' -CatRef ('{0}!$M${1}:$M${2}' -f $cs, ($th + 1), ($th + $g.N)) -CatCache $labels -Series $series -Stacked $false `
+                    -AxisId (3120 + $gi * 30) -Outline ($g.N -le 24)))
+        [void]$anchors.Append((Get-AnchorXml $charts.Count 0 ($top + 20) 12 ($top + 38)))
+        $r = [Math]::Max($top + 40, $rr + 2)
+    }
+    Close-XlsxSheet $sheet $null $merges.ToArray() 3
+    $script:TaskDrawing = @{ SheetNo = $sheet.Def.No; Anchors = $anchors; Charts = $charts }
+}
+
+function Write-TaskHourlySheet {
+    # タスク負荷時間帯: サービス (集計元) ごと・1 時間ごとのタスク別のリクエスト数 (色の濃さで件数を示す)
+    param($Xlsx, [object[]]$Groups)
+    $unit = $script:taskHourTicks
+    $plans = New-Object System.Collections.Generic.List[object]
+    $maxS = 1
+    foreach ($g in $Groups) {
+        $tasks = $g.Tasks
+        $shown = $tasks
+        $others = @()
+        if ($tasks.Length -gt $script:TaskMaxHourlyCols) {
+            $top = @($tasks | Sort-Object { $_.Total } -Descending | Select-Object -First ($script:TaskMaxHourlyCols - 1))
+            $shown = @($tasks | Where-Object { $top -contains $_ })
+            $others = @($tasks | Where-Object { $top -notcontains $_ })
+        }
+        $nS = $shown.Length
+        if ($others.Length -gt 0) { $nS++ }
+        if ($nS -gt $maxS) { $maxS = $nS }
+        $plans.Add(@{ G = $g; Shown = $shown; Others = $others; NS = $nS })
+    }
+    $nCols = 1 + $maxS + 5
+    $widths = New-Object double[] $nCols
+    $widths[0] = 17
+    for ($i = 1; $i -lt $nCols; $i++) { $widths[$i] = 12 }
+    $sheet = Open-XlsxSheet -Zip $Xlsx -Name $script:TaskSheetHourly -ColWidths $widths
+    $sheet.Def.TitleRow = 0
+    Write-XlsxRow $sheet 1 @(('タスク負荷時間帯 (タスクごとの {0}ごとのリクエスト数)' -f $script:taskHourText)) @($script:S_TITLE) 27
+    Write-XlsxRow $sheet 2 @(('{0} ／ セルの色が濃いほどリクエストが多い (サービスごとに、最小 = 白 ～ 最大 = 青) ／ 合計 = 1 タスクに集中した場合の件数 ／ 偏り = 最大のタスク ÷ 1 タスク平均 ({1:N2} 以上を強調)' -f $script:scopeNote, $script:TaskBalanceWarn)) @($script:S_NOTE)
+    Write-XlsxRow $sheet 3 @(('時系列のグラフは「{0}」シート、ECS メトリクス (1 分値) と比べるピーク時刻は「{1}」シートを参照してください。' -f $script:TaskSheetChart, $script:TaskSheetEcs)) @($script:S_NOTE)
+    $cf = New-Object System.Text.StringBuilder
+    $prio = 0
+    $r = 5
+    foreach ($pl in $plans) {
+        $g = $pl.G
+        $nS = $pl.NS
+        $bk = Get-TaskBuckets $g $unit $pl.Shown $pl.Others
+        Write-TaskSection $sheet $r ('■ {0}  ({1}ごと)' -f $g.Label, $script:taskHourText) $nCols
+        $hv = New-Object object[] $nCols
+        $hs = New-Object int[] $nCols
+        for ($i = 0; $i -lt $nCols; $i++) { $hs[$i] = -1 }
+        $hv[0] = '時間帯 (開始)'; $hs[0] = $script:S_HEADER
+        for ($q = 0; $q -lt $pl.Shown.Length; $q++) { $hv[1 + $q] = $pl.Shown[$q].Label; $hs[1 + $q] = $script:S_HEADER }
+        if ($pl.Others.Length -gt 0) { $hv[$nS] = ('その他' + "`n" + ('({0} タスク)' -f $pl.Others.Length)); $hs[$nS] = $script:S_HEADER }
+        $cT = $nS + 1
+        $hv[$cT] = ('合計 (1 タスクに' + "`n" + '集中した場合)'); $hv[$cT + 1] = ('稼働' + "`n" + 'タスク数'); $hv[$cT + 2] = ('1 タスク' + "`n" + '平均')
+        $hv[$cT + 3] = '最大のタスク'; $hv[$cT + 4] = ('偏り' + "`n" + '(最大 ÷ 平均)')
+        for ($i = $cT; $i -le $cT + 4; $i++) { $hs[$i] = $script:S_HEADER }
+        Write-XlsxRow $sheet ($r + 1) $hv $hs 32
+        $first = $r + 2
+        for ($b = 0; $b -lt $bk.Count; $b++) {
+            $rv = New-Object object[] $nCols
+            $rs = New-Object int[] $nCols
+            for ($i = 0; $i -lt $nCols; $i++) { $rs[$i] = -1 }
+            $rv[0] = New-Object datetime($bk.First + [long]$b * $bk.Unit)
+            $rs[0] = $script:S_DT_MIN
+            for ($q = 0; $q -lt $nS; $q++) { $rv[1 + $q] = (Get-TaskNum $bk.Data[$q][$b]); $rs[1 + $q] = $script:S_INT }
+            $rv[$cT] = (Get-TaskNum $bk.Total[$b]); $rs[$cT] = $script:S_INT
+            $rv[$cT + 1] = $bk.Active[$b]; $rs[$cT + 1] = $script:S_INT
+            $rv[$cT + 2] = (Get-TaskNum $bk.Avg[$b]); $rs[$cT + 2] = $script:S_DEC1
+            if ($null -ne $bk.MaxTask[$b]) { $rv[$cT + 3] = $bk.MaxTask[$b].Label }
+            $rs[$cT + 3] = $script:S_TEXT
+            $ratio = $null
+            if ($bk.Max[$b] -gt 0 -and $bk.Avg[$b] -gt 0) { $ratio = $bk.Max[$b] / $bk.Avg[$b] }
+            $rv[$cT + 4] = $ratio
+            $rs[$cT + 4] = $script:S_DEC2
+            if ($null -ne $ratio -and $ratio -ge $script:TaskBalanceWarn -and $bk.Avg[$b] -ge 30 -and $bk.Active[$b] -gt 1) { $rs[$cT + 4] = $script:S_DEC2_ALERT }
+            Write-XlsxRow $sheet ($first + $b) $rv $rs
+        }
+        $last = $first + $bk.Count - 1
+        $prio++
+        [void]$cf.Append(('<conditionalFormatting sqref="B{0}:{1}{2}"><cfRule type="colorScale" priority="{3}"><colorScale><cfvo type="min"/><cfvo type="max"/><color rgb="FFFFFFFF"/><color rgb="FF{4}"/></colorScale></cfRule></conditionalFormatting>' -f $first, $script:ColNames[$nS], $last, $prio, $script:TaskHeatColor))
+        $r = $last + 3
+    }
+    Close-XlsxSheet $sheet $null $null -CondFormatXml $cf.ToString()
+}
+
+function New-TaskCheckItem {
+    # ECS突合せの「確認すべきタスク」の 1 行 (From ～ To の時間帯のこのタスクのリクエスト数と、同じ時間帯の均等に分散した場合の件数)
+    param($G, $T, [int]$Prio, [string]$Reason, [long]$From, [long]$To, [string]$Hint, [int]$Order)
+    $cnt = Get-TaskRange $T $From $To
+    $fair = Get-TaskFairShare $G $T $From $To
+    $avg = $null; $ratio = $null
+    if ($fair -gt 0) { $avg = $fair; $ratio = $cnt / $fair }
+    $c5 = $null
+    if ($G.Src -eq 'ACCESS') { $c5 = $T.C5xx }
+    $row = [object[]]@($null, @{ V = $script:TaskPrioLabels[$Prio]; S = $script:TaskPrioStyles[$Prio] }, $G.Container, $G.Service, (Get-TaskIdText $T), (Get-TaskIpText $T), $Reason,
+        (Get-TaskDate $From), (Get-TaskDate $To), (Get-TaskUtc $G $From), (Get-TaskUtc $G $To), $cnt, $avg, $ratio, $T.Total, $T.Share, $c5, $Hint, $G.SrcLabel)
+    return @{ Prio = $Prio; Order = $Order; Row = $row }
+}
+
+function Get-TaskCheckRows {
+    # ECS突合せ: 確認すべきタスク (理由ごとに 1 行。優先度の高い順)
+    param([object[]]$Primary)
+    $minT = $script:MinuteTicks
+    $hourT = 60 * $minT
+    $win = $script:TaskCheckMinutes * $minT
+    $hint = @{
+        Peak  = 'ピーク時刻の CPU 使用率 (CpuUtilized)・メモリ使用率 (MemoryUtilized) の 1 分値を同じサービスの他のタスクと比べ、リクエスト数の比率と CPU の比率が見合っているか (CPU だけが高い場合は、処理の重いリクエストの偏り・GC・バッチ処理などを確認)'
+        High  = 'CPU・メモリ・ネットワーク受信量 (NetworkRxBytes) が他のタスクより高くないか。ALB のターゲットの登録状態・スティッキーセッションの設定、接続の再利用 (Keep-Alive) による偏り'
+        Low   = 'ALB のターゲットのヘルスチェックの状態 (healthy / unhealthy / draining)・ターゲットグループへの登録時刻、タスクの起動時刻。CPU が他のタスクより低いままか'
+        Zero  = 'タスクの状態 (RUNNING か)、ALB のターゲットグループへの登録状態・ヘルスチェックの結果'
+        Short = 'ECS のサービスのイベント、停止したタスクの停止理由 (ヘルスチェックの失敗・OutOfMemory・デプロイ・スケールイン)、タスクの開始・停止時刻'
+        Err   = '同時刻の CPU・メモリ、MW_エラー一覧 (同じ ECS タスクID) のエラー、GC分析 (同じ ECS タスクID)、ヘルスチェックの状態'
+        Ip    = 'ECS コンソールのタスクの詳細 (設定 → ネットワーク → プライベート IP) で、この IP アドレスのタスクID を確認'
+    }
+    $items = New-Object System.Collections.Generic.List[object]
+    $order = 0
+    foreach ($g in $Primary) {
+        $p = $g.Peak
+        # サービス全体のピーク時に最もリクエストが多いタスク (分散後の最大の負荷。CPU と比べる基準)
+        if ($null -ne $p.MaxTask -and $p.Max -gt 0) {
+            $prio = 1
+            if ($g.N -gt 1 -and $p.Avg -gt 0 -and ($p.Max / $p.Avg) -ge $script:TaskBalanceWarn -and $g.MeanCount -ge $script:TaskMinMeanCount) { $prio = 2 }
+            $reason = ('サービス全体のピーク時 ({0}、全タスクの合計 {1:N0} 件/分) に最もリクエストが多いタスク (このタスク {2:N0} 件/分、1 タスク平均 {3:N1} 件/分)' -f (Get-TaskTimeText $p.Ticks), $p.Total, $p.Max, $p.Avg)
+            $order++
+            $items.Add((New-TaskCheckItem $g $p.MaxTask $prio $reason ($p.Ticks - $win) ($p.Ticks + $minT + $win) $hint.Peak $order))
+        }
+        $weak = ($g.MeanCount -lt $script:TaskMinMeanCount)
+        foreach ($t in $g.Tasks) {
+            if ($t.Total -eq 0) {
+                $order++
+                $items.Add((New-TaskCheckItem $g $t 2 'リクエストが記録されていない' $t.LifeFirst ($t.LifeLast + $minT) $hint.Zero $order))
+                continue
+            }
+            if ($g.N -gt 1 -and $t.Eligible) {
+                if ($t.Ratio -ge $script:TaskBalanceNote) {
+                    $prio = 1
+                    if ($t.Ratio -ge $script:TaskBalanceWarn -and -not $weak) { $prio = 2 }
+                    $order++
+                    $items.Add((New-TaskCheckItem $g $t $prio ('リクエストが多い (均等に分散した場合の {0:N2} 倍、割合 {1:N1}%)。時間帯はこのタスクのピーク 1 時間' -f $t.Ratio, $t.Share) $t.PeakHour ($t.PeakHour + $hourT) $hint.High $order))
+                }
+                elseif ($t.Ratio -le $script:TaskCheckLowRatio) {
+                    $prio = 1
+                    if ($t.Ratio -le (2 - $script:TaskBalanceWarn) -and -not $weak) { $prio = 2 }
+                    # 時間帯: サービス全体のピーク 1 時間 (このタスクが稼働していなかった場合は、このタスクのピーク 1 時間)
+                    $from = $g.PeakHour.Ticks
+                    $what = 'サービス全体のピーク 1 時間'
+                    if ($t.LifeFirst -ge ($from + $hourT) -or $t.LifeLast -lt $from) { $from = $t.PeakHour; $what = 'このタスクのピーク 1 時間' }
+                    $order++
+                    $items.Add((New-TaskCheckItem $g $t $prio ('リクエストが少ない (均等に分散した場合の {0:N2} 倍、割合 {1:N1}%)。時間帯は{2}' -f $t.Ratio, $t.Share, $what) $from ($from + $hourT) $hint.Low $order))
+                }
+            }
+            if ($t.Short) {
+                # 期間の途中で起動した場合は起動時刻、途中で停止した場合は停止時刻の前後
+                $center = $t.LifeLast
+                $what = '停止'
+                if (($t.LifeFirst - $g.WinFirst) -gt ($g.WinLast - $t.LifeLast)) { $center = $t.LifeFirst; $what = '起動' }
+                $order++
+                $items.Add((New-TaskCheckItem $g $t 1 ('ログの期間が短い ({0} ～ {1})。期間の途中で{2}した可能性' -f (Get-TaskTimeText $t.LifeFirst), (Get-TaskTimeText $t.LifeLast), $what) ($center - $win) ($center + $minT + $win) $hint.Short $order))
+            }
+            if ($g.Src -eq 'ACCESS' -and $g.N -gt 1 -and $t.C5xx -ge 10 -and ($t.C5xx * 2) -ge $g.C5xx) {
+                $ek = [long]0; $ev = [long]0
+                foreach ($e in $t.Err5Hours.GetEnumerator()) { if ($e.Value -gt $ev) { $ek = $e.Key; $ev = $e.Value } }
+                $order++
+                $items.Add((New-TaskCheckItem $g $t 2 ('5xx 応答が集中 ({0:N0} 件 ／ サービス全体の {1:N0}%)。時間帯は 5xx が最も多い 1 時間' -f $t.C5xx, ($t.C5xx * 100.0 / $g.C5xx)) $ek ($ek + $hourT) $hint.Err $order))
+            }
+        }
+        # tracelog の IP アドレスに対応する ECS タスクID を特定できない場合
+        if ($g.Src -eq 'ACCESS' -and $null -ne $g.Pair) {
+            foreach ($t in $g.Pair.Tasks) {
+                if ($null -ne $t.MatchTask) { continue }
+                $order++
+                $items.Add((New-TaskCheckItem $g.Pair $t 0 'tracelog の IP アドレスに対応する ECS タスクID を特定できない' $t.LifeFirst ($t.LifeLast + $minT) $hint.Ip $order))
+            }
+        }
+    }
+    $rows = New-Object System.Collections.Generic.List[object]
+    $no = 0
+    foreach ($it in @($items.ToArray() | Sort-Object @{ Expression = { $_.Prio }; Descending = $true }, @{ Expression = { $_.Order } })) {
+        $no++
+        $it.Row[0] = $no
+        $rows.Add($it.Row)
+    }
+    return , $rows
+}
+
+function Write-TaskEcsSheet {
+    # ECS突合せ: 確認すべきタスク / ピーク時刻のタスク別の件数 / タスク一覧 (ECS タスクID と IP アドレスの対応) / 1 タスクに集中した場合の試算 / 確認方法
+    param($Xlsx, [object[]]$Groups)
+    $widths = [double[]]@(6, 8, 9, 13, 34, 14, 42, 17, 17, 17, 17, 12, 12, 10, 12, 10, 10, 52, 16)
+    $nc = $widths.Length
+    $sheet = Open-XlsxSheet -Zip $Xlsx -Name $script:TaskSheetEcs -ColWidths $widths
+    $sheet.Def.TitleRow = 0
+    $merges = New-Object System.Collections.Generic.List[string]
+    $minT = $script:MinuteTicks
+    $primary = Get-TaskPrimaryGroups $Groups
+    # ログの時刻のタイムゾーン (access_log の時刻から判定)
+    $zoneList = New-Object System.Collections.Generic.List[string]
+    $unknownZone = 0
+    foreach ($g in $primary) {
+        if ($null -eq $g.ZoneOffset) { $unknownZone++ }
+        if ($g.Zone.Length -gt 0 -and -not $zoneList.Contains($g.Zone)) { $zoneList.Add($g.Zone) }
+    }
+    if ($zoneList.Count -eq 0) { $zoneText = '時刻はログに出力された時刻です (タイムゾーンが不明なため、UTC の列は空欄)' }
+    elseif ($zoneList.Count -eq 1 -and $unknownZone -eq 0) { $zoneText = ('時刻はログに出力された時刻です (タイムゾーン {0}: access_log の時刻から判定)。UTC の列は、この時差で換算した時刻です' -f $zoneList[0]) }
+    else { $zoneText = ('時刻はログに出力された時刻です (タイムゾーン: {0})。UTC の列は、サービスごとの access_log のタイムゾーンで換算しています (不明な場合は空欄)' -f ($zoneList.ToArray() -join ' / ')) }
+    Write-XlsxRow $sheet 1 @('ECS メトリクスとの突き合わせ (確認すべきタスクとリクエスト状況)') @($script:S_TITLE) 27
+    Write-XlsxRow $sheet 2 @(('{0} ／ {1}' -f $script:scopeNote, $zoneText)) @($script:S_NOTE)
+    Write-XlsxRow $sheet 3 @('tracelog の IP アドレスと ECS タスクID の対応は推定を含みます (対応付けの方法・信頼度を参照)。ECS コンソールのタスクの詳細 (設定 → ネットワーク → プライベート IP) で確認してください。リクエスト数は、access_log があるサービスは access_log、ないサービスは tracelog の件数です。') @($script:S_NOTE)
+
+    # ----- 確認すべきタスク -----
+    $r = 5
+    Write-TaskSection $sheet $r '■ 確認すべきタスク (優先度の高い順): 「確認する時間帯」の CPU・メモリなどのメトリクスを、同じサービスの他のタスクと比べてください' $nc
+    $r++
+    $cols = @(
+        @{ H = 'No'; S = $script:S_INT }, @{ H = '優先度'; S = $script:S_JUDGE0 }, @{ H = 'コンテナ'; S = $script:S_CENTER }, @{ H = 'ECS サービス'; S = $script:S_TEXT },
+        @{ H = 'ECS タスクID'; S = $script:S_TEXT }, @{ H = 'IP アドレス'; S = $script:S_TEXT }, @{ H = '確認する理由'; S = $script:S_WRAP },
+        @{ H = ('確認する時間帯' + "`n" + '開始 (ログの時刻)'); S = $script:S_DT_MIN }, @{ H = ('確認する時間帯' + "`n" + '終了 (ログの時刻)'); S = $script:S_DT_MIN },
+        @{ H = ('確認する時間帯' + "`n" + '開始 (UTC)'); S = $script:S_DT_MIN }, @{ H = ('確認する時間帯' + "`n" + '終了 (UTC)'); S = $script:S_DT_MIN },
+        @{ H = ('その時間帯の' + "`n" + 'リクエスト数' + "`n" + '(このタスク)'); S = $script:S_INT }, @{ H = ('同じ時間帯の' + "`n" + '均等に分散した' + "`n" + '場合の件数'); S = $script:S_DEC1 },
+        @{ H = ('平均' + "`n" + 'との比'); S = $script:S_DEC2 }, @{ H = ('期間全体の' + "`n" + 'リクエスト数'); S = $script:S_INT }, @{ H = ('割合' + "`n" + '(%)'); S = $script:S_DEC1 },
+        @{ H = '5xx'; S = $script:S_INT }, @{ H = '確認するメトリクス・観点'; S = $script:S_WRAP }, @{ H = '集計元'; S = $script:S_WRAP }
+    )
+    $rows = Get-TaskCheckRows $primary
+    $r = Write-TaskTable $sheet $r $cols $rows 44
+    if ($rows.Count -eq 0) {
+        $r++
+        Write-XlsxRow $sheet $r @('確認すべきタスクはありません。') @($script:S_NOTE)
+    }
+
+    # ----- ピーク時刻のタスク別リクエスト数 -----
+    $r += 2
+    Write-TaskSection $sheet $r '■ ピーク時刻のタスク別リクエスト数 (1 分間): CloudWatch の 1 分値 (CPU・メモリ) と比べてください' $nc
+    $r++
+    $cols = @(
+        @{ H = 'No'; S = $script:S_INT }, @{ H = '順位'; S = $script:S_INT }, @{ H = 'コンテナ'; S = $script:S_CENTER }, @{ H = 'ECS サービス'; S = $script:S_TEXT },
+        @{ H = '集計元'; S = $script:S_WRAP }, @{ H = ('全タスクの合計' + "`n" + '(1 タスクに' + "`n" + '集中した場合)'); S = $script:S_INT_ALERT_B },
+        @{ H = 'タスク別の件数 (内訳)'; S = $script:S_WRAP },
+        @{ H = '時刻 (ログの時刻)'; S = $script:S_DT_MIN }, @{ H = '時刻 (UTC)'; S = $script:S_DT_MIN },
+        @{ H = '稼働タスク数'; S = $script:S_INT }, @{ H = ('1 タスク' + "`n" + '平均'); S = $script:S_DEC1 },
+        @{ H = ('最大' + "`n" + '(件)'); S = $script:S_INT }, @{ H = '最大のタスク'; S = $script:S_TEXT },
+        @{ H = ('最小' + "`n" + '(件)'); S = $script:S_INT }, @{ H = '最小のタスク'; S = $script:S_TEXT },
+        @{ H = ('偏り' + "`n" + '(最大 ÷ 平均)'); S = $script:S_DEC2 }
+    )
+    $rows = New-Object System.Collections.Generic.List[object]
+    $no = 0
+    foreach ($g in $Groups) {
+        $rank = 0
+        foreach ($p in $g.Peaks) {
+            $rank++
+            $no++
+            $parts = New-Object System.Collections.Generic.List[string]
+            for ($i = 0; $i -lt $p.Tasks.Length; $i++) { $parts.Add(('{0}: {1:N0}' -f $p.Tasks[$i].Label, $p.Counts[$i])) }
+            $ratio = $null
+            if ($p.Avg -gt 0) { $ratio = $p.Max / $p.Avg }
+            $maxL = ''
+            if ($null -ne $p.MaxTask) { $maxL = $p.MaxTask.Label }
+            $minL = ''
+            if ($null -ne $p.MinTask) { $minL = $p.MinTask.Label }
+            $rows.Add([object[]]@($no, $rank, $g.Container, $g.Service, $g.SrcLabel, $p.Total, ($parts.ToArray() -join ' / '),
+                    (Get-TaskDate $p.Ticks), (Get-TaskUtc $g $p.Ticks), $p.Active, (Get-TaskNum $p.Avg), $p.Max, $maxL, $p.Min, $minL, $ratio))
+        }
+    }
+    $r = Write-TaskTable $sheet $r $cols $rows 44
+
+    # ----- タスク一覧 (ECS タスクID と IP アドレスの対応) -----
+    $r += 2
+    Write-TaskSection $sheet $r '■ タスク一覧 (ECS タスクID と IP アドレスの対応・リクエスト状況)' $nc
+    $r++
+    $cols = @(
+        @{ H = 'No'; S = $script:S_INT }, @{ H = '判定'; S = $script:S_JUDGE0 }, @{ H = 'コンテナ'; S = $script:S_CENTER }, @{ H = 'ECS サービス'; S = $script:S_TEXT },
+        @{ H = 'ECS タスクID'; S = $script:S_TEXT }, @{ H = ('IP アドレス' + "`n" + '(tracelog)'); S = $script:S_TEXT }, @{ H = '対応付けの方法 (信頼度)'; S = $script:S_WRAP },
+        @{ H = ('ログの期間' + "`n" + '開始'); S = $script:S_DT_MIN }, @{ H = ('ログの期間' + "`n" + '終了'); S = $script:S_DT_MIN },
+        @{ H = ('ピーク 1 分' + "`n" + 'の時刻'); S = $script:S_DT_MIN }, @{ H = ('ピーク 1 分' + "`n" + '(件)'); S = $script:S_INT },
+        @{ H = ('access_log' + "`n" + 'リクエスト数'); S = $script:S_INT }, @{ H = ('割合' + "`n" + '(%)'); S = $script:S_DEC1 }, @{ H = ('平均' + "`n" + 'との比'); S = $script:S_DEC2 },
+        @{ H = ('tracelog' + "`n" + 'リクエスト数'); S = $script:S_INT }, @{ H = ('割合' + "`n" + '(%)'); S = $script:S_DEC1 },
+        @{ H = '5xx'; S = $script:S_INT }, @{ H = '備考'; S = $script:S_WRAP }, @{ H = '集計元'; S = $script:S_WRAP }
+    )
+    $rows = New-Object System.Collections.Generic.List[object]
+    $no = 0
+    foreach ($g in $primary) {
+        $ag = $null
+        $tg = $null
+        if ($g.Src -eq 'ACCESS') { $ag = $g; $tg = $g.Pair } else { $tg = $g }
+        if ($null -ne $ag) {
+            foreach ($a in $ag.Tasks) {
+                $no++
+                $t = $a.MatchTask
+                $method = '-'
+                if ($null -ne $t) { $method = ('{0} (信頼度: {1})' -f $a.MatchMethod, $a.MatchConf) }
+                elseif ($null -ne $tg) { $method = '対応する tracelog の IP アドレスなし' }
+                $note = ('4xx {0:N0} 件 ／ ヘルスチェック {1:N0} 件' -f $a.C4xx, $a.Health)
+                if ($a.Key -eq 'current' -or $a.Key.StartsWith('(')) { $note += ' ／ ECS タスクID のフォルダーではないため、タスクID は不明' }
+                if ($a.Short) { $note += ' ／ ログの期間が短い (途中で起動・停止した可能性)' }
+                $tCnt = $null; $tShare = $null; $ip = ''; $srcText = 'access_log'
+                if ($null -ne $t) { $tCnt = $t.Total; $tShare = $t.Share; $ip = $t.Ip; $srcText = 'access_log + tracelog' }
+                $ratioS = $script:S_DEC2
+                if ($ag.N -gt 1 -and ($a.Ratio -ge $script:TaskBalanceNote -or $a.Ratio -le (2 - $script:TaskBalanceNote))) { $ratioS = $script:S_DEC2_ALERT }
+                $rows.Add([object[]]@($no, @{ V = $a.Judge; S = $script:TaskJudgeStyles[$a.JudgeLevel] }, $ag.Container, $ag.Service, $a.Key, $ip, $method,
+                        (Get-TaskDate $a.LifeFirst), (Get-TaskDate $a.LifeLast), (Get-TaskDate $a.PeakMin), $a.PeakMinCount,
+                        $a.Total, $a.Share, @{ V = (Get-TaskNum $a.Ratio); S = $ratioS }, $tCnt, $tShare, $a.C5xx, $note, $srcText))
+            }
+        }
+        if ($null -ne $tg) {
+            foreach ($t in $tg.Tasks) {
+                if ($null -ne $ag -and $null -ne $t.MatchTask) { continue }
+                $no++
+                $method = '- (access_log なし)'
+                if ($null -ne $ag) { $method = '対応する ECS タスクID を特定できない' }
+                $note = 'ECS コンソールで、プライベート IP がこの IP アドレスのタスクを確認してください'
+                if ($t.TaskId.Length -gt 0) { $note = 'mid/<ECSタスクID>/ 配下の tracelog' }
+                if ($t.Short) { $note += ' ／ ログの期間が短い (途中で起動・停止した可能性)' }
+                $judgeV = '-'; $judgeS = $script:S_JUDGE0; $ratioV = $null; $ratioS = $script:S_DEC2
+                if ($null -eq $ag) {
+                    $judgeV = $t.Judge; $judgeS = $script:TaskJudgeStyles[$t.JudgeLevel]; $ratioV = (Get-TaskNum $t.Ratio)
+                    if ($tg.N -gt 1 -and ($t.Ratio -ge $script:TaskBalanceNote -or $t.Ratio -le (2 - $script:TaskBalanceNote))) { $ratioS = $script:S_DEC2_ALERT }
+                }
+                $rows.Add([object[]]@($no, @{ V = $judgeV; S = $judgeS }, $tg.Container, $tg.Service, (Get-TaskIdText $t), $t.Ip, $method,
+                        (Get-TaskDate $t.LifeFirst), (Get-TaskDate $t.LifeLast), (Get-TaskDate $t.PeakMin), $t.PeakMinCount,
+                        $null, $null, @{ V = $ratioV; S = $ratioS }, $t.Total, $t.Share, $null, $note, 'tracelog'))
+            }
+        }
+    }
+    $r = Write-TaskTable $sheet $r $cols $rows 44
+
+    # ----- 1 タスクに集中した場合の試算 (CPU 使用率を入力すると計算する) -----
+    $r += 2
+    Write-TaskSection $sheet $r '■ 1 タスクに集中した場合の負荷の試算: ピーク時刻の CPU 使用率 (L 列) を入力すると、1 タスクに集中した場合の目安を計算します' $nc
+    $r++
+    $hv = New-Object object[] $nc
+    $hs = New-Object int[] $nc
+    for ($i = 0; $i -lt $nc; $i++) { $hs[$i] = $script:S_HEADER }
+    $hs[15] = -1; $hs[16] = -1; $hs[18] = -1
+    $hv[0] = 'No'; $hv[1] = ''; $hv[2] = 'コンテナ'; $hv[3] = 'ECS サービス'; $hv[4] = '最も負荷の高いタスク (ECS タスクID)'
+    $hv[5] = ('そのタスクの' + "`n" + '件数 (件/分)'); $hv[6] = '集計元'; $hv[7] = ('ピーク時刻' + "`n" + '(ログの時刻)'); $hv[8] = ('ピーク時刻' + "`n" + '(UTC)')
+    $hv[9] = ('全タスクの合計' + "`n" + '= 1 タスクに集中' + "`n" + 'した場合 (件/分)'); $hv[10] = ('倍率' + "`n" + '(合計 ÷' + "`n" + 'そのタスク)')
+    $hv[11] = ('[入力]' + "`n" + 'そのタスクの' + "`n" + 'CPU 使用率 (%)'); $hv[12] = ('1 タスクに集中' + "`n" + 'した場合の CPU' + "`n" + '使用率の目安 (%)')
+    $hv[13] = ('[入力]' + "`n" + '目標の CPU' + "`n" + '使用率 (%)'); $hv[14] = ('必要な' + "`n" + 'タスク数' + "`n" + 'の目安'); $hv[17] = '判定'
+    Write-XlsxRow $sheet $r $hv $hs 58
+    $inFirst = $r + 1
+    $no = 0
+    foreach ($g in $primary) {
+        $p = $g.Peak
+        if ($null -eq $p.MaxTask -or $p.Max -le 0) { continue }
+        $r++
+        $no++
+        $rv = New-Object object[] $nc
+        $rs = New-Object int[] $nc
+        for ($i = 0; $i -lt $nc; $i++) { $rs[$i] = -1 }
+        $rv[0] = $no; $rs[0] = $script:S_INT
+        $rs[1] = $script:S_TEXT
+        $rv[2] = $g.Container; $rs[2] = $script:S_CENTER
+        $rv[3] = $g.Service; $rs[3] = $script:S_TEXT
+        $idText = Get-TaskIdText $p.MaxTask
+        if ($p.MaxTask.Src -eq 'TRACE') { $idText = ('{0} (IP: {1})' -f $idText, $p.MaxTask.Ip) }
+        $rv[4] = $idText; $rs[4] = $script:S_WRAP
+        $rv[5] = $p.Max; $rs[5] = $script:S_INT
+        $rv[6] = $g.SrcLabel; $rs[6] = $script:S_WRAP
+        $rv[7] = (Get-TaskDate $p.Ticks); $rs[7] = $script:S_DT_MIN
+        $rv[8] = (Get-TaskUtc $g $p.Ticks); $rs[8] = $script:S_DT_MIN
+        $rv[9] = $p.Total; $rs[9] = $script:S_INT_ALERT_B
+        $rv[10] = @{ F = ('IF(F{0}>0,J{0}/F{0},"")' -f $r); N = ($p.Total / [double]$p.Max) }; $rs[10] = $script:S_DEC1
+        $rv[11] = $null; $rs[11] = $script:S_INPUT_NUM
+        $rv[12] = @{ F = ('IF(ISNUMBER(L{0}),L{0}*K{0},"")' -f $r); N = $null }; $rs[12] = $script:S_DEC1
+        $rv[13] = 70; $rs[13] = $script:S_INPUT_NUM
+        $rv[14] = @{ F = ('IF(AND(ISNUMBER(M{0}),ISNUMBER(N{0}),N{0}>0),ROUNDUP(M{0}/N{0},0),"")' -f $r); N = $null }; $rs[14] = $script:S_INT
+        $prompt = '← L 列に、ピーク時刻のこのタスクの CPU 使用率 (%) を入力してください'
+        $judgeF = ('IF(NOT(ISNUMBER(M{0})),"{1}",IF(M{0}>=100,"1 タスクに集中すると CPU が不足し、処理しきれない見込みです",IF(AND(ISNUMBER(N{0}),M{0}>=N{0}),"1 タスクに集中すると、目標の CPU 使用率を超える見込みです","1 タスクに集中しても、目標の CPU 使用率以内の見込みです")))' -f $r, $prompt)
+        $rv[17] = @{ F = $judgeF; V = $prompt }; $rs[17] = $script:S_WRAP
+        Write-XlsxRow $sheet $r $rv $rs
+    }
+    $inLast = $r
+    $r++
+    Write-XlsxRow $sheet $r @('※ CPU 使用率はリクエスト数に比例すると仮定した目安です (アイドル時の CPU・GC・バッチ処理などは考慮していません)。メモリ使用率はリクエスト数に比例しないため、試算の対象外です。CPU 使用率は Container Insights の CpuUtilized ÷ CpuReserved × 100 で確認できます。') @($script:S_NOTE)
+    $dv = ''
+    if ($inLast -ge $inFirst) {
+        $dv = ('<dataValidations count="1"><dataValidation type="decimal" operator="between" allowBlank="1" showInputMessage="1" showErrorMessage="1" errorTitle="CPU 使用率 (%)" error="0 以上の数値を入力してください。" promptTitle="CPU 使用率 (%)" prompt="ECS メトリクス (Container Insights) で確認した CPU 使用率 (%) を入力します。目標の CPU 使用率は、1 タスクあたりの上限の目安です。" sqref="L{0}:L{1} N{0}:N{1}"><formula1>0</formula1><formula2>100000</formula2></dataValidation></dataValidations>' -f $inFirst, $inLast)
+    }
+
+    # ----- CloudWatch での確認方法 -----
+    $r += 2
+    Write-TaskSection $sheet $r '■ CloudWatch での確認方法' $nc
+    $guide = New-Object System.Collections.Generic.List[object]
+    $guide.Add(@('タスクごとの CPU・メモリ', 'Container Insights のパフォーマンスログ (ロググループ /aws/ecs/containerinsights/<クラスター名>/performance) を CloudWatch Logs Insights で検索します。標準の Container Insights では、タスク単位の値はメトリクスではなく、このログの Type = "Task" の行 (TaskId・CpuUtilized・MemoryUtilized) で確認します。拡張オブザーバビリティを有効にしている場合は、ECS/ContainerInsights のタスク単位のメトリクスでも確認できます。'))
+    foreach ($g in $primary) {
+        $ids = New-Object System.Collections.Generic.List[string]
+        foreach ($t in $g.Tasks) {
+            $id = Get-TaskIdText $t
+            if ($id -match '^[0-9A-Za-z][0-9A-Za-z-]{7,}$' -and -not $ids.Contains($id)) { $ids.Add($id) }
+        }
+        $label = ('クエリの例' + "`n" + ('({0} / {1})' -f $g.Container, $g.Service))
+        if ($ids.Count -gt 0) {
+            $quoted = New-Object System.Collections.Generic.List[string]
+            foreach ($id in $ids) { $quoted.Add(('"' + $id + '"')) }
+            $q = 'fields @timestamp, TaskId, CpuUtilized, MemoryUtilized' + "`n" + '| filter Type = "Task" and TaskId in [' + ($quoted.ToArray() -join ', ') + ']' + "`n" + '| sort @timestamp asc'
+        }
+        else {
+            $q = 'ECS タスクID が特定できないため、ECS コンソールで IP アドレスからタスクID を確認し、次のクエリの <ECS タスクID> を置き換えてください。' + "`n" +
+            'fields @timestamp, TaskId, CpuUtilized, MemoryUtilized' + "`n" + '| filter Type = "Task" and TaskId = "<ECS タスクID>"' + "`n" + '| sort @timestamp asc'
+        }
+        $guide.Add(@($label, $q))
+    }
+    $guide.Add(@('1 分ごとの集計', 'Logs Insights で | stats avg(CpuUtilized), avg(MemoryUtilized) by bin(1m), TaskId とすると、タスクごとの 1 分ごとの値になり、このシートのピーク時刻のリクエスト数 (1 分間) と比べられます。'))
+    $guide.Add(@('サービス全体の CPU・メモリ', 'AWS/ECS 名前空間の CPUUtilization・MemoryUtilization (ClusterName・ServiceName) は、サービス内のタスクの平均です。タスク間の偏りは分からないため、上記のタスク単位の値と比べてください。'))
+    $guide.Add(@('IP アドレスとタスクID', 'ECS コンソール → クラスター → サービス → タスク → タスクを選ぶと、設定 (ネットワーク) にプライベート IP が表示されます。ALB のアクセスログの target:port の列でも、タスク (IP アドレス) ごとのリクエスト数を確認できます。'))
+    $guide.Add(@('タイムゾーン', ('{0}。CloudWatch のコンソールは UTC またはローカル時刻で表示されるため、表示のタイムゾーンを合わせて比べてください。' -f $zoneText)))
+    $textW = 0.0
+    for ($i = 4; $i -lt $nc; $i++) { $textW += $widths[$i] }
+    foreach ($gd in $guide) {
+        $r++
+        $rv = New-Object object[] $nc
+        $rs = New-Object int[] $nc
+        for ($i = 0; $i -lt $nc; $i++) { $rs[$i] = -1 }
+        $rv[1] = $gd[0]
+        for ($i = 1; $i -le 3; $i++) { $rs[$i] = $script:S_LABEL }
+        $rv[4] = $gd[1]
+        for ($i = 4; $i -lt $nc; $i++) { $rs[$i] = $script:S_WRAP }
+        $h = [Math]::Max((Get-TaskTextHeight $gd[1] $textW), (Get-TaskTextHeight $gd[0] 30))
+        Write-XlsxRow $sheet $r $rv $rs $h
+        $merges.Add(('B{0}:D{0}' -f $r)); $merges.Add(('E{0}:S{0}' -f $r))
+    }
+    Close-XlsxSheet $sheet $null $merges.ToArray() 0 -ValidationXml $dv
+}
+
+function Write-TaskDataSheet {
+    # タスク負荷データ: タスク負荷グラフの元データ (全サービスの比較 / サービス (集計元) ごとの時系列)
+    param($Xlsx, [object[]]$Groups, $Layout)
+    $maxS = 1
+    foreach ($gl in $Layout.Groups) { if ($gl.SeriesCount -gt $maxS) { $maxS = $gl.SeriesCount } }
+    $nCols = [Math]::Max(7, 1 + $maxS + 5)
+    $widths = New-Object double[] $nCols
+    $widths[0] = 30
+    for ($i = 1; $i -lt $nCols; $i++) { $widths[$i] = 13 }
+    $sheet = Open-XlsxSheet -Zip $Xlsx -Name $script:TaskSheetData -ColWidths $widths
+    $sheet.Def.TitleRow = 0
+    Write-XlsxRow $sheet 1 @('タスク負荷データ (タスク負荷グラフの元データ)') @($script:S_TITLE) 27
+    Write-XlsxRow $sheet 2 @(('{0} ／ 時系列は {1}ごとに集計 (区間の開始時刻は単位の倍数)' -f $script:scopeNote, $script:taskUnitText)) @($script:S_NOTE)
+    Write-XlsxRow $sheet 3 @(('※「{0}」シートのグラフがこの表を行・列の位置で参照しています。行・列の挿入・削除・並べ替えはしないでください (絞り込みは可能)。' -f $script:TaskSheetChart)) @($script:S_NOTE)
+    Write-TaskSection $sheet 4 '■ 全サービスの比較 (ピーク 1 分・タスクごとの割合)' 7
+    $hdr = $script:S_HEADER
+    Write-XlsxRow $sheet 5 @('サービス ／ 集計元', ('1 タスクに集中した場合' + "`n" + '(ピーク 1 分の合計)'), ('分散後:' + "`n" + '最大のタスク'), ('分散後:' + "`n" + '1 タスク平均'), ('最大の割合' + "`n" + '(%)'), ('均等時の割合' + "`n" + '(%)'), ('最小の割合' + "`n" + '(%)')) @($hdr, $hdr, $hdr, $hdr, $hdr, $hdr, $hdr) 32
+    $r = $Layout.Overview.First
+    foreach ($g in $Groups) {
+        Write-XlsxRow $sheet $r @($g.Label, $g.Peak.Total, $g.Peak.Max, (Get-TaskNum $g.Peak.Avg), $g.MaxShare, $g.EvenShare, $g.MinShare) @($script:S_TEXT, $script:S_INT, $script:S_INT, $script:S_DEC1, $script:S_DEC1, $script:S_DEC1, $script:S_DEC1)
+        $r++
+    }
+    for ($gi = 0; $gi -lt $Groups.Length; $gi++) {
+        $g = $Groups[$gi]
+        $gl = $Layout.Groups[$gi]
+        $bk = $gl.Bk
+        $n = 1 + $gl.SeriesCount + 5
+        Write-TaskSection $sheet $gl.Section ('■ {0}  ({1}ごと)' -f $g.Label, $script:taskUnitText) $n
+        $hv = New-Object object[] $n
+        $hs = New-Object int[] $n
+        for ($i = 0; $i -lt $n; $i++) { $hs[$i] = $script:S_HEADER }
+        $hv[0] = '時間帯 (開始)'
+        for ($s = 0; $s -lt $gl.SeriesCount; $s++) { $hv[1 + $s] = $gl.SeriesNames[$s] }
+        $hv[$gl.TotalCol] = ('全タスクの合計' + "`n" + '(1 タスクに集中した場合)')
+        $hv[$gl.MaxCol] = ('分散後:' + "`n" + '最大のタスク')
+        $hv[$gl.AvgCol] = ('分散後:' + "`n" + '1 タスクあたり平均')
+        $hv[$gl.ActiveCol] = '稼働タスク数'
+        $hv[$gl.MaxNameCol] = '最大のタスク (表示名)'
+        Write-XlsxRow $sheet $gl.Header $hv $hs 32
+        $rs = New-Object int[] $n
+        for ($i = 0; $i -lt $n; $i++) { $rs[$i] = $script:S_INT }
+        $rs[0] = $script:S_DT_MIN
+        $rs[$gl.AvgCol] = $script:S_DEC1
+        $rs[$gl.MaxNameCol] = $script:S_TEXT
+        for ($b = 0; $b -lt $bk.Count; $b++) {
+            $rv = New-Object object[] $n
+            $rv[0] = New-Object datetime($bk.First + [long]$b * $bk.Unit)
+            for ($s = 0; $s -lt $gl.SeriesCount; $s++) { $rv[1 + $s] = (Get-TaskNum $bk.Data[$s][$b]) }
+            $rv[$gl.TotalCol] = (Get-TaskNum $bk.Total[$b])
+            $rv[$gl.MaxCol] = (Get-TaskNum $bk.Max[$b])
+            $rv[$gl.AvgCol] = (Get-TaskNum $bk.Avg[$b])
+            $rv[$gl.ActiveCol] = $bk.Active[$b]
+            if ($null -ne $bk.MaxTask[$b]) { $rv[$gl.MaxNameCol] = $bk.MaxTask[$b].Label }
+            Write-XlsxRow $sheet ($gl.First + $b) $rv $rs
+        }
+    }
+    Close-XlsxSheet $sheet $null $null
 }
 
 #endregion
@@ -4953,6 +6791,24 @@ try {
             try { $baseDate = New-Object datetime([int]$dm.Groups['y'].Value, [int]$dm.Groups['m'].Value, [int]$dm.Groups['d'].Value) } catch { }
         }
 
+        # タスク負荷分散の対象: ACCESS = ミドルウェアの access_log (ECS タスクID のフォルダーをタスクとする) /
+        # TRACE = tracelog (ファイル名の IP アドレスをタスクとする。mid/<ECSタスクID>/ 配下の場合は ECS タスクID)
+        $taskSrc = ''; $taskKey = ''; $taskIp = ''
+        if ($analyze) {
+            if ($kind -eq 'MW' -and $logEntry.Name.StartsWith($TaskAccessPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+                $taskSrc = 'ACCESS'
+                $taskKey = $logEntry.Task
+                if ($taskKey -eq '-') { $taskKey = '(mid 直下)' }
+            }
+            elseif ($logEntry.Name.IndexOf($TraceFileWord, $TraceCmp) -ge 0) {
+                $taskSrc = 'TRACE'
+                $taskIp = Get-TaskIpFromName $logEntry.Name
+                if ($kind -eq 'MW' -and $logEntry.Task -ne '-') { $taskKey = $logEntry.Task }
+                elseif ($taskIp.Length -gt 0) { $taskKey = $taskIp }
+                else { $taskKey = '(IP なし) ' + (Get-FormatKey '' $logEntry.Name).Substring(1) }
+            }
+        }
+
         $fileObj = [pscustomobject]@{
             Entry = $entry; ZipPath = $logEntry.ZipPath; Container = $cont; Service = $svc; Kind = $kind; Task = $logEntry.Task
             RelPath = $logEntry.RelPath; Size = $logEntry.Size; BaseDate = $baseDate
@@ -4966,6 +6822,9 @@ try {
             HttpKnown = 0; Http4xx = 0; Http5xx = 0
             # GC ログの解析の対象か (-GcLog 指定時。出力対象のミドルウェアログのうち、ファイル名が gc.log で始まるもの)
             Gc = ($GcLog -and $analyze -and $logEntry.Gc); GcEvents = 0
+            # タスク負荷分散: 集計元 (ACCESS / TRACE / 空文字は対象外)・タスク (ECS タスクID / IP アドレス)・ファイル名の IP アドレス・
+            # 集計先 (Get-TaskLoad)・計数の区分ごとの件数・リクエスト数 (計数の基準の件数)
+            TaskSrc = $taskSrc; TaskKey = $taskKey; TaskIp = $taskIp; TaskLoad = $null; TaskCounts = $null; TaskReq = $null
         }
         if ($analyze) { $files.Add($fileObj) } else { $searchFiles.Add($fileObj) }
     }
@@ -4998,6 +6857,8 @@ try {
     $traceFiles = @($files | Where-Object { $_.Trace })
     $accessFiles = @($files | Where-Object { $_.Access })
     $gcFiles = @($files | Where-Object { $_.Gc })
+    $taskAccessFiles = @($files | Where-Object { $_.TaskSrc -eq 'ACCESS' })
+    $taskTraceFiles = @($files | Where-Object { $_.TaskSrc -eq 'TRACE' })
 
     # 出力ファイル名 (自動): LogReport_<ECSサービス名>_<コンテナ名>_<実行日時>.xlsx
     $autoReportName = $null -eq $outFull
@@ -5081,6 +6942,11 @@ try {
     $sample = New-Object System.Collections.Generic.List[string]
     $pCont = New-Object System.Collections.Generic.List[string]
     $aSb = New-Object System.Text.StringBuilder          # accesslog: 読み込み中の 1 件 (タイムスタンプ行 + 継続行)
+    # タスク負荷分散: 解析中のファイルの分ごとの件数 (access_log: リクエスト・4xx・5xx・ヘルスチェック / tracelog: タイムスタンプ付きの行) と、
+    # access_log の行に出現する IP アドレスの行数
+    $tpMin = New-Object 'System.Collections.Generic.Dictionary[long,int[]]'
+    $tpIps = New-Object 'System.Collections.Generic.Dictionary[string,int]'
+    $tpLineIps = New-Object 'System.Collections.Generic.HashSet[string]'
 
     foreach ($f in $allFiles) {
         $fileNo++
@@ -5122,6 +6988,13 @@ try {
         $isAccess = $f.Access
         $isGc = $f.Gc
         if ($isGc) { Reset-GcParser }
+        # タスク負荷分散: access_log (分ごとのリクエスト数) / tracelog (分ごとのタイムスタンプ付きの行数)
+        $isTaskAccess = ($f.TaskSrc -eq 'ACCESS')
+        $isTaskTrace = ($f.TaskSrc -eq 'TRACE')
+        if ($isTaskAccess -or $isTaskTrace) {
+            $tpMin.Clear(); $tpIps.Clear()
+            $tpZone = ''; $tpUnparsed = 0; $tpNoStatus = 0; $tpSampled = 0; $tpPrevTs = ''; $tpPrevTicks = [long]0; $tpReq = 0
+        }
         $baseDate = $f.BaseDate
         $lineNo = 0
         $chars = [long]0
@@ -5235,6 +7108,62 @@ try {
                         # GC ログ (gc.log*): GC の停止・並行サイクル・JVM の設定を解析する (エラー・警告の解析とは別に行う)
                         if ($isGc) { Read-GcLine $line $lineNo }
 
+                        # access_log (タスク負荷分散): [日/月/年:時:分:秒 タイムゾーン] の時刻を持つ 1 行を 1 リクエストとして、分ごとに数える
+                        # (ログレベルのない形式のため、エラー・警告・SQL の解析は行わない。文字列検索は行う)
+                        if ($isTaskAccess) {
+                            $tpM = $ReTaskTs.Match($line)
+                            if (-not $tpM.Success) { $tpM = $ReTs.Match($line) }    # 行頭の日時 (2026-11-28 10:00:00 など) で始まる書式
+                            if ($tpM.Success -and $tpM.Value -cne $tpPrevTs) {
+                                # 同じ秒の行が続くため、時刻の文字列が前の行と同じ場合は変換を省く
+                                $tpPrevTs = $tpM.Value
+                                $tpPrevTicks = [long]0
+                                $tpT = Get-MatchTime $tpM $baseDate
+                                if ($null -ne $tpT) { $tpPrevTicks = $tpT.Ticks }
+                                if ($tpZone.Length -eq 0 -and $tpM.Groups['z'].Success) { $tpZone = $tpM.Groups['z'].Value }
+                            }
+                            if ($tpM.Success -and $tpPrevTicks -gt 0) {
+                                $lastTicks = $tpPrevTicks
+                                if ($lastTicks -lt $firstTicks) { $firstTicks = $lastTicks }
+                                if ($lastTicks -gt $maxTicks) { $maxTicks = $lastTicks }
+                                $tpKey = $lastTicks - ($lastTicks % $MinuteTicks)
+                                $tpCnt = $null
+                                if (-not $tpMin.TryGetValue($tpKey, [ref]$tpCnt)) { $tpCnt = New-Object int[] 4; $tpMin.Add($tpKey, $tpCnt) }
+                                if ($line.IndexOf($TaskHealthWord, $OrdinalCmp) -ge 0) { $tpCnt[3]++ }
+                                else {
+                                    $tpCnt[0]++
+                                    $tpReq++
+                                    $tpS = $ReTaskStatus.Match($line)
+                                    if ($tpS.Success) {
+                                        $tpSt = $tpS.Groups['st'].Value[0]
+                                        if ($tpSt -eq '5') { $tpCnt[2]++ } elseif ($tpSt -eq '4') { $tpCnt[1]++ }
+                                    }
+                                    else { $tpNoStatus++ }
+                                }
+                                if ($tpSampled -lt $TaskIpSampleLines) {
+                                    # 行に出現する IP アドレス (書式に %A (ローカル IP) を含む場合は、タスクの IP アドレスがすべての行に出現する)
+                                    $tpSampled++
+                                    $tpLineIps.Clear()
+                                    $tpIp = $ReIpv4.Match($line)
+                                    while ($tpIp.Success) {
+                                        if ($tpLineIps.Add($tpIp.Value)) {
+                                            $tpIc = 0
+                                            if ($tpIps.TryGetValue($tpIp.Value, [ref]$tpIc)) { $tpIps[$tpIp.Value] = $tpIc + 1 }
+                                            elseif ($tpIps.Count -lt 256) { $tpIps.Add($tpIp.Value, 1) }
+                                        }
+                                        $tpIp = $tpIp.NextMatch()
+                                    }
+                                }
+                            }
+                            elseif ($len -gt 0 -and $line.Trim().Length -gt 0) { $tpUnparsed++ }
+                            if ($hasSearch) { Write-HitRecord $line $lineNo $lastTicks }
+                            if (($lineNo % 200000) -eq 0) {
+                                $progress['Status'] = ('{0}/{1}  {2}  ({3:N0} 行)' -f $fileNo, $nAll, $f.ZipPath, $lineNo)
+                                if (-not $isGz) { $progress['PercentComplete'] = [int][Math]::Min(100, [Math]::Floor((($doneBytes + [Math]::Min($chars, [long]$f.Size)) * 100) / $totalBytes)) }
+                                Write-Progress @progress
+                            }
+                            continue
+                        }
+
                         $m = $null
                         if ($null -ne $fmtRegex) { $m = $fmtRegex.Match($line) }
                         $knownHeader = $null -ne $m -and $m.Success
@@ -5250,6 +7179,13 @@ try {
                                 $lastTime = $lineTime; $lastTicks = $lineTime.Ticks
                                 if ($lastTicks -lt $firstTicks) { $firstTicks = $lastTicks }
                                 if ($lastTicks -gt $maxTicks) { $maxTicks = $lastTicks }
+                                # tracelog (タスク負荷分散): タイムスタンプ付きの行を分ごとに数える (抽出条件に一致する行がない場合の計数の基準)
+                                if ($isTaskTrace) {
+                                    $tpKey = $lastTicks - ($lastTicks % $MinuteTicks)
+                                    $tpCnt = $null
+                                    if (-not $tpMin.TryGetValue($tpKey, [ref]$tpCnt)) { $tpCnt = New-Object int[] 1; $tpMin.Add($tpKey, $tpCnt) }
+                                    $tpCnt[0]++
+                                }
                             }
                         }
                         if ($hasSearch) { Write-HitRecord $line $lineNo $lastTicks }
@@ -5482,6 +7418,10 @@ try {
                     }
                     if ($isGc) { Complete-GcFile $f }
                     if ($lineNo -gt 0 -and $maxTicks -eq 0 -and -not ($isGc -and ($script:GcNeedAnchor -or $script:CkGc -gt 0))) { $note = 'タイムスタンプ付きの行なし (解析対象外の形式)' }
+                    if ($isTaskAccess) {
+                        if ($lineNo -gt 0 -and $maxTicks -eq 0) { $note = 'access_log の時刻 ([日/月/年:時:分:秒 …]) を認識できる行なし (タスク負荷分散の対象外)' }
+                        elseif ($tpUnparsed -gt 0) { $note = ('access_log の時刻を認識できない行: {0:N0} 行 (リクエスト数に含めていません)' -f $tpUnparsed) }
+                    }
                 }
             }
             if ($null -ne $readError) {
@@ -5489,6 +7429,12 @@ try {
                 $note = '読み込みエラー: ' + $readError.Message
                 Write-Warning ('{0} の解析中にエラーが発生しました: {1}' -f $f.ZipPath, $readError.Message)
                 if ($null -eq $script:Ckpt) { $script:Ckpt = Open-CheckpointWriter $ckTmp $f '' '' }
+            }
+
+            # タスク負荷分散: 分ごとの件数 (access_log: リクエスト・4xx・5xx・ヘルスチェック / tracelog: タイムスタンプ付きの行)
+            if ($isTaskAccess -or $isTaskTrace) {
+                if ($null -eq $script:Ckpt) { $script:Ckpt = Open-CheckpointWriter $ckTmp $f '' '' }
+                Write-TaskLoadRecord $isTaskAccess $tpMin $tpIps $tpZone $tpUnparsed $tpNoStatus $tpSampled
             }
 
             # 終端レコード
@@ -5516,6 +7462,7 @@ try {
         if ($f.Analyze) { $resultText += (' / エラー {0:N0} / 警告 {1:N0} / SQL {2:N0}' -f $script:CkErr, $script:CkWarn, $script:CkSql) }
         if ($isTrace) { $resultText += (' / tracelog 抽出 {0:N0}' -f $script:CkTrace) }
         if ($isAccess) { $resultText += (' / accesslog {0:N0}' -f $script:CkAccess) }
+        if ($isTaskAccess) { $resultText += (' / access_log リクエスト {0:N0}' -f $tpReq) }
         if ($isGc) { $resultText += (' / GC {0:N0}' -f $script:CkGc) }
         if ($hasSearch) { $resultText += (' / 検索一致 {0:N0}' -f $script:CkHit) }
         $resultText += (' ({0:N1} 秒)' -f $fileWatch.Elapsed.TotalSeconds)
@@ -5590,6 +7537,8 @@ $script:GcListUsed = New-Object bool[] $GcListWidth
 $script:GcListSeq = [long]0
 $script:GcFileFirst = -1
 $script:GcFileSpFirst = -1
+# タスク負荷分散: 集計元・コンテナ・サービス・タスクごとの分ごとの件数 (Get-TaskLoad)
+$script:TaskLoads = New-Object 'System.Collections.Generic.Dictionary[string,object]'
 
 Write-Host '[3/4] 解析結果を集計しています'
 $fileNo = 0
@@ -5830,6 +7779,52 @@ if ($GcLog -and $script:GcJvms.Count -gt 0) {
     $gcJvmsTimed = @($script:GcJvms | Where-Object { $_.SeriesCount -gt 0 })
 }
 
+# ----- タスク負荷分散: 集計元 (access_log / tracelog)・コンテナ・サービスごとのタスク別のリクエスト数 -----
+#   時系列グラフの集計単位: -TaskBucketMinutes の指定値。0 (既定) の場合は、最も長いサービスの期間の区間数が $TaskMaxBuckets 以下になる最小の単位
+$taskGroups = @()
+$taskUnit = 0
+$taskUnitText = '-'
+$taskHourTicks = 60 * $MinuteTicks          # タスク負荷時間帯シートの単位 (期間が長い場合は 1 日)
+$taskHourText = '1 時間'
+$taskLayout = $null
+if ($script:TaskLoads.Count -gt 0) {
+    $taskGroups = Get-TaskGroups
+    # 対象ファイルシートの「リクエスト数」: ファイルごとの、計数の基準の件数
+    foreach ($f in $files) {
+        if ($null -eq $f.TaskLoad -or $null -eq $f.TaskCounts) { continue }
+        $basisIdx = $f.TaskLoad['Basis']
+        if ($null -ne $basisIdx) { $f.TaskReq = $f.TaskCounts[[int]$basisIdx] }
+    }
+}
+if ($taskGroups.Length -gt 0) {
+    $longest = [long]0
+    foreach ($g in $taskGroups) { if ($g.WinMinutes -gt $longest) { $longest = $g.WinMinutes } }
+    $taskUnit = $TaskBucketMinutes
+    if ($taskUnit -le 0) {
+        foreach ($candidate in $TaskUnitCandidates) {
+            if ([Math]::Ceiling($longest / [double]$candidate) -le $TaskMaxBuckets) { $taskUnit = $candidate; break }
+        }
+        if ($taskUnit -le 0) { $taskUnit = 1440 * [int][Math]::Ceiling($longest / 1440.0 / $TaskMaxBuckets) }
+    }
+    if (($taskUnit % 1440) -eq 0) { $taskUnitText = ('{0} 日' -f ($taskUnit / 1440)) }
+    elseif (($taskUnit % 60) -eq 0) { $taskUnitText = ('{0} 時間' -f ($taskUnit / 60)) }
+    else { $taskUnitText = ('{0} 分' -f $taskUnit) }
+    if ([Math]::Ceiling($longest / [double]$taskUnit) -gt 5000) {
+        Write-Warning ('タスク負荷分散: ログの期間に対して集計単位 ({0}) が小さく、1 サービスあたり最大 {1:N0} 区間になります。グラフの表示に時間がかかる場合は、-TaskBucketMinutes を大きくしてください。' -f $taskUnitText, [Math]::Ceiling($longest / [double]$taskUnit))
+    }
+    if ($longest -gt 62 * 1440) {
+        # 期間が 2 か月を超える場合は、時間帯別の表を 1 日ごとにする (行数を抑えるため)
+        $taskHourTicks = 1440 * $MinuteTicks
+        $taskHourText = '1 日'
+    }
+    $taskLayout = Get-TaskLayout $taskGroups ([long]$taskUnit * $MinuteTicks)
+    $taskRows = 0
+    foreach ($gl in $taskLayout.Groups) { $taskRows = [Math]::Max($taskRows, $gl.Last) }
+    if ($taskRows -gt $MaxSheetRows) {
+        throw ('タスク負荷データシートが Excel の行数の上限を超えます ({0:N0} 行)。-TaskBucketMinutes を大きくしてください。' -f $taskRows)
+    }
+}
+
 #endregion
 
 #region ---------- 4. Excel 出力 ----------
@@ -5842,6 +7837,8 @@ $scopeNote = ('対象: {0} ／ {1}' -f $scopeContainerText, $scopeServiceText)
 $generatedAt = Get-Date
 $accessCondText = ('ファイル名に {0} を含むアプリケーションログ ({1:N0} ファイル) の XML を列に展開して出力: {2:N0} 行 / XML の項目 {3:N0} 列' -f $AccessFileWord, $accessFiles.Length, $script:AccessTotal, $script:AccessColNames.Count)
 $traceCondText = ('ファイル名に {0} を含むログ ({1:N0} ファイル) のうち、{2} を含み、かつ {3} のいずれかを含む行' -f $TraceFileWord, $traceFiles.Length, $TraceRequired, ($TraceKeywords -join ' / '))
+$taskCondText = ('tracelog {0:N0} ファイル (ファイル名の IP アドレスをタスクとし、{1} と {2} を含む行を 1 リクエストとして数える。ない場合は {3}) ／ access_log {4:N0} ファイル (mid/<ECSタスクID>/ 配下のファイル名が {5} で始まるログの 1 行を 1 リクエストとして数える。{6} を含む行は除く) ／ 時系列グラフの集計単位: {7}' -f $taskTraceFiles.Length, $TraceRequired, $TraceKeywords[0], (($TraceKeywords | Select-Object -Skip 1) -join ' / '), $taskAccessFiles.Length, $TaskAccessPrefix, $TaskHealthWord, $taskUnitText)
+$script:TaskDrawing = $null
 
 function Write-LogWorkbook {
     param([IO.Compression.ZipArchive]$Xlsx)
@@ -5874,6 +7871,7 @@ function Write-LogWorkbook {
         @('SQL のパラメーター (?)', ('SQL 文のあとにカンマ区切りで出力されている実値を ? に埋め込み、そのまま実行できる SQL 文として SQL一覧シートに出力 (置換済 {0:N0} 件 / 未置換 {1:N0} 件)' -f $script:SqlBindCounts[1], $script:SqlBindCounts[2])),
         @('tracelog 抽出条件', $traceCondText),
         @('accesslog 一覧', $accessCondText),
+        @('タスク負荷分散', $taskCondText),
         @('MW エラーの 1 行マージ', ('JBoss の標準エラー出力 ([stderr]) などで 1 行ずつ別のログとして出力されたスタックトレースを、Java のスタックトレースの出力形式 (at 行・... N more・Caused by: など) と、出力元の同一性 (同じログファイル・レベル・ロガー・スレッド、連続する行番号、同じ発生時刻) から 1 件にまとめて集計 ({0:N0} 行 → {1:N0} 件)。まとめる前の行は {2} / {3} シート (グレーアウト) に出力' -f $script:RawErrTotal, (Get-KindTotal 'MW|ERROR'), $MwErrRawAnalysis, $MwErrRawList))
     )
     if ($GcLog) {
@@ -5989,6 +7987,26 @@ function Write-LogWorkbook {
         Write-XlsxRow $sheet $r @(('※ JVM (ECS タスク) ごとの評価・所見・グラフは「{0}」「{1}」「{2}」シートを参照してください。' -f $GcSheetAnalysis, $GcSheetFindings, $GcSheetChart)) @($S_NOTE)
     }
 
+    # タスク負荷分散 (tracelog / access_log): コンテナ × ECS サービス × 集計元ごと
+    if (($taskAccessFiles.Length + $taskTraceFiles.Length) -gt 0) {
+        $r += 2
+        Write-XlsxRow $sheet $r @('■ タスク負荷分散 (tracelog / access_log)', $null, $null, $null, $null, $null, $null, $null) @($S_SECTION, $S_SECTION, $S_SECTION, $S_SECTION, $S_SECTION, $S_SECTION, $S_SECTION, $S_SECTION) 22
+        $r++
+        Write-XlsxRow $sheet $r @('コンテナ', 'ECS サービス', '集計元', 'タスク数', 'リクエスト数', ('最大の割合 (%)' + "`n" + '(均等時の割合)'), ('偏り' + "`n" + '(最大 ÷ 平均)'), '判定') @($S_HEADER, $S_HEADER, $S_HEADER, $S_HEADER, $S_HEADER, $S_HEADER, $S_HEADER, $S_HEADER) 32
+        if ($taskGroups.Length -eq 0) {
+            $r++
+            Write-XlsxRow $sheet $r @('tracelog・access_log に、リクエストの時刻を認識できる行がありませんでした。') @($S_NOTE)
+        }
+        foreach ($g in $taskGroups) {
+            $r++
+            $hiS = $S_DEC2
+            if ($g.RatioMax -ge $TaskBalanceNote) { $hiS = $S_DEC2_ALERT }
+            Write-XlsxRow $sheet $r @($g.Container, $g.Service, $g.SrcLabel, $g.N, $g.Total, ('{0:N1} ({1:N1})' -f $g.MaxShare, $g.EvenShare), (Get-TaskNum $g.RatioMax), $g.Judge) @($S_TEXT, $S_TEXT, $S_WRAP, $S_INT, $S_INT, $S_CENTER, $hiS, $TaskJudgeStyles[$g.JudgeLevel])
+        }
+        $r++
+        Write-XlsxRow $sheet $r @(('※ 分析・グラフ・1 時間ごとの表・ECS メトリクスとの突き合わせ (確認すべきタスクID) は「{0}」「{1}」「{2}」「{3}」シートを参照してください。' -f $TaskSheetAnalysis, $TaskSheetChart, $TaskSheetHourly, $TaskSheetEcs)) @($S_NOTE)
+    }
+
     $r += 2
     Write-XlsxRow $sheet $r @('■ 原因分類別件数', $null, $null, $null, $null, $null, $null, $null) @($S_SECTION, $S_SECTION, $S_SECTION, $S_SECTION, $S_SECTION, $S_SECTION, $S_SECTION, $S_SECTION) 22
     $r++
@@ -6071,6 +8089,12 @@ function Write-LogWorkbook {
         $sheetGuide += , @($GcSheetCause, 'GC ログ: JVM ごとの GC の種別・原因別の回数・停止時間と、原因の説明')
         $sheetGuide += , @($GcSheetGuide, 'GC ログ: GC の種類・指標の見方と判定基準の説明')
     }
+    if ($taskGroups.Length -gt 0) {
+        $sheetGuide += , @($TaskSheetAnalysis, 'tracelog・access_log: ECS サービスごとのタスクへの負荷分散の状況 (タスク数・割合・偏りの判定)、1 タスクに集中した場合 (全タスクの合計) と分散後の負荷の比較 (ピーク 1 分・ピーク 1 時間・期間全体)、所見')
+        $sheetGuide += , @($TaskSheetChart, ('タスク負荷: 全サービスの比較と、サービスごとのタスク別のリクエスト数の推移・1 タスクに集中した場合と分散後の負荷の推移 ({0}ごと)・タスク別のリクエスト数 (期間全体) のグラフと表' -f $taskUnitText))
+        $sheetGuide += , @($TaskSheetHourly, ('タスク負荷: サービスごと・{0}ごとのタスク別のリクエスト数 (件数が多いほど濃い色)、合計 (1 タスクに集中した場合)、偏り' -f $taskHourText))
+        $sheetGuide += , @($TaskSheetEcs, 'タスク負荷: ECS メトリクス (Container Insights の CPU・メモリ) と突き合わせるための、確認すべきタスクID と時間帯 (ログの時刻・UTC)・リクエスト数、ピーク時刻のタスク別の件数、ECS タスクID と IP アドレスの対応、1 タスクに集中した場合の CPU の試算、CloudWatch での確認方法')
+    }
     $sheetGuide += , @('SQL一覧 / SQL集計', 'ログに出力された SQL クエリの一覧 (パラメーター ? を実値に置き換えた、そのまま実行できる形式。出力時刻・ファイル・行番号) と、同一 SQL ごとの集計')
     $sheetGuide += , @($TraceSheetName, ('ファイル名に {0} を含むログから抽出した、{1} を含み、かつ {2} を含む行の一覧 (出力日時・ファイル・行番号)' -f $TraceFileWord, $TraceRequired, ($TraceKeywords -join ' / ')))
     $sheetGuide += , @($AccessSheetName, ('ファイル名に {0} を含むアプリケーションログの XML を、要素・属性ごとの列に展開した一覧 (出力日時・ファイル・行番号。1 件 1 行)' -f $AccessFileWord))
@@ -6078,6 +8102,7 @@ function Write-LogWorkbook {
         $sheetGuide += , @('検索結果', '-SearchText で指定した文字列を含む行の一覧 (時刻・ファイル・行番号)')
     }
     $sheetGuide += , @('グラフデータ', 'グラフの元データ (表示期間ごとの ECS サービス別件数・集計単位ごとの時間帯別件数)')
+    if ($taskGroups.Length -gt 0) { $sheetGuide += , @($TaskSheetData, 'タスク負荷グラフの元データ (全サービスの比較・サービスごとのタスク別の時系列)') }
     $sheetGuide += , @('対象ファイル', '読み込んだログファイルの一覧 (ログ形式・行数・期間・件数)')
     $sheetGuide += , @(($MwErrRawAnalysis + ' / ' + $MwErrRawList), 'グレーアウト (参考): ミドルウェアログのエラーの、1 行マージ前の分析・一覧 (ログ 1 行ごと)')
     foreach ($sg in $sheetGuide) {
@@ -6838,6 +8863,9 @@ function Write-LogWorkbook {
         Write-TableSheet -Zip $xlsx -Name $GcSheetGuide -Title 'GC 解説 (GC の種類・指標の見方)' -Note 'GC分析・GC所見・GCグラフ・GC時系列・GC一覧・GC原因別の各シートの指標と、所見の判定基準の説明' -NoteIsAlert $false -Columns $cols -Rows $rows
     }
 
+    # ===== タスク負荷分散 (tracelog / access_log がある場合) =====
+    if ($taskGroups.Length -gt 0) { Write-TaskSheets $xlsx }
+
     # ===== SQL一覧 =====
     $items = Get-TimeSortedRows $script:SqlRows
     $cols = @(
@@ -7068,6 +9096,9 @@ function Write-LogWorkbook {
     }
     Close-XlsxSheet $sheet $null $null
 
+    # ===== タスク負荷データ (タスク負荷グラフの元データ) =====
+    if ($taskGroups.Length -gt 0) { Write-TaskDataSheet $xlsx $taskGroups $taskLayout }
+
     # ===== 対象ファイル =====
     $rows = New-Object 'System.Collections.Generic.List[object[]]'
     foreach ($f in $allFiles) {
@@ -7081,13 +9112,15 @@ function Write-LogWorkbook {
         if ($f.Analyze -and $f.Kind -eq 'MW') { $rawErr = $f.RawErr }
         $gcEv = $null
         if ($f.Gc) { $gcEv = $f.GcEvents }
+        $taskInfo = $null
+        if ($f.TaskSrc.Length -gt 0) { $taskInfo = ('{0}: {1}' -f $TaskSrcShort[$f.TaskSrc], $f.TaskKey) }
         $rows.Add(@($KindLabel[$f.Kind], $f.Container, $f.Service, $f.Task, $f.ZipPath, $f.Size, $f.Lines, $f.First, $f.Last, $f.Err, $f.Warn, $f.Sql, $f.Note,
-                $mode, $f.Format, $f.FormatBy, $f.Hits, $traceHits, $accessRows, $rawErr, $gcEv))
+                $mode, $f.Format, $f.FormatBy, $f.Hits, $traceHits, $accessRows, $rawErr, $gcEv, $taskInfo, $f.TaskReq))
     }
     # 調査対象から除外したファイル (読み込んでいないため、パスとサイズのみ)
     foreach ($x in $excludedFiles) {
         $rows.Add(@('-', $x.Container, $x.Service, '-', $x.ZipPath, $x.Size, $null, $null, $null, $null, $null, $null, 'mid 配下の perf フォルダー内のため調査対象外',
-                '除外', '-', '-', $null, $null, $null, $null, $null))
+                '除外', '-', '-', $null, $null, $null, $null, $null, $null, $null))
     }
     $cols = New-Object System.Collections.Generic.List[object]
     $cols.Add(@{ H = 'No'; W = 6; S = $S_INT; I = -1 })
@@ -7110,6 +9143,10 @@ function Write-LogWorkbook {
     $cols.Add(@{ H = ('tracelog' + "`n" + '抽出行数'); W = 11; S = $S_INT; I = 17 })
     $cols.Add(@{ H = ('accesslog' + "`n" + '出力行数'); W = 11; S = $S_INT; I = 18 })
     if ($GcLog) { $cols.Add(@{ H = ('GC' + "`n" + 'イベント数'); W = 11; S = $S_INT; I = 20 }) }
+    if (($taskAccessFiles.Length + $taskTraceFiles.Length) -gt 0) {
+        $cols.Add(@{ H = ('タスク負荷分散' + "`n" + '(集計元: タスク)'); W = 30; S = $S_TEXT; I = 21 })
+        $cols.Add(@{ H = ('リクエスト数' + "`n" + '(タスク負荷分散)'); W = 13; S = $S_INT; I = 22 })
+    }
     if ($hasSearch) { $cols.Add(@{ H = '検索一致行数'; W = 13; S = $S_INT; I = 16 }) }
     $cols.Add(@{ H = '備考'; W = 50; S = $S_ALERT_B; I = 12 })
     $note = ('{0} ／ 解析対象 {1:N0} ファイル ／ {2:N0} 行' -f $scopeNote, $files.Length, $totalLines)
@@ -7141,6 +9178,7 @@ function Write-LogWorkbook {
     $drawings = New-Object System.Collections.Generic.List[object]
     $drawings.Add(@{ SheetNo = $chartSheetNo; Anchors = $anchors; Charts = $chartXmls })
     if ($gcChartSheetNo -gt 0) { $drawings.Add(@{ SheetNo = $gcChartSheetNo; Anchors = $gcAnchors; Charts = $gcChartXmls }) }
+    if ($null -ne $script:TaskDrawing) { $drawings.Add(@{ SheetNo = $script:TaskDrawing.SheetNo; Anchors = $script:TaskDrawing.Anchors; Charts = $script:TaskDrawing.Charts }) }
     $chartTotal = 0
     for ($d = 0; $d -lt $drawings.Count; $d++) {
         $dr = $drawings[$d]
@@ -7272,6 +9310,11 @@ $traceParts = New-Object System.Collections.Generic.List[string]
 for ($i = 0; $i -lt $TraceKeywords.Length; $i++) { $traceParts.Add(('{0} {1:N0} 行' -f $TraceKeywords[$i], $script:TraceCounts[$i])) }
 Write-Host ('tracelog 抽出   : {0:N0} 行 ({1}) ／ 対象 {2:N0} ファイル' -f $script:TraceTotal, ($traceParts.ToArray() -join ' / '), $traceFiles.Length)
 Write-Host ('accesslog 一覧  : {0:N0} 行 (XML の項目 {1:N0} 列) ／ 対象 {2:N0} ファイル' -f $script:AccessTotal, $script:AccessColNames.Count, $accessFiles.Length)
+if (($taskAccessFiles.Length + $taskTraceFiles.Length) -gt 0) {
+    $taskWarn = @($taskGroups | Where-Object { $_.JudgeLevel -ge 2 }).Length
+    $taskNote = @($taskGroups | Where-Object { $_.JudgeLevel -eq 1 }).Length
+    Write-Host ('タスク負荷分散  : access_log {0:N0} ファイル / tracelog {1:N0} ファイル ／ {2:N0} 件 (サービス × 集計元) ／ 偏りあり {3:N0} 件・やや偏り・分散なし {4:N0} 件' -f $taskAccessFiles.Length, $taskTraceFiles.Length, $taskGroups.Length, $taskWarn, $taskNote)
+}
 if ($excludedFiles.Count -gt 0) {
     Write-Host ('除外 (mid/perf) : {0:N0} ファイル' -f $excludedFiles.Count)
 }
