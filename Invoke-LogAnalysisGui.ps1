@@ -43,10 +43,10 @@ Add-Type -AssemblyName System.IO.Compression.FileSystem
 $AppTitle = 'ログ調査ツール'
 $ToolRoot = $PSScriptRoot
 $MainScript = Join-Path $ToolRoot 'Invoke-LogAnalysis.ps1'
+$ArchiveScript = Join-Path $ToolRoot 'LogArchive.ps1'
 $DefaultInputDir = Join-Path $ToolRoot 'input'      # zip ファイルを選ぶときに開くフォルダー
 $DefaultOutputDir = Join-Path $ToolRoot 'output'    # 出力先フォルダーの既定値
 
-. (Join-Path $ToolRoot 'LogArchive.ps1')
 $KnownServices = @('inter-api', 'intra-api', 'intra-web', 'sf-api')    # zip ファイルを選ぶ前に一覧に表示する ECS サービス
 
 # 配色 (Invoke-LogAnalysis.ps1 が出力する Excel と同じモノトーン基調)
@@ -108,7 +108,7 @@ function ConvertTo-FullPath {
 
 function Test-SamePath {
     param([string]$A, [string]$B)
-    return [string]::Equals($A.TrimEnd('\'), $B.TrimEnd('\'), [System.StringComparison]::OrdinalIgnoreCase)
+    return [string]::Equals($A.TrimEnd('\', '/'), $B.TrimEnd('\', '/'), [System.StringComparison]::OrdinalIgnoreCase)
 }
 
 function Format-Elapsed {
@@ -247,8 +247,13 @@ function New-MainForm {
     param([string]$InitialZip)
     $ui = $script:Ui
 
+    $ownedFonts = New-Object System.Collections.Generic.List[System.Drawing.Font]
     $font = New-Object System.Drawing.Font('Meiryo UI', [single]9)
-    if ($font.Name -ne 'Meiryo UI') { $font = [System.Drawing.SystemFonts]::MessageBoxFont }
+    if ($font.Name -ne 'Meiryo UI') {
+        $font.Dispose()
+        $font = [System.Drawing.SystemFonts]::MessageBoxFont
+    }
+    $ownedFonts.Add($font)
     $em = $font.Height                                   # 寸法の基準 (文字の高さ。画面の拡大率に合わせて大きくなる)
     $gap = [int][Math]::Ceiling($em * 0.4)
     $contentWidth = $em * 38
@@ -256,7 +261,10 @@ function New-MainForm {
     $ui.Em = $em
     $ui.ButtonHeight = [int][Math]::Ceiling($em * 1.8)
     $fontBold = New-Object System.Drawing.Font($font, [System.Drawing.FontStyle]::Bold)
+    $ownedFonts.Add($fontBold)
     $fontTitle = New-Object System.Drawing.Font($font.FontFamily, [single]($font.SizeInPoints * 1.4), [System.Drawing.FontStyle]::Bold, [System.Drawing.GraphicsUnit]::Point)
+    $ownedFonts.Add($fontTitle)
+    $ui.OwnedFonts = $ownedFonts
 
     $form = New-Object System.Windows.Forms.Form
     $form.Name = 'MainForm'
@@ -936,6 +944,13 @@ if (-not (Test-Path -LiteralPath $MainScript -PathType Leaf)) {
     Show-Message $msg ([System.Windows.Forms.MessageBoxIcon]::Error)
     exit 1
 }
+if (-not (Test-Path -LiteralPath $ArchiveScript -PathType Leaf)) {
+    $msg = "共通スクリプトが見つかりません。`n$ArchiveScript`n`nこのスクリプトと同じフォルダーに LogArchive.ps1 を置いてください。"
+    Write-Host $msg -ForegroundColor Red
+    Show-Message $msg ([System.Windows.Forms.MessageBoxIcon]::Error)
+    exit 1
+}
+. $ArchiveScript
 
 # input / output フォルダーがなければ作成する (作成できない場合も画面は表示する)
 foreach ($dir in @($DefaultInputDir, $DefaultOutputDir)) {
@@ -977,6 +992,9 @@ try {
 }
 finally {
     $form.Dispose()
+    if ($script:Ui.ContainsKey('OwnedFonts')) {
+        foreach ($f in $script:Ui.OwnedFonts) { if ($null -ne $f) { $f.Dispose() } }
+    }
 }
 
 #endregion
