@@ -425,6 +425,131 @@ continuation NEEDLE
     $summaryText = ($rate['サマリー'].InnerText)
     Assert-Equal $true ($summaryText.Contains('総合評価') -and $summaryText.Contains('データ品質') -and $summaryText.Contains('読み込みエラーはありません')) 'サマリーの評価とデータ品質'
     Assert-Equal $true ($summaryText.Contains('重大 0 個、警告 0 個、注意 2 個、良好 0 個')) 'GC の総合評価の内訳'
+
+    # JSON の不正エスケープ (\p, \xZZ, \u12) と \/ や \uXXXX エスケープ日本語で例外を出さずに解析できること
+    $jsonZip = Join-Path $caseDir 'json-escape.zip'
+    New-LogZip $jsonZip @{
+        'front/logs/api/app.log' = @'
+{"level":"INFO","timestamp":"2026-11-11T10:00:00.000","message":"url https:\/\/example.com\/a \u4f8b\u5916\u304c\u767a\u751f\u3057\u307e\u3057\u305f"}
+{"level":"ERROR","timestamp":"2026-11-11T10:00:01.000","message":"bad escape \p \xZZ \u12","stack_trace":"java.lang.RuntimeException: boom\n\tat a.B(B.java:1) \u12"}
+'@
+    }
+    [void](& $analyzer -ZipPath $jsonZip -OutputPath $report)
+    $jsonSheets = Read-Report $report
+    Assert-Equal '2' ($jsonSheets['サマリー'].row | Where-Object { $_.FirstChild.InnerText -eq '合計' }).c[2].InnerText 'JSON 不正エスケープと \uXXXX の AP エラー件数'
+    $jRow1 = Get-TableRow $jsonSheets['AP_エラー一覧'] 5
+    $jRow2 = Get-TableRow $jsonSheets['AP_エラー一覧'] 6
+    Assert-Equal $true ($jRow1['エラーの内容 (メッセージ)'].Contains('https://example.com/a') -and $jRow1['エラーの内容 (メッセージ)'].Contains('例外が発生しました')) 'JSON の \/ と \uXXXX の復元'
+    Assert-Equal $true ($jRow2['エラーの内容 (メッセージ)'].Contains('\p \xZZ \u12')) 'JSON の不正エスケープを安全に保持'
+
+    # GC デコレーターキャッシュ ([100ms] vs [100s]、同一時刻での稼働時間巻き戻り) と昇格失敗/並行マーキング中止の初回時刻、GC一覧上限の判定
+    $gcEdgeZip = Join-Path $caseDir 'gc-edge.zip'
+    New-LogZip $gcEdgeZip ([ordered]@{
+        'front/logs/api/mid/unit/gc.log' = @'
+[100ms][info][gc] GC(0) Pause Young (Normal) (G1 Evacuation Pause) 30M->10M(100M) 5.0ms
+[100s][info][gc] GC(1) Pause Young (Normal) (G1 Evacuation Pause) 40M->12M(100M) 5.0ms
+'@
+        'front/logs/api/mid/samets/gc.log' = @'
+[2026-11-11T10:00:00.000+0900][100.000s][info][gc] GC(10) Pause Young (Normal) (G1 Evacuation Pause) 30M->10M(100M) 5.0ms
+[2026-11-11T10:00:00.000+0900][0.500s][info][gc] GC(0) Pause Young (Normal) (G1 Evacuation Pause) 80M->70M(100M) 5.0ms
+'@
+        'front/logs/api/mid/promofail/gc.log' = '2026-11-11T10:05:00.000+0900: 10.000: [GC (Allocation Failure) (promotion failed) [ParNew: 10000K->10000K(10000K), 0.0500000 secs] 50000K->50000K(100000K), 0.0500000 secs]'
+        'front/logs/api/mid/markabort/gc.log' = '[2026-11-11T10:06:00.000+0900][12.000s][info][gc] GC(2) Concurrent Mark Abort'
+    })
+    [void](& $analyzer -ZipPath $gcEdgeZip -OutputPath $report -GcLog)
+    $gcEdge = Read-Report $report
+    $edgeJvms = @{}
+    foreach ($rn in 5..8) {
+        $rec = Get-TableRow $gcEdge['GC分析'] $rn
+        $edgeJvms[$rec['ECS タスクID']] = $rec
+    }
+    Assert-Equal $true ($edgeJvms.samets['JVM の起動・再起動・停止'].Contains('再起動 1 回')) '同一壁時計時刻での稼働時間巻き戻り再起動'
+    $unitRows = @((Get-SheetRows $gcEdge['GC一覧']).ToArray() | Where-Object { $_['F'] -eq 'unit' })
+    Assert-Equal '0.1,100' (($unitRows | ForEach-Object { $_['C'] }) -join ',') 'GC デコレーター [100ms] と [100s] のキャッシュ分離'
+    $edgeFindings = @((Get-SheetRows $gcEdge['GC所見']).ToArray())
+    $pfFind = @($edgeFindings | Where-Object { $_['E'] -eq 'promofail' -and $_['F'] -eq '退避失敗・昇格失敗' })
+    $maFind = @($edgeFindings | Where-Object { $_['E'] -eq 'markabort' -and $_['F'] -eq '退避失敗・昇格失敗' })
+    Assert-Equal '2026/11/11 10:05:00' $pfFind[0]['J'] '昇格失敗の関連する時刻'
+    Assert-Equal '2026/11/11 10:06:00' $maFind[0]['J'] '並行マーキング中止の関連する時刻'
+
+    # GC一覧の省略判定 (時刻不明イベント・JVM 起動行を含む場合も実出力行数と一致させる)
+    $gcCapZip = Join-Path $caseDir 'gc-cap.zip'
+    New-LogZip $gcCapZip @{
+        'front/logs/api/mid/cap/gc.log' = @'
+[2026-11-11T10:00:00.000+0900][0.000s][info][gc] Using G1
+[2026-11-11T10:00:01.000+0900][1.000s][info][gc] GC(0) Pause Young (Normal) (G1 Evacuation Pause) 30M->10M(100M) 5.0ms
+[2026-11-11T10:00:02.000+0900][2.000s][info][gc] GC(1) Pause Young (Normal) (G1 Evacuation Pause) 30M->10M(100M) 5.0ms
+[GC (Allocation Failure) [PSYoungGen: 1024K->512K(2048K)] 1024K->512K(4096K), 0.0050000 secs]
+'@
+    }
+    [void](& $analyzer -ZipPath $gcCapZip -OutputPath $report -GcLog -MaxGcRows 3)
+    $gcCapExact = Read-Report $report
+    $capNoteExact = ($gcCapExact['サマリー'].row | Where-Object { $_.FirstChild.InnerText -eq '一覧の上限' }).c[1].InnerText
+    Assert-Equal '一覧シートの出力上限による省略はありません。' $capNoteExact 'GC一覧がちょうど上限一致・時刻不明イベントありで誤警告しない'
+    [void](& $analyzer -ZipPath $gcCapZip -OutputPath $report -GcLog -MaxGcRows 2)
+    $gcCapCut = Read-Report $report
+    $capNoteCut = ($gcCapCut['サマリー'].row | Where-Object { $_.FirstChild.InnerText -eq '一覧の上限' }).c[1].InnerText
+    Assert-Equal $true ($capNoteCut.Contains('GC一覧 は 3 行中 2 行')) 'GC一覧の実際の省略件数を正確に報告'
+
+    # 非約数の -TaskBucketMinutes (7 分) で不要な空バケットを大量生成しないこと、および長期 access_log の行数上限事前検証
+    $taskEdgeZip = Join-Path $caseDir 'task-edge.zip'
+    New-LogZip $taskEdgeZip @{
+        'front/logs/api/mid/task1/access_log.log' = @'
+10.0.0.1 - - [11/Nov/2026:10:05:00 +0900] "GET /a HTTP/1.1" 200 10
+10.0.0.1 - - [11/Nov/2026:10:25:00 +0900] "GET /a HTTP/1.1" 200 10
+'@
+    }
+    [void](& $analyzer -ZipPath $taskEdgeZip -OutputPath $report -TaskBucketMinutes 7)
+    $taskEdge = Read-Report $report
+    $taskDataRows = @($taskEdge['タスク負荷データ'].row).Count
+    Assert-Equal $true ($taskDataRows -lt 25) "非約数 TaskBucketMinutes=7 で過剰な先頭空区間を作らない (実際: $taskDataRows 行)"
+
+    $longTaskZip = Join-Path $caseDir 'long-task.zip'
+    New-LogZip $longTaskZip @{
+        'front/logs/api/mid/task1/access_log.log' = @'
+10.0.0.1 - - [01/Jan/2022:00:00:00 +0900] "GET /a HTTP/1.1" 200 10
+10.0.0.1 - - [01/Jan/2026:00:00:00 +0900] "GET /a HTTP/1.1" 200 10
+'@
+    }
+    Assert-Fails { & $analyzer -ZipPath $longTaskZip -OutputPath $report -TaskBucketMinutes 1 -WarningAction SilentlyContinue } 'Excel の行数の上限を超えます'
+    Assert-Equal $true ([IO.File]::Exists((Join-Path ($longTaskZip + '.work') '000001.ckpt'))) 'タスク負荷データの行数超過時も再開データを保持'
+
+    # サービス名の大文字・小文字の統一 (サマリー / グラフデータ / タスク負荷分散) と検索専用ファイルの「時刻の範囲」除外
+    $caseZip = Join-Path $caseDir 'case-service.zip'
+    New-LogZip $caseZip ([ordered]@{
+        'front/logs/API/app1.log' = '2026-11-11 10:00:00,000 ERROR [app] (t) err-upper'
+        'front/logs/api/app2.log' = '2026-11-11 10:01:00,000 ERROR [app] (t) err-lower'
+        'front/logs/API/mid/task1/access_log.1.log' = '10.0.0.1 - - [11/Nov/2026:10:00:00 +0900] "GET /a HTTP/1.1" 200 10'
+        'front/logs/api/mid/task1/access_log.2.log' = '10.0.0.1 - - [11/Nov/2026:10:01:00 +0900] "GET /b HTTP/1.1" 200 10'
+        'extra/searchonly.log' = '2026-11-11 10:02:00,000 INFO [other] NEEDLE'
+    })
+    [void](& $analyzer -ZipPath $caseZip -OutputPath $report -SearchText NEEDLE)
+    $caseSheets = Read-Report $report
+    Assert-Equal '2' ($caseSheets['サマリー'].row | Where-Object { $_.FirstChild.InnerText -eq '合計' }).c[2].InnerText 'サービス名大小文字の統合 (サマリー)'
+    $timeRangeNote = ($caseSheets['サマリー'].row | Where-Object { $_.FirstChild.InnerText -eq '時刻の範囲' }).c[1].InnerText
+    Assert-Equal $true ($timeRangeNote.Contains('4 / 4 です')) '時刻の範囲に検索専用ファイルを混ぜない'
+    $graphSvcRow = ($caseSheets['グラフデータ'].row | Where-Object r -eq 6).c
+    Assert-Equal '2' $graphSvcRow[1].InnerText 'サービス名大小文字の統合 (グラフデータ 直近 3 日間)'
+    $taskCaseRow = @((Get-SheetRows $caseSheets['タスク負荷分散']).ToArray() | Where-Object { $_['E'] -like 'access_log*' })[0]
+    Assert-Equal '1' $taskCaseRow['F'] 'サービス名大小文字の統合 (同一タスクの統合)'
+    Assert-Equal '2' $taskCaseRow['H'] 'サービス名大小文字の統合 (リクエスト数合計)'
+
+    # 配置スクリプトの構文・PowerShell 5.1 互換性・文字コード (UTF-8 BOM / bat の ASCII+CRLF) を検証する
+    $ps7AstTypes = @('TernaryExpressionAst', 'PipelineChainAst')
+    foreach ($rel in 'Invoke-LogAnalysis.ps1', 'Invoke-LogAnalysisGui.ps1', 'LogArchive.ps1', 'tests/Test-LogAnalysis.ps1') {
+        $full = Join-Path $toolRoot $rel
+        $raw = [IO.File]::ReadAllBytes($full)
+        Assert-Equal $true ($raw.Length -ge 3 -and $raw[0] -eq 0xEF -and $raw[1] -eq 0xBB -and $raw[2] -eq 0xBF) "$rel は UTF-8 (BOM 付き)"
+        $tks = $null; $perrs = $null
+        $ast = [System.Management.Automation.Language.Parser]::ParseFile($full, [ref]$tks, [ref]$perrs)
+        Assert-Equal 0 $perrs.Count "$rel の構文エラーなし"
+        Assert-Equal 0 @($ast.FindAll({ param($n) $ps7AstTypes -contains $n.GetType().Name }, $true)).Count "$rel に PowerShell 7 専用構文なし"
+        Assert-Equal 0 @($tks | Where-Object { $_.Kind -in @('QuestionQuestion', 'QuestionQuestionEquals') }).Count "$rel に ?? 演算子なし"
+    }
+    $batBytes = [IO.File]::ReadAllBytes((Join-Path $toolRoot 'Invoke-LogAnalysis.bat'))
+    Assert-Equal 0 @($batBytes | Where-Object { $_ -gt 127 }).Count 'Invoke-LogAnalysis.bat は ASCII のみ'
+    Assert-Equal 0 ([regex]::Matches([Text.Encoding]::ASCII.GetString($batBytes), '(?<!\r)\n')).Count 'Invoke-LogAnalysis.bat は CRLF'
+
     Write-Host '回帰テストに成功しました。'
 }
 finally {
