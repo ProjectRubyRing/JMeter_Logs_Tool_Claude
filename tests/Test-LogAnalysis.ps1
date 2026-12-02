@@ -65,6 +65,42 @@ function Get-TableRow($Sheet, [int]$Number = 5) {
     return $record
 }
 
+function Get-TableCellStyles($Sheet, [int]$Number = 5) {
+    $styles = @{}
+    $headers = @{}
+    foreach ($cell in ($Sheet.row | Where-Object r -eq 4).c) {
+        $headers[($cell.r -replace '\d+$')] = $cell.InnerText.Replace("`n", '')
+    }
+    foreach ($cell in ($Sheet.row | Where-Object r -eq $Number).c) {
+        $styles[$headers[($cell.r -replace '\d+$')]] = $cell.GetAttribute('s')
+    }
+    return $styles
+}
+
+function Get-HeaderCellStyles($Sheet) {
+    $styles = @{}
+    foreach ($cell in ($Sheet.row | Where-Object r -eq 4).c) {
+        $styles[$cell.InnerText.Replace("`n", '')] = $cell.GetAttribute('s')
+    }
+    return $styles
+}
+
+function Get-TableRows($Sheet) {
+    $headers = @{}
+    foreach ($cell in ($Sheet.row | Where-Object r -eq 4).c) {
+        $headers[($cell.r -replace '\d+$')] = $cell.InnerText.Replace("`n", '')
+    }
+    $list = [Collections.Generic.List[object]]::new()
+    foreach ($row in ($Sheet.row | Where-Object { [int]$_.r -gt 4 })) {
+        $record = @{}
+        foreach ($cell in $row.c) {
+            $record[$headers[($cell.r -replace '\d+$')]] = $cell.InnerText
+        }
+        $list.Add($record)
+    }
+    return , $list.ToArray()
+}
+
 function Test-HttpSummary($Summary) {
     $section = $Summary.row | Where-Object { $_.FirstChild.InnerText -eq '■ accesslog の HTTP 応答状況' }
     $row = $section.NextSibling.NextSibling
@@ -533,6 +569,177 @@ continuation NEEDLE
     $taskCaseRow = @((Get-SheetRows $caseSheets['タスク負荷分散']).ToArray() | Where-Object { $_['E'] -like 'access_log*' })[0]
     Assert-Equal '1' $taskCaseRow['F'] 'サービス名大小文字の統合 (同一タスクの統合)'
     Assert-Equal '2' $taskCaseRow['H'] 'サービス名大小文字の統合 (リクエスト数合計)'
+
+    # ------------------------------------------------------------------
+    # 新機能テスト:
+    #   1) AP tracelog XML (CA Dump!! + <ErrorFlag> 強調 + Expand / Raw 切替)
+    #   2) AP accesslog XML (<IPADDRESS>...<CA_ERRORFLG> + Expand / Raw 切替 + CA_ERRORFLG 必須展開)
+    #   3) MW access_log 集計 (JMeter / ヘルスチェック / 通常リクエスト の IP別・時間帯別・ステータス別・詳細集計)
+    #   4) モード切替時のチェックポイント再解析
+    # ------------------------------------------------------------------
+    $featZip = Join-Path $caseDir 'features.zip'
+    $featWork = Join-Path $caseDir 'feat-work'
+    $taskId1 = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+    $taskId2 = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'
+    New-LogZip $featZip ([ordered]@{
+        'front/logs/esys/tracelog-10.3.193.122.2026-12-02-05' = @'
+2026-12-02 05:00:25.100 INFO [http-1] c.e.ApiAuthInterceptor - RequestHeaders: {host=esys}
+2026-12-02 05:00:26.000,No MainBean,,jp.iwin.base.bolero.interceptor.IBORequestCycleInterceptorImpl,Plain line with List<String>
+2026-12-02 05:00:26.500,No MainBean,,jp.iwin.base.bolero.interceptor.IBORequestCycleInterceptorImpl,CA Dump!!,<CA><InfraHeader><ErrorFlag>0</ErrorFlag><ReqId>REQ-OK</ReqId></InfraHeader><Body><Item>normal</Item></Body></CA>
+2026-12-02 05:00:26.983,No MainBean,,jp.iwin.base.bolero.interceptor.IBORequestCycleInterceptorImpl,CA Dump!!,<CA><InfraHeader><ErrorFlag>1</ErrorFlag><ReqId>REQ-ERR</ReqId></InfraHeader><Body><Item>failed</Item></Body></CA>
+2026-12-02 05:00:27.500,No MainBean,,jp.iwin.base.bolero.interceptor.IBORequestCycleInterceptorImpl,CA Dump!!,<CA><InfraHeader><ErrorFlag>true</ErrorFlag><ReqId>REQ-TRUNC</ReqId>
+2026-12-02 05:00:28.000 ERROR [http-1] sample.Err - boom
+    at sample.Err.<init>(Err.java:10)
+'@
+        'front/logs/esys/accesslog-10.3.193.122.2026-12-02-11' = @'
+2026-12-02 11:34:02.025,<IPADDRESS>10.16.100.183</IPADDRESS><USER>u01</USER><CA_ERRORFLG>0</CA_ERRORFLG><API>/iwinmichl/api_esys/pas</API>
+2026-12-02 11:34:03.100,<IPADDRESS>10.16.100.184</IPADDRESS><USER>u02</USER><CA_ERRORFLG>1</CA_ERRORFLG><API>/iwinmichl/api_esys/pas</API>
+2026-12-02 11:34:04.200 INFO [access] <log><status>500</status><CA_ERRORFLG>0</CA_ERRORFLG></log>
+'@
+        "front/logs/esys/mid/$taskId1/access_log.log" = @'
+10.19.128.123 - - [02/Dec/2026:00:00:13 +0900] "GET /iwinmichl/healthcheck HTTP/1.1" 200 66 "-" "ELB-HealthChecker/2.0"
+10.19.128.124 - - [02/Dec/2026:00:05:13 +0900] "GET /iwinmichl/healthcheck HTTP/1.1" 503 12 "-" "ELB-HealthChecker/2.0"
+10.16.100.183 - - [02/Dec/2026:11:01:51 +0900] "POST /iwinmichl/api_esys/pas HTTP/1.1" 200 25644 "-" "Apache-HttpClient/4.5.14（Java/21.0.4)"
+10.16.100.183 - - [02/Dec/2026:11:02:10 +0900] "POST /iwinmichl/api_esys/pas HTTP/1.1" 500 512 "-" "Apache-HttpClient/4.5.14 (Java/21.0.4)"
+10.20.30.40 - - [02/Dec/2026:11:10:00 +0900] "GET /iwinmichl/home HTTP/1.1" 200 3000 "-" "Mozilla/5.0"
+10.20.30.41 - - [02/Dec/2026:11:15:00 +0900] "-" 400 -
+'@
+        "front/logs/esys/mid/$taskId2/access_log.2026-08-20.log" = @'
+10.19.128.125 - - [02/Dec/2026:01:00:00 +0900] "GET /iwinmichl/healthcheck HTTP/1.1" 200 66 "-" "curl/8.0"
+10.16.100.184 - - [02/Dec/2026:12:01:00 +0900] "POST /iwinmichl/api_esys/pas HTTP/1.1" 200 1000 "-" "Apache-HttpClient/4.5.14 (Java/21.0.4)"
+'@
+        "back/logs/empty/mid/$taskId1/access_log.log" = ''
+    })
+    $featInv = Get-ZipLogInventory $featZip
+    $esysInv = @($featInv.Services | Where-Object { $_.Name -eq 'esys' })[0]
+    Assert-Equal 1 $esysInv.trace_front 'GUI インベントリ: AP tracelog ファイル数'
+    Assert-Equal 1 $esysInv.access_front 'GUI インベントリ: AP accesslog ファイル数'
+
+    # 1) Raw モードで実行 (XML 列展開なし。ErrorFlag と CA_ERRORFLG は専用列に必ず展開)
+    [void](& $analyzer -ZipPath $featZip -OutputPath $report -WorkPath $featWork -TraceXmlMode Raw -AccessXmlMode Raw -KeepWork)
+    $rawSheets = Read-Report $report
+    Assert-Equal $true $rawSheets.ContainsKey('tracelog_XML一覧') 'Raw モードで tracelog_XML一覧 を出力'
+    Assert-Equal 3 @($rawSheets['tracelog_XML一覧'].row | Where-Object { [int]$_.r -gt 4 }).Count 'tracelog XML の抽出件数 (List<String> と <init> を除外)'
+    $txHdrRaw = Get-HeaderCellStyles $rawSheets['tracelog_XML一覧']
+    Assert-Equal '38' $txHdrRaw['ErrorFlag(★重要)'] 'ErrorFlag 見出しの強調スタイル'
+    Assert-Equal $false $txHdrRaw.ContainsKey('InfraHeader/ReqId') 'Raw モードでは tracelog XML を列展開しない'
+    $txRow1Raw = Get-TableRow $rawSheets['tracelog_XML一覧'] 5
+    $txRow2Raw = Get-TableRow $rawSheets['tracelog_XML一覧'] 6
+    $txRow3Raw = Get-TableRow $rawSheets['tracelog_XML一覧'] 7
+    $txSt1Raw = Get-TableCellStyles $rawSheets['tracelog_XML一覧'] 5
+    $txSt2Raw = Get-TableCellStyles $rawSheets['tracelog_XML一覧'] 6
+    $txSt3Raw = Get-TableCellStyles $rawSheets['tracelog_XML一覧'] 7
+    Assert-Equal '0' $txRow1Raw['ErrorFlag(★重要)'] 'tracelog Raw ErrorFlag 正常値'
+    Assert-Equal '40' $txSt1Raw['ErrorFlag(★重要)'] 'tracelog Raw ErrorFlag 正常セルの強調背景'
+    Assert-Equal '1' $txRow2Raw['ErrorFlag(★重要)'] 'tracelog Raw ErrorFlag 異常値 (1)'
+    Assert-Equal '39' $txSt2Raw['ErrorFlag(★重要)'] 'tracelog Raw ErrorFlag 異常セルの赤強調スタイル'
+    Assert-Equal 'true' $txRow3Raw['ErrorFlag(★重要)'] 'tracelog Raw 途中切れ XML の ErrorFlag 抽出 (true)'
+    Assert-Equal '39' $txSt3Raw['ErrorFlag(★重要)'] 'tracelog Raw ErrorFlag (true) の赤強調スタイル'
+    Assert-Equal '10.3.193.122' $txRow2Raw['IP アドレス'] 'tracelog ファイル名からの IP アドレス抽出'
+    Assert-Equal $true ($txRow2Raw['XML 全文※全文はセルを選択して確認'].Contains('<CA><InfraHeader><ErrorFlag>1</ErrorFlag>')) 'tracelog Raw XML 全文保持'
+
+    $axHdrRaw = Get-HeaderCellStyles $rawSheets['accesslog一覧']
+    Assert-Equal '38' $axHdrRaw['CA_ERRORFLG'] 'accesslog CA_ERRORFLG 見出しの強調スタイル'
+    Assert-Equal $false $axHdrRaw.ContainsKey('IPADDRESS') 'Raw モードでは CA_ERRORFLG 以外を列展開しない'
+    $axRow1Raw = Get-TableRow $rawSheets['accesslog一覧'] 5
+    $axRow2Raw = Get-TableRow $rawSheets['accesslog一覧'] 6
+    $axSt1Raw = Get-TableCellStyles $rawSheets['accesslog一覧'] 5
+    $axSt2Raw = Get-TableCellStyles $rawSheets['accesslog一覧'] 6
+    Assert-Equal '0' $axRow1Raw['CA_ERRORFLG'] 'accesslog Raw モードでも CA_ERRORFLG=0 を必ず展開'
+    Assert-Equal '40' $axSt1Raw['CA_ERRORFLG'] 'accesslog CA_ERRORFLG=0 のスタイル'
+    Assert-Equal '1' $axRow2Raw['CA_ERRORFLG'] 'accesslog Raw モードでも CA_ERRORFLG=1 を必ず展開'
+    Assert-Equal '39' $axSt2Raw['CA_ERRORFLG'] 'accesslog CA_ERRORFLG=1 の赤強調スタイル'
+    Assert-Equal '' $axRow1Raw['XML 以外の出力内容(レベル・スレッドなど)'] 'タイムスタンプ直後のカンマを整形'
+    Assert-Equal $true ($axRow1Raw['XML 全文※全文はセルを選択して確認'].Contains('<IPADDRESS>10.16.100.183</IPADDRESS>')) 'accesslog Raw XML 全文保持'
+    $httpRowRaw = ($rawSheets['サマリー'].row | Where-Object { $_.FirstChild.InnerText -eq 'HTTP 合計' })
+    Assert-Equal '3,1,0,1,2,100' (($httpRowRaw.c[2..7] | ForEach-Object InnerText) -join ',') 'Raw モードでも HTTP ステータス集計を維持'
+
+    # 2) 同じ WorkPath のまま Expand モードへ切替 -> チェックポイントを再解析して全 XML 項目を展開
+    [void](& $analyzer -ZipPath $featZip -OutputPath $report -WorkPath $featWork -TraceXmlMode Expand -AccessXmlMode Expand)
+    $expSheets = Read-Report $report
+    $txHdrExp = Get-HeaderCellStyles $expSheets['tracelog_XML一覧']
+    Assert-Equal '38' $txHdrExp['ErrorFlag(★重要)'] 'Expand モード ErrorFlag 専用列の見出し'
+    Assert-Equal '38' $txHdrExp['InfraHeader/ErrorFlag'] 'Expand モード 階層付き ErrorFlag 列の見出しも強調'
+    Assert-Equal $true $txHdrExp.ContainsKey('InfraHeader/ReqId') 'Expand モードで tracelog XML の列を展開'
+    $txRow2Exp = Get-TableRow $expSheets['tracelog_XML一覧'] 6
+    $txSt2Exp = Get-TableCellStyles $expSheets['tracelog_XML一覧'] 6
+    Assert-Equal 'CA' $txRow2Exp['XML のルート要素'] 'tracelog Expand ルート要素'
+    Assert-Equal '1' $txRow2Exp['ErrorFlag(★重要)'] 'tracelog Expand ErrorFlag 値'
+    Assert-Equal '39' $txSt2Exp['ErrorFlag(★重要)'] 'tracelog Expand ErrorFlag 赤強調'
+    Assert-Equal '1' $txRow2Exp['InfraHeader/ErrorFlag'] 'tracelog Expand InfraHeader/ErrorFlag 値'
+    Assert-Equal '39' $txSt2Exp['InfraHeader/ErrorFlag'] 'tracelog Expand InfraHeader/ErrorFlag 赤強調'
+    Assert-Equal 'REQ-ERR' $txRow2Exp['InfraHeader/ReqId'] 'tracelog Expand ReqId 値'
+    Assert-Equal 'failed' $txRow2Exp['Body/Item'] 'tracelog Expand Body/Item 値'
+
+    $axHdrExp = Get-HeaderCellStyles $expSheets['accesslog一覧']
+    Assert-Equal $true $axHdrExp.ContainsKey('IPADDRESS') 'Expand モードで IPADDRESS 列を展開'
+    Assert-Equal $true $axHdrExp.ContainsKey('USER') 'Expand モードで USER 列を展開'
+    $axHdrCountCa = @((($expSheets['accesslog一覧'].row | Where-Object r -eq 4).c) | Where-Object { $_.InnerText -eq 'CA_ERRORFLG' }).Count
+    Assert-Equal 1 $axHdrCountCa 'Expand モードで CA_ERRORFLG 列を重複させない'
+    $axRow1Exp = Get-TableRow $expSheets['accesslog一覧'] 5
+    $axRow2Exp = Get-TableRow $expSheets['accesslog一覧'] 6
+    Assert-Equal '0' $axRow1Exp['CA_ERRORFLG'] 'accesslog Expand CA_ERRORFLG=0'
+    Assert-Equal '10.16.100.183' $axRow1Exp['IPADDRESS'] 'accesslog Expand IPADDRESS'
+    Assert-Equal 'u01' $axRow1Exp['USER'] 'accesslog Expand USER'
+    Assert-Equal '/iwinmichl/api_esys/pas' $axRow1Exp['API'] 'accesslog Expand API'
+    Assert-Equal '1' $axRow2Exp['CA_ERRORFLG'] 'accesslog Expand CA_ERRORFLG=1'
+
+    # 3) MW アクセスログ集計シートの検証 (JMeter / ヘルスチェック / 通常リクエスト)
+    foreach ($name in 'MWアクセス集計', 'MWアクセス_IP別', 'MWアクセス_時間帯別', 'MWアクセス_詳細集計') {
+        Assert-Equal $true $expSheets.ContainsKey($name) "MW アクセスログ集計シート ($name)"
+    }
+    $mwSumRows = @((Get-SheetRows $expSheets['MWアクセス集計']).ToArray())
+    $jmSum = @($mwSumRows | Where-Object { $_['A'] -eq 'JMeter' })[0]
+    $hcSum = @($mwSumRows | Where-Object { $_['A'] -eq 'ヘルスチェック' })[0]
+    $nmSum = @($mwSumRows | Where-Object { $_['A'] -eq '通常リクエスト' })[0]
+    $totSum = @($mwSumRows | Where-Object { $_['A'] -eq '合計' })[0]
+    Assert-Equal '3' $jmSum['B'] 'MWアクセス集計: JMeter 件数 (全角括弧と半角括弧の両方を認識)'
+    Assert-Equal '2' $jmSum['D'] 'MWアクセス集計: JMeter 送信元IP数'
+    Assert-Equal '2' $jmSum['E'] 'MWアクセス集計: JMeter 2xx'
+    Assert-Equal '1' $jmSum['H'] 'MWアクセス集計: JMeter 5xx'
+    Assert-Equal '3' $hcSum['B'] 'MWアクセス集計: ヘルスチェック件数 (ELB-HealthChecker + /healthcheck)'
+    Assert-Equal '3' $hcSum['D'] 'MWアクセス集計: ヘルスチェック送信元IP数'
+    Assert-Equal '2' $hcSum['E'] 'MWアクセス集計: ヘルスチェック 2xx'
+    Assert-Equal '1' $hcSum['H'] 'MWアクセス集計: ヘルスチェック 5xx'
+    Assert-Equal '2' $nmSum['B'] 'MWアクセス集計: 通常リクエスト件数 (通常 UA + "-" 400)'
+    Assert-Equal '1' $nmSum['E'] 'MWアクセス集計: 通常リクエスト 2xx'
+    Assert-Equal '1' $nmSum['G'] 'MWアクセス集計: 通常リクエスト 4xx'
+    Assert-Equal '8' $totSum['B'] 'MWアクセス集計: 全区分合計'
+
+    # IP 別集計の検証
+    $ipRows = Get-TableRows $expSheets['MWアクセス_IP別']
+    $jmIp1 = @($ipRows | Where-Object { $_['リクエスト区分'] -eq 'JMeter' -and $_['送信元IPアドレス'] -eq '10.16.100.183' })
+    Assert-Equal 1 $jmIp1.Count 'MWアクセス_IP別: JMeter IP 10.16.100.183'
+    Assert-Equal '2' $jmIp1[0]['リクエスト数'] 'MWアクセス_IP別: 10.16.100.183 件数'
+    Assert-Equal '1' $jmIp1[0]['HTTP 200'] 'MWアクセス_IP別: 10.16.100.183 HTTP 200'
+    Assert-Equal '1' $jmIp1[0]['HTTP 500'] 'MWアクセス_IP別: 10.16.100.183 HTTP 500'
+    $hcIp2 = @($ipRows | Where-Object { $_['リクエスト区分'] -eq 'ヘルスチェック' -and $_['送信元IPアドレス'] -eq '10.19.128.124' })
+    Assert-Equal '1' $hcIp2[0]['HTTP 503'] 'MWアクセス_IP別: ヘルスチェック 10.19.128.124 HTTP 503'
+    $nmIp2 = @($ipRows | Where-Object { $_['リクエスト区分'] -eq '通常リクエスト' -and $_['送信元IPアドレス'] -eq '10.20.30.41' })
+    Assert-Equal '1' $nmIp2[0]['HTTP 400'] 'MWアクセス_IP別: 通常リクエスト 10.20.30.41 HTTP 400'
+
+    # 時間帯別集計の検証
+    $hrRows = Get-TableRows $expSheets['MWアクセス_時間帯別']
+    $jmHr11 = @($hrRows | Where-Object { $_['リクエスト区分'] -eq 'JMeter' -and ([datetime]::FromOADate([double]$_['時間帯(1 時間ごと)'])).Hour -eq 11 })
+    Assert-Equal 1 $jmHr11.Count 'MWアクセス_時間帯別: JMeter 11時台'
+    Assert-Equal '2' $jmHr11[0]['リクエスト数'] 'MWアクセス_時間帯別: JMeter 11時台 件数'
+    Assert-Equal '1' $jmHr11[0]['HTTP 200'] 'MWアクセス_時間帯別: JMeter 11時台 HTTP 200'
+    Assert-Equal '1' $jmHr11[0]['HTTP 500'] 'MWアクセス_時間帯別: JMeter 11時台 HTTP 500'
+    $hcHr00 = @($hrRows | Where-Object { $_['リクエスト区分'] -eq 'ヘルスチェック' -and ([datetime]::FromOADate([double]$_['時間帯(1 時間ごと)'])).Hour -eq 0 })
+    Assert-Equal '2' $hcHr00[0]['リクエスト数'] 'MWアクセス_時間帯別: ヘルスチェック 0時台 件数'
+    Assert-Equal '2' $hcHr00[0]['送信元IP数'] 'MWアクセス_時間帯別: ヘルスチェック 0時台 IP数'
+
+    # 詳細集計 (区分 × 時間帯 × タスク × IP × ステータスコード) の検証
+    $detRows = Get-TableRows $expSheets['MWアクセス_詳細集計']
+    Assert-Equal 8 $detRows.Count 'MWアクセス_詳細集計: 全 8 組合せ'
+    $detJm500 = @($detRows | Where-Object { $_['リクエスト区分'] -eq 'JMeter' -and $_['送信元IPアドレス'] -eq '10.16.100.183' -and $_['ステータスコード'] -eq '500' })
+    Assert-Equal 1 $detJm500.Count 'MWアクセス_詳細集計: JMeter × IP × 500'
+    Assert-Equal $taskId1 $detJm500[0]['ECS タスクID'] 'MWアクセス_詳細集計: ECS タスクID'
+
+    # サマリーの総合評価に ErrorFlag / CA_ERRORFLG 異常の指摘が含まれること
+    $expSummaryText = $expSheets['サマリー'].InnerText
+    Assert-Equal $true ($expSummaryText.Contains('<ErrorFlag>') -and $expSummaryText.Contains('<CA_ERRORFLG>')) 'サマリー総合評価に ErrorFlag / CA_ERRORFLG 異常を表示'
+    Assert-Equal $true ($expSummaryText.Contains('ミドルウェア access_log リクエスト区分別件数')) 'サマリーに MW アクセス区分別サマリーを表示'
 
     # 配置スクリプトの構文・PowerShell 5.1 互換性・文字コード (UTF-8 BOM / bat の ASCII+CRLF) を検証する
     $ps7AstTypes = @('TernaryExpressionAst', 'PipelineChainAst')

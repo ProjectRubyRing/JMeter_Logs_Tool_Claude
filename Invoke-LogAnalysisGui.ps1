@@ -12,6 +12,9 @@
         コンテナ・ECS サービスごとに表示します。出力対象とするコンテナと ECS サービスはチェックで選びます。
       - GC ログ (mid 配下の gc.log で始まるファイル) を解析して GC の分析・グラフのシートを出力するかをチェックで選びます
         (Invoke-LogAnalysis.ps1 の -GcLog。既定はチェックあり)。
+      - アプリケーションログの tracelog (CA Dump!! 等) と accesslog に含まれる XML について、Excel 表に列展開して出力するか、
+        XML 部分を文字列のまま出力するかをそれぞれラジオボタンで選びます (Invoke-LogAnalysis.ps1 の -TraceXmlMode / -AccessXmlMode)。
+        いずれを選んでも、tracelog の <ErrorFlag> と accesslog の <CA_ERRORFLG> は専用列に展開・強調表示します。
       - 出力先フォルダーの既定値は、このスクリプトと同じフォルダーの output フォルダーです。
         出力ファイル名は LogReport_<ECSサービス名>_<コンテナ名>_yyyyMMdd_HHmmss.xlsx が自動で付きます。
 
@@ -346,7 +349,7 @@ function New-MainForm {
     $list.HideSelection = $true
     $list.HeaderStyle = [System.Windows.Forms.ColumnHeaderStyle]::Nonclickable
     $list.Dock = [System.Windows.Forms.DockStyle]::Fill
-    $list.Height = $em * 8
+    $list.Height = $em * 6
     $list.Margin = New-Object System.Windows.Forms.Padding(0, $gap, 0, 0)
     [void]$list.Columns.Add('サービス名', $em * 12)
     [void]$list.Columns.Add('front', $em * 5, [System.Windows.Forms.HorizontalAlignment]::Right)
@@ -375,21 +378,88 @@ function New-MainForm {
     # GC ログ (mid 配下の gc.log*) を解析して出力するか
     $gcLabel = New-Label 'GC ログ'
     $gcLabel.Anchor = [System.Windows.Forms.AnchorStyles]::Left
-    $gcLabel.Margin = New-Object System.Windows.Forms.Padding(0, $em, $em, 0)
+    $gcLabel.Margin = New-Object System.Windows.Forms.Padding(0, $gap, $em, 0)
     $gcCheck = New-Object System.Windows.Forms.CheckBox
     $ui.GcCheck = $gcCheck
     $gcCheck.Name = 'GcLogCheck'
     $gcCheck.Text = 'GC ログ (gc.log*) を解析して、GC の分析・グラフを出力する'
     $gcCheck.AutoSize = $true
     $gcCheck.Checked = $true
-    $gcCheck.Margin = New-Object System.Windows.Forms.Padding(0, $em, 0, 0)
+    $gcCheck.Margin = New-Object System.Windows.Forms.Padding(0, $gap, 0, 0)
     $gcCheck.Add_CheckedChanged({ Update-TargetCount })
     Add-GridRow $targets @($gcLabel, $gcCheck)
     $gcInfo = New-Label '' $null $ColorMuted 0 ($contentWidth - $em * 6)
     $ui.GcInfo = $gcInfo
     $gcInfo.Name = 'GcInfoLabel'
-    $gcInfo.Margin = New-Object System.Windows.Forms.Padding(0, ([int]($gap / 2)), 0, 0)
+    $gcInfo.Margin = New-Object System.Windows.Forms.Padding(0, 2, 0, 0)
     Add-GridRow $targets @($null, $gcInfo)
+
+    # tracelog XML の出力形式 (表に展開 / 文字列のまま)
+    $txLabel = New-Label 'tracelog XML'
+    $txLabel.Anchor = [System.Windows.Forms.AnchorStyles]::Left
+    $txLabel.Margin = New-Object System.Windows.Forms.Padding(0, $gap, $em, 0)
+    $txFlow = New-Object System.Windows.Forms.FlowLayoutPanel
+    $txFlow.Name = 'TraceXmlModePanel'
+    $txFlow.AutoSize = $true
+    $txFlow.WrapContents = $false
+    $txFlow.Margin = New-Object System.Windows.Forms.Padding(0, $gap, 0, 0)
+    $txExpand = New-Object System.Windows.Forms.RadioButton
+    $ui.TraceXmlExpand = $txExpand
+    $txExpand.Name = 'TraceXmlExpandRadio'
+    $txExpand.Text = 'Excel 表に展開'
+    $txExpand.AutoSize = $true
+    $txExpand.Checked = $true
+    $txExpand.Margin = New-Object System.Windows.Forms.Padding(0, 0, $em, 0)
+    $txExpand.Add_CheckedChanged({ Update-TargetCount })
+    $txRaw = New-Object System.Windows.Forms.RadioButton
+    $ui.TraceXmlRaw = $txRaw
+    $txRaw.Name = 'TraceXmlRawRadio'
+    $txRaw.Text = '文字列のまま'
+    $txRaw.AutoSize = $true
+    $txRaw.Margin = New-Object System.Windows.Forms.Padding(0)
+    $txRaw.Add_CheckedChanged({ Update-TargetCount })
+    $txFlow.Controls.Add($txExpand)
+    $txFlow.Controls.Add($txRaw)
+    Add-GridRow $targets @($txLabel, $txFlow)
+    $txInfo = New-Label '' $null $ColorMuted 0 ($contentWidth - $em * 7)
+    $ui.TraceXmlInfo = $txInfo
+    $txInfo.Name = 'TraceXmlInfoLabel'
+    $txInfo.Margin = New-Object System.Windows.Forms.Padding(0, 2, 0, 0)
+    Add-GridRow $targets @($null, $txInfo)
+
+    # accesslog XML の出力形式 (表に展開 / 文字列のまま。CA_ERRORFLG は常に列展開)
+    $axLabel = New-Label 'accesslog XML'
+    $axLabel.Anchor = [System.Windows.Forms.AnchorStyles]::Left
+    $axLabel.Margin = New-Object System.Windows.Forms.Padding(0, $gap, $em, 0)
+    $axFlow = New-Object System.Windows.Forms.FlowLayoutPanel
+    $axFlow.Name = 'AccessXmlModePanel'
+    $axFlow.AutoSize = $true
+    $axFlow.WrapContents = $false
+    $axFlow.Margin = New-Object System.Windows.Forms.Padding(0, $gap, 0, 0)
+    $axExpand = New-Object System.Windows.Forms.RadioButton
+    $ui.AccessXmlExpand = $axExpand
+    $axExpand.Name = 'AccessXmlExpandRadio'
+    $axExpand.Text = 'Excel 表に展開'
+    $axExpand.AutoSize = $true
+    $axExpand.Checked = $true
+    $axExpand.Margin = New-Object System.Windows.Forms.Padding(0, 0, $em, 0)
+    $axExpand.Add_CheckedChanged({ Update-TargetCount })
+    $axRaw = New-Object System.Windows.Forms.RadioButton
+    $ui.AccessXmlRaw = $axRaw
+    $axRaw.Name = 'AccessXmlRawRadio'
+    $axRaw.Text = '文字列のまま'
+    $axRaw.AutoSize = $true
+    $axRaw.Margin = New-Object System.Windows.Forms.Padding(0)
+    $axRaw.Add_CheckedChanged({ Update-TargetCount })
+    $axFlow.Controls.Add($axExpand)
+    $axFlow.Controls.Add($axRaw)
+    Add-GridRow $targets @($axLabel, $axFlow)
+    $axInfo = New-Label '' $null $ColorMuted 0 ($contentWidth - $em * 7)
+    $ui.AccessXmlInfo = $axInfo
+    $axInfo.Name = 'AccessXmlInfoLabel'
+    $axInfo.Margin = New-Object System.Windows.Forms.Padding(0, 2, 0, 0)
+    Add-GridRow $targets @($null, $axInfo)
+
     Add-GridRow $root @($targets) -Span
 
     $targetInfo = New-Label '' $null $ColorMuted $gap $contentWidth
@@ -628,6 +698,32 @@ function Update-TargetCount {
         else { $gcText = ('対象の gc.log*: {0:N0} ファイル (チェックすると GC の分析・グラフを出力します)' -f $gn) }
     }
     $ui.GcInfo.Text = $gcText
+
+    # tracelog XML: 選んだ出力対象の AP tracelog ファイル数と設定の説明
+    $txText = ''
+    if ($null -eq $inv) {
+        $txText = '対象の tracelog 数は zip 選択後に表示 (<ErrorFlag> は常に専用列に強調表示)。'
+    }
+    elseif ($conts.Length -gt 0 -and $svcs.Length -gt 0) {
+        $tn = Get-TargetFileCount $inv $conts $svcs 'trace_'
+        if ($tn -eq 0) { $txText = '対象の tracelog ファイルはありません。' }
+        elseif ($ui.TraceXmlExpand.Checked) { $txText = ('対象: {0:N0} ファイル (列展開 + <ErrorFlag> 強調。時間短縮時は「文字列のまま」)' -f $tn) }
+        else { $txText = ('対象: {0:N0} ファイル (XML は文字列のまま。<ErrorFlag> のみ専用列に強調表示)' -f $tn) }
+    }
+    $ui.TraceXmlInfo.Text = $txText
+
+    # accesslog XML: 選んだ出力対象の AP accesslog ファイル数と設定の説明
+    $axText = ''
+    if ($null -eq $inv) {
+        $axText = '対象の accesslog 数は zip 選択後に表示 (<CA_ERRORFLG> は常に列展開)。'
+    }
+    elseif ($conts.Length -gt 0 -and $svcs.Length -gt 0) {
+        $an = Get-TargetFileCount $inv $conts $svcs 'access_'
+        if ($an -eq 0) { $axText = '対象の accesslog ファイルはありません。' }
+        elseif ($ui.AccessXmlExpand.Checked) { $axText = ('対象: {0:N0} ファイル (全項目を列展開。<CA_ERRORFLG> 専用列。時間短縮時は「文字列のまま」)' -f $an) }
+        else { $axText = ('対象: {0:N0} ファイル (<CA_ERRORFLG> のみ列展開し、他は文字列のまま出力)' -f $an) }
+    }
+    $ui.AccessXmlInfo.Text = $axText
 }
 
 function Update-StatusArea {
@@ -822,10 +918,25 @@ function Get-RunRequest {
     $gcCount = Get-TargetFileCount $inv $conts $svcs 'gc_'
     $gcText = '出力しない'
     if ($gcLog) { $gcText = ('出力する (gc.log* {0:N0} ファイル)' -f $gcCount) }
+    # tracelog / accesslog の XML 出力形式
+    $traceXmlMode = 'Raw'
+    $traceXmlText = '文字列のまま出力 (<ErrorFlag> のみ専用列に強調表示)'
+    if ($ui.TraceXmlExpand.Checked) {
+        $traceXmlMode = 'Expand'
+        $traceXmlText = 'XML を Excel 表に展開 (<ErrorFlag> を強調表示)'
+    }
+    $accessXmlMode = 'Raw'
+    $accessXmlText = '文字列のまま出力 (<CA_ERRORFLG> のみ Excel 表の列に展開)'
+    if ($ui.AccessXmlExpand.Checked) {
+        $accessXmlMode = 'Expand'
+        $accessXmlText = 'XML を Excel 表に展開 (<CA_ERRORFLG> は専用列に展開)'
+    }
     return [pscustomobject]@{
         ZipPath = $zip; Containers = $contParam; Services = $svcParam; OutputDir = $out
         ContainerText = $contText; ServiceText = $svcText; FileCount = $count
         GcLog = $gcLog; GcText = $gcText
+        TraceXmlMode = $traceXmlMode; TraceXmlText = $traceXmlText
+        AccessXmlMode = $accessXmlMode; AccessXmlText = $accessXmlText
     }
 }
 
@@ -883,17 +994,21 @@ function Invoke-AnalysisRun {
     Write-Host ('  コンテナ         : {0}' -f $Request.ContainerText)
     Write-Host ('  ECS サービス     : {0}' -f $Request.ServiceText)
     Write-Host ('  GC ログ          : {0}' -f $Request.GcText)
+    Write-Host ('  tracelog XML     : {0}' -f $Request.TraceXmlText)
+    Write-Host ('  accesslog XML    : {0}' -f $Request.AccessXmlText)
     Write-Host ('  出力先フォルダー : {0}' -f $Request.OutputDir)
     Write-Host $line -ForegroundColor DarkCyan
     Set-ConsoleTitle ('{0} - 解析中: {1}' -f $AppTitle, [System.IO.Path]::GetFileName($Request.ZipPath))
 
     $params = @{
-        ZipPath    = $Request.ZipPath
-        Container  = $Request.Containers
-        Service    = $Request.Services
-        OutputPath = $Request.OutputDir
-        GcLog      = [bool]$Request.GcLog
-        PassThru   = $true
+        ZipPath       = $Request.ZipPath
+        Container     = $Request.Containers
+        Service       = $Request.Services
+        OutputPath    = $Request.OutputDir
+        GcLog         = [bool]$Request.GcLog
+        TraceXmlMode  = $Request.TraceXmlMode
+        AccessXmlMode = $Request.AccessXmlMode
+        PassThru      = $true
     }
     $result = [pscustomobject]@{ Success = $false; Report = $null; Elapsed = [TimeSpan]::Zero; WarningCount = 0; Message = '' }
     $runWarnings = $null

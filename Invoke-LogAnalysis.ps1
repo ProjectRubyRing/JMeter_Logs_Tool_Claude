@@ -16,7 +16,9 @@
       MW_エラー分析(マージ後) / MW_エラー一覧(マージ後) / MW_警告分析 / MW_警告一覧 /
       GC分析 / GC所見 / GCグラフ / GC時系列 / GC一覧 / GC原因別 / GC解説 (-GcLog 指定時) /
       タスク負荷分散 / タスク負荷グラフ / タスク負荷時間帯 / ECS突合せ (tracelog・access_log がある場合) /
-      SQL一覧 / SQL集計 / tracelog抽出 / accesslog一覧 / 検索結果 (-SearchText 指定時) / グラフデータ / タスク負荷データ / 対象ファイル /
+      MWアクセス集計 / MWアクセス_IP別 / MWアクセス_時間帯別 / MWアクセス_詳細集計 (access_log がある場合) /
+      SQL一覧 / SQL集計 / tracelog抽出 / tracelog_XML一覧 (tracelog がある場合) / accesslog一覧 /
+      検索結果 (-SearchText 指定時) / グラフデータ / タスク負荷データ / 対象ファイル /
       MW_エラー分析(マージ前) / MW_エラー一覧(マージ前) (グレーアウト・参考)
 
     タスク負荷分散: ECS サービスの各タスクへのリクエストの分散状況を、次の 2 つのログから集計します。
@@ -39,9 +41,16 @@
 
     ファイル名に tracelog を含むログからは、ApiAuthInterceptor を含み、かつ RequestHeaders または 入力情報 を含む行を
     抽出し、出力日時とともに「tracelog抽出」シートに出力します。
+    また、アプリケーションログの tracelog に含まれる XML (CA Dump!! の <CA><InfraHeader>... など) を抽出し、
+    「tracelog_XML一覧」シートに出力します (-TraceXmlMode で列展開または文字列のままを選択可能。XML 内の <ErrorFlag> は専用列に強調表示)。
 
-    ファイル名に accesslog を含むアプリケーションログからは、XML で出力されている内容を要素・属性ごとの列に展開し、
-    出力日時とともに 1 件 1 行で「accesslog一覧」シートに出力します。 HTTP ステータスを識別できた件数・4xx・5xx はサマリーにも出力します。
+    ファイル名に accesslog を含むアプリケーションログからは、XML で出力されている内容を出力日時とともに 1 件 1 行で
+    「accesslog一覧」シートに出力します (-AccessXmlMode で列展開または文字列のままを選択可能。XML 内の <CA_ERRORFLG> は常に列として展開)。
+    HTTP ステータスを識別できた件数・4xx・5xx はサマリーにも出力します。
+
+    ミドルウェアログの access_log (mid/<ECSタスクID>/access_log*) からは、リクエストを JMeter (Apache-HttpClient 等) /
+    ヘルスチェック (ELB-HealthChecker・/healthcheck) / 通常リクエスト に分類し、IP アドレス別・時間帯別・ステータスコード別・
+    詳細集計 (区分×時間帯×タスクID×IP×ステータス) のシートを出力します。
 
     SQL 文にパラメーター (?) があり、SQL 文のあとにカンマ区切りで実値が出力されている場合は、? を実値に置き換えて
     そのまま実行できる SQL 文に変換し、「SQL一覧」シートに出力します (例: "... WHERE ID = ?, 100" → "... WHERE ID = '100'")。
@@ -109,8 +118,24 @@
 .PARAMETER MaxTraceRows
     tracelog抽出シートに出力する最大行数 (既定値 100000)。
 
+.PARAMETER MaxTraceXmlRows
+    tracelog_XML一覧シートに出力する最大行数 (既定値 100000)。
+
+.PARAMETER TraceXmlMode
+    アプリケーションログの tracelog に含まれる XML (CA Dump!! 等) の出力形式。
+    Expand (既定値): XML を要素・属性ごとの列に展開して出力。Raw: XML 部分は文字列のまま出力。
+    いずれを選んでも <ErrorFlag> は専用列に抽出して強調表示します。
+
 .PARAMETER MaxAccessRows
     accesslog一覧シートに出力する最大行数 (既定値 100000)。
+
+.PARAMETER AccessXmlMode
+    アプリケーションログの accesslog に含まれる XML の出力形式。
+    Expand (既定値): XML を要素・属性ごとの列に展開して出力。Raw: XML 部分は文字列のまま出力。
+    いずれを選んでも <CA_ERRORFLG> は必ず Excel 表の列に展開します。
+
+.PARAMETER MaxMwAccessRows
+    MWアクセス_詳細集計シートに出力する最大行数 (既定値 100000)。
 
 .PARAMETER GcLog
     mid フォルダー配下の gc.log で始まるファイル (JVM の GC ログ。gc.log / gc.log.0 / gc.log.1.current など) を解析し、
@@ -218,7 +243,19 @@ param(
     [int]$MaxTraceRows = 100000,
 
     [ValidateRange(1, 1000000)]
+    [int]$MaxTraceXmlRows = 100000,
+
+    [ValidateSet('Expand', 'Raw')]
+    [string]$TraceXmlMode = 'Expand',
+
+    [ValidateRange(1, 1000000)]
     [int]$MaxAccessRows = 100000,
+
+    [ValidateSet('Expand', 'Raw')]
+    [string]$AccessXmlMode = 'Expand',
+
+    [ValidateRange(1, 1000000)]
+    [int]$MaxMwAccessRows = 100000,
 
     [switch]$GcLog,
 
@@ -271,6 +308,7 @@ $LevelClass = @{
 $MonthMap = @{ jan = 1; feb = 2; mar = 3; apr = 4; may = 5; jun = 6; jul = 7; aug = 8; sep = 9; oct = 10; nov = 11; dec = 12 }
 
 $MinuteTicks = [long]600000000
+$HourTicks   = [long]36000000000
 $GraphUnitMinutes = @(60, 180, 360)   # グラフ (時間帯別の推移) で切り替えられる集計単位 (分): 1 時間 / 3 時間 / 6 時間
 $MaxGraphBuckets = 5000      # グラフ 1 つあたりの最大区間数 (超える集計単位は選択肢から除外する)
 $GraphPeriodDays = @(3, 7, 14, 0)     # グラフで切り替えられる表示期間 (日): 直近 3 日間 / 7 日間 / 14 日間 (ログの最終日を含む日数) / すべて (0)
@@ -279,7 +317,7 @@ $MaxContLinesSql = 200       # 複数行 SQL の最大行数
 $MaxCellChars = 32000
 $MaxSheetRows = 1048576       # Excel ワークシートの行数 (タイトル・ヘッダーも含む)
 $FormatSampleLines = 300     # ログ形式の判定に使う先頭行数
-$CkptMagic = 'LGCK8'         # 再開用ファイルの形式識別子 (保存内容を変更した場合は値を変えること)
+$CkptMagic = 'LGCK9'         # 再開用ファイルの形式識別子 (保存内容を変更した場合は値を変えること)
 
 # SQL のパラメーター (?) の置換の状態 (0: ? なし / 1: 実値に置換済 / 2: 実値を特定できないため未置換) の表示名
 $SqlBindLabels = @('-', '置換済', '未置換')
@@ -296,12 +334,18 @@ $TraceFileWord = 'tracelog'
 $TraceRequired = 'ApiAuthInterceptor'
 $TraceKeywords = @('RequestHeaders', '入力情報')
 $TraceSheetName = 'tracelog抽出'
+$TraceXmlSheetName = 'tracelog_XML一覧'
+$TraceXmlFlagTag = 'ErrorFlag'
+$MaxTraceXmlCols = 250
 $TraceCmp = [System.StringComparison]::OrdinalIgnoreCase
+$script:TraceXmlExpand = ($TraceXmlMode -ceq 'Expand')
 
-# accesslog 一覧: ファイル名に $AccessFileWord を含むアプリケーションログから、XML で出力されている内容を列に展開して出力する
-# (ファイル名の大文字・小文字は区別しない)
+# accesslog 一覧: ファイル名に $AccessFileWord を含むアプリケーションログから、XML で出力されている内容を出力する
+# (ファイル名の大文字・小文字は区別しない)。$AccessFlagTag は展開設定にかかわらず必ず列に展開する
 $AccessFileWord = 'accesslog'
 $AccessSheetName = 'accesslog一覧'
+$AccessFlagTag = 'CA_ERRORFLG'
+$script:AccessXmlExpand = ($AccessXmlMode -ceq 'Expand')
 $MaxAccessEntryChars = 200000   # 1 件 (タイムスタンプ行 + 継続行) として読み込む最大文字数
 $MaxAccessEntryLines = 3000     # 同 最大行数
 $MaxAccessPairs = 300           # 1 件から取り出す項目 (要素・属性) の最大数
@@ -347,6 +391,15 @@ $GcRefColor = '898781'        # 基準線 (最大ヒープ) の色 (破線)
 #               (ELB のヘルスチェック ($TaskHealthWord を含む行) は除く)
 $TaskAccessPrefix = 'access_log'
 $TaskHealthWord = 'ELB-HealthChecker'
+$MwAccessJmeterWord = 'Apache-HttpClient'
+$MwAccessHealthPath = '/healthcheck'
+$MwAccessCatLabels = @('JMeter', 'ヘルスチェック', '通常リクエスト')    # 0: JMeter / 1: ヘルスチェック / 2: 通常リクエスト
+$MwAccessSheetSummary = 'MWアクセス集計'
+$MwAccessSheetIp = 'MWアクセス_IP別'
+$MwAccessSheetHourly = 'MWアクセス_時間帯別'
+$MwAccessSheetDetail = 'MWアクセス_詳細集計'
+$MaxMwAccessFileKeys = 50000    # 1 ファイルあたりの (区分×時間×IP×ステータス) 集約キー上限 (超過分の新規 IP は (その他IP) に集約)
+$MaxMwAccessStatusCols = 25     # IP別・時間帯別シートに個別 HTTP ステータス列として展開する上限
 $TaskSheetAnalysis = 'タスク負荷分散'
 $TaskSheetChart = 'タスク負荷グラフ'
 $TaskSheetHourly = 'タスク負荷時間帯'
@@ -521,11 +574,17 @@ $ReXmlBareAmp   = New-Object regex('&(?![A-Za-z][A-Za-z0-9]{0,31};|#[0-9]{1,7};|
 $ReXmlLeaf      = New-Object regex('<(?<n>[A-Za-z_][\w.:-]*)(?:\s[^<>]*)?>(?<v>[^<>]*)</\k<n>\s*>', $roC)    # 簡易抽出用: <名前>値</名前>
 # 単一ルートの直下、または response の直下の HTTP ステータス (要素・属性) を認識する。
 $ReAccessStatus = [regex]::new('^(?:[^/@]+(?:[/@]|/response[/@]))?(?:httpStatus(?:Code)?|status(?:Code)?)\z', 'IgnoreCase, CultureInvariant, Compiled')
+$ReAccessStatusQuick = New-Object regex('(?:<(?:httpStatus(?:Code)?|status(?:Code)?)(?:\s[^<>]*)?>|\s(?:httpStatus(?:Code)?|status(?:Code)?)\s*=)', $roIC)
+# tracelog の <ErrorFlag> と accesslog の <CA_ERRORFLG> を XML 文字列から直接取り出す
+$ReXmlErrorFlag  = New-Object regex('<(?:[A-Za-z_][\w.-]*:)?ErrorFlag(?:\s[^<>]*)?>(?:<!\[CDATA\[(?<cd>.*?)\]\]>|(?<v>[^<>]*))</(?:[A-Za-z_][\w.-]*:)?ErrorFlag\s*>', $roIS)
+$ReXmlCaErrorFlg = New-Object regex('<(?:[A-Za-z_][\w.-]*:)?CA_ERRORFLG(?:\s[^<>]*)?>(?:<!\[CDATA\[(?<cd>.*?)\]\]>|(?<v>[^<>]*))</(?:[A-Za-z_][\w.-]*:)?CA_ERRORFLG\s*>', $roIS)
 
-# タスク負荷分散
+# タスク負荷分散・MW アクセスログ集計
 #   access_log の時刻 (Undertow / Tomcat の %t: [20/Aug/2026:10:00:00 +0900]) と、リクエスト行 ("GET /path HTTP/1.1") に続く HTTP ステータス
 $ReTaskTs = New-Object regex('\[(?<d>\d{1,2})/(?<mon>[A-Za-z]{3})/(?<y>\d{4}):(?<h>\d{2}):(?<mi>\d{2}):(?<s>\d{2})(?:[.,](?<f>\d{1,9}))?(?:\s*(?<z>[+-]\d{2}:?\d{2}|Z))?\]', $roC)
 $ReTaskStatus = New-Object regex('"[A-Z][A-Z_-]{1,15} [^"]*"\s+(?<st>[1-5]\d\d)(?!\d)', $roC)
+$ReTaskStatusFallback = New-Object regex('\G\s+(?<st>[1-5]\d\d)(?!\d)', $roC)
+$ReHealthPath = New-Object regex('/healthcheck(?:[/?\s"]|$)', $roIC)
 #   IPv4 アドレス (tracelog のファイル名・access_log の行)。ホスト名の形式 ip-10-3-193-122 も認識する
 $ReIpv4 = New-Object regex('(?<![\d.])(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}(?!\d)', $roC)
 $ReIpHost = New-Object regex('(?<![\d])ip-(?<a>\d{1,3})-(?<b>\d{1,3})-(?<c>\d{1,3})-(?<d>\d{1,3})(?!\d)', $roIC)
@@ -1904,13 +1963,53 @@ function Add-TraceHit {
     }
 }
 
+function Test-IsFlagError {
+    # <ErrorFlag> / <CA_ERRORFLG> の値がエラー (異常) を示すかを判定する。
+    # 空文字・0 (00 等を含む)・false・none・normal・ok・- は正常、それ以外の値は異常とみなす。
+    param([string]$Value)
+    if ([string]::IsNullOrWhiteSpace($Value)) { return $false }
+    foreach ($part in $Value.Split([char]10)) {
+        $p = $part.Trim()
+        if ($p.Length -eq 0) { continue }
+        if ($p -match '^0+$') { continue }
+        if ($p -ieq 'false' -or $p -ieq 'none' -or $p -ieq 'normal' -or $p -ieq 'ok' -or $p -eq '-') { continue }
+        return $true
+    }
+    return $false
+}
+
+function Get-XmlFlagValue {
+    # XML 文字列から指定タグ (<ErrorFlag> / <CA_ERRORFLG>) の値を取り出す (複数回現れる場合は改行区切り)
+    param([string]$Xml, [regex]$Regex, [string]$TagNeedle)
+    if ($Xml.IndexOf($TagNeedle, $script:TraceCmp) -lt 0) { return '' }
+    $matches = $Regex.Matches($Xml)
+    if ($matches.Count -eq 0) { return '' }
+    $sb = $null
+    for ($i = 0; $i -lt $matches.Count; $i++) {
+        $m = $matches[$i]
+        if ($m.Groups['cd'].Success) { $v = $m.Groups['cd'].Value.Trim() }
+        else { $v = [System.Net.WebUtility]::HtmlDecode($m.Groups['v'].Value).Trim() }
+        if ($matches.Count -eq 1) { return $v }
+        if ($null -eq $sb) { $sb = New-Object System.Text.StringBuilder }
+        else { [void]$sb.Append("`n") }
+        [void]$sb.Append($v)
+    }
+    if ($null -eq $sb) { return '' }
+    return $sb.ToString()
+}
+
 function Add-AccessRow {
-    # accesslog の 1 件 (XML を展開した「項目名 → 値」) を集計・一覧に登録する (Ticks = 0 は時刻不明)
+    # accesslog の 1 件 (CA_ERRORFLG + XML を展開した「項目名 → 値」) を集計・一覧に登録する (Ticks = 0 は時刻不明)
     # 項目名は初めて出現した順にシートの列として割り当てる
-    param($File, [long]$Ticks, [int]$LineNo, [string]$Root, [string]$Note, [string]$Other, [string]$Raw, [string[]]$Names, [string[]]$Values, [int]$HttpStatus)
+    param($File, [long]$Ticks, [int]$LineNo, [string]$Root, [string]$Note, [string]$Other, [string]$Raw, [string]$FlagVal, [string[]]$Names, [string[]]$Values, [int]$HttpStatus)
 
     $File.AccessRows++
     $script:AccessTotal++
+    $isFlagErr = Test-IsFlagError $FlagVal
+    if ($isFlagErr) {
+        $File.AccessFlagErr++
+        $script:AccessFlagErr++
+    }
     if ($HttpStatus -gt 0) {
         $File.HttpKnown++
         if ($HttpStatus -ge 500) { $File.Http5xx++ }
@@ -1964,12 +2063,106 @@ function Add-AccessRow {
         $script:AccessHasOver = $true
     }
     if ($Note.Length -gt 0) { $script:AccessHasNote = $true }
+    $flagStyle = $script:S_CENTER
+    if ($isFlagErr) { $flagStyle = $script:S_FLAG_ALERT }
+    elseif ($FlagVal.Length -gt 0) { $flagStyle = $script:S_FLAG_NORM }
 
     $time = $null
     if ($Ticks -gt 0) { $time = [datetime]::new($Ticks) }
     # 0 時刻 / 1 コンテナ / 2 サービス / 3 ファイル / 4 行番号 / 5 ルート要素 / 6 XML 以外 / 7 XML 全文 / 8 備考 / 9 その他の項目 /
-    # 10 列位置 (int[]) / 11 値 (string[]) / 12 項目数
-    $script:AccessRows.Add(@($time, $File.Container, $File.Service, $File.RelPath, $LineNo, $Root, $Other, $Raw, $Note, $over, $idx, $vals, $used))
+    # 10 CA_ERRORFLG / 11 CA_ERRORFLG のスタイル / 12 列位置 (int[]) / 13 値 (string[]) / 14 項目数
+    $script:AccessRows.Add(@($time, $File.Container, $File.Service, $File.RelPath, $LineNo, $Root, $Other, $Raw, $Note, $over, $FlagVal, $flagStyle, $idx, $vals, $used))
+}
+
+function Add-TraceXmlRow {
+    # アプリケーションログの tracelog に含まれる XML (CA Dump!! 等) の 1 件を集計・一覧に登録する (Ticks = 0 は時刻不明)
+    param($File, [long]$Ticks, [int]$LineNo, [string]$Root, [string]$Note, [string]$Other, [string]$Raw, [string]$FlagVal, [string[]]$Names, [string[]]$Values)
+
+    $File.TraceXmlRows++
+    $script:TraceXmlTotal++
+    $isFlagErr = Test-IsFlagError $FlagVal
+    if ($isFlagErr) {
+        $File.TraceXmlFlagErr++
+        $script:TraceXmlFlagErr++
+    }
+    if ($script:TraceXmlRows.Count -ge $script:MaxTraceXmlRows) { return }
+
+    $n = $Names.Length
+    $idx = New-Object int[] $n
+    $vals = New-Object string[] $n
+    $used = 0
+    $overSb = $null
+    $colIndex = $script:TraceXmlColIndex
+    $colNames = $script:TraceXmlColNames
+    $colWidth = $script:TraceXmlColWidth
+    $maxCols = $script:MaxTraceXmlCols
+    $utf8 = [System.Text.Encoding]::UTF8
+    for ($i = 0; $i -lt $n; $i++) {
+        $nm = $Names[$i]
+        $v = $Values[$i]
+        $ci = 0
+        if (-not $colIndex.TryGetValue($nm, [ref]$ci)) {
+            if ($colNames.Count -ge $maxCols) {
+                if ($null -eq $overSb) { $overSb = New-Object System.Text.StringBuilder }
+                if ($overSb.Length -lt 8000) {
+                    if ($overSb.Length -gt 0) { [void]$overSb.Append("`n") }
+                    [void]$overSb.Append($nm).Append('=').Append($v)
+                }
+                continue
+            }
+            $ci = $colNames.Count
+            $colIndex.Add($nm, $ci)
+            $colNames.Add($nm)
+            $colWidth.Add(0)
+        }
+        $idx[$used] = $ci
+        $vals[$used] = $v
+        $used++
+        if ($colWidth[$ci] -lt 60) {
+            $wv = 40
+            if ($v.Length -gt 60) { $wv = 60 }
+            elseif ($v.IndexOf([char]10) -lt 0) { $wv = [int](($v.Length + $utf8.GetByteCount($v)) / 2) }
+            if ($wv -gt $colWidth[$ci]) { $colWidth[$ci] = $wv }
+        }
+    }
+    $over = ''
+    if ($null -ne $overSb -and $overSb.Length -gt 0) {
+        $over = $overSb.ToString()
+        $script:TraceXmlHasOver = $true
+    }
+    if ($Note.Length -gt 0) { $script:TraceXmlHasNote = $true }
+    $flagStyle = $script:S_FLAG_NORM
+    if ($isFlagErr) { $flagStyle = $script:S_FLAG_ALERT }
+    $ipText = '-'
+    if ($File.TaskIp.Length -gt 0) { $ipText = $File.TaskIp }
+
+    $time = $null
+    if ($Ticks -gt 0) { $time = [datetime]::new($Ticks) }
+    # 0 時刻 / 1 コンテナ / 2 サービス / 3 IP アドレス / 4 ファイル / 5 行番号 / 6 ルート要素 / 7 XML 以外 / 8 XML 全文 / 9 備考 / 10 その他の項目 /
+    # 11 ErrorFlag / 12 ErrorFlag のスタイル / 13 列位置 (int[]) / 14 値 (string[]) / 15 項目数
+    $script:TraceXmlRows.Add(@($time, $File.Container, $File.Service, $ipText, $File.RelPath, $LineNo, $Root, $Other, $Raw, $Note, $over, $FlagVal, $flagStyle, $idx, $vals, $used))
+}
+
+function Add-MwAccessAgg {
+    # MW アクセスログ (access_log) の集約レコード (区分 × 時間帯 × コンテナ × サービス × タスク × 送信元IP × ステータス) を集計に登録する
+    param($File, [int]$Cat, [long]$HourTicks, [string]$Ip, [string]$Status, [int]$Count, [long]$FirstTicks, [long]$LastTicks)
+    $script:MwAccessTotal += $Count
+    $script:MwAccessCatTotals[$Cat] += $Count
+    $File.MwAccessCounts[$Cat] += $Count
+    $key = $File.Container + '|' + $File.Service + '|' + $File.TaskKey + '|' + $Cat + '|' + $HourTicks + '|' + $Ip + '|' + $Status
+    $rec = $null
+    if ($script:MwAccessAgg.TryGetValue($key, [ref]$rec)) {
+        $rec.Count += $Count
+        if ($FirstTicks -gt 0 -and ($rec.First -le 0 -or $FirstTicks -lt $rec.First)) { $rec.First = $FirstTicks }
+        if ($LastTicks -gt $rec.Last) { $rec.Last = $LastTicks }
+    }
+    else {
+        $script:MwAccessAgg.Add($key, [pscustomobject]@{
+                Container = $File.Container; Service = $File.Service; Task = $File.TaskKey
+                Cat = $Cat; Hour = $HourTicks; Ip = $Ip; Status = $Status
+                Count = [long]$Count; First = $FirstTicks; Last = $LastTicks
+            })
+    }
 }
 
 function Get-HttpSummaryValues {
@@ -2097,6 +2290,8 @@ function Test-LogFormat {
 #             6 = GC イベント, 7 = JVM の設定 (GC ログ), 8 = 安全点の停止 (GC ログ), 10 = 稼働時間だけの GC ログの時刻の基準,
 #             11 = tracelog の分ごとのタイムスタンプ付きの行数 (タスク負荷分散),
 #             12 = access_log の分ごとのリクエスト数・4xx・5xx・ヘルスチェックと、行に出現する IP アドレス (タスク負荷分散),
+#             13 = tracelog の XML 1 件 (ErrorFlag + 展開した項目),
+#             14 = MW アクセスログ (access_log) の集約レコード (区分 × 時間帯 × 送信元IP × ステータス),
 #             9 = 終端 (行数, 開始時刻, 終了時刻, 備考)
 
 function Open-CheckpointWriter {
@@ -2245,25 +2440,25 @@ function Add-AxPair {
     }
 }
 
-function Write-AccessRecord {
-    # accesslog の 1 件 (タイムスタンプ行 + 継続行) から XML を取り出し、要素・属性を「項目名 → 値」に展開して記録する。
-    #   項目名: 要素のパス (例: request/url)、属性は 要素のパス@属性名 (例: request@method)
-    #   最上位の要素が 1 つで子要素を持つ場合は、その要素名を「ルート要素」とし、項目名からは省く
-    # XML を含まない場合は何も記録しない
-    param([string]$Text, [int]$LineNo, [long]$Ticks)
+function Convert-LogXmlRecord {
+    # ログの 1 件 (タイムスタンプ行 + 継続行) から XML を取り出す共通処理。
+    # Expand = $true の場合は要素・属性を「項目名 → 値」($script:AxNames / $script:AxValues) に展開する。
+    # Expand = $false の場合は XML の展開を省き、指定タグ (ErrorFlag / CA_ERRORFLG) のみ抽出する。
+    # XML を含まない場合は $null を返す。
+    param([string]$Text, [bool]$Expand, [bool]$CheckHttpStatus, [regex]$FlagRegex, [string]$FlagNeedle)
 
     $lt = $Text.IndexOf([char]'<')
-    if ($lt -lt 0) { return }
+    if ($lt -lt 0) { return $null }
     $sm = $script:ReXmlTagStart.Match($Text, $lt)
-    if (-not $sm.Success) { return }
+    if (-not $sm.Success) { return $null }
     $end = $Text.LastIndexOf([char]'>')
-    if ($end -le $sm.Index) { return }
+    if ($end -le $sm.Index) { return $null }
     $xml = $Text.Substring($sm.Index, $end - $sm.Index + 1)
-    if (-not $script:ReXmlHasClose.IsMatch($xml)) { return }
+    if (-not $script:ReXmlHasClose.IsMatch($xml)) { return $null }
 
     $ord = [System.StringComparison]::Ordinal
     $ordIc = [System.StringComparison]::OrdinalIgnoreCase
-    # XML 以外の部分 (先頭のタイムスタンプは除く)
+    # XML 以外の部分 (先頭のタイムスタンプは除く。タイムスタンプ直後のカンマ区切りも整形する)
     $head = $Text.Substring(0, $sm.Index)
     $hm = $script:ReTs.Match($head)
     if ($hm.Success) {
@@ -2274,6 +2469,9 @@ function Write-AccessRecord {
         $other = $script:ReWs.Replace($head, ' ').Trim()
     }
     else { $other = $head.Trim() }
+    if ($other.Length -gt 0 -and ($other[0] -eq ',' -or $other[$other.Length - 1] -eq ',')) {
+        $other = $other.Trim([char]',').Trim()
+    }
     if (($end + 1) -lt $Text.Length) {
         $tailRaw = $Text.Substring($end + 1)
         if ($tailRaw.IndexOf([char]10) -ge 0 -or $tailRaw.IndexOf([char]13) -ge 0 -or $tailRaw.IndexOf([char]9) -ge 0 -or $tailRaw.IndexOf('  ', $ord) -ge 0) {
@@ -2284,145 +2482,157 @@ function Write-AccessRecord {
     }
     if ($other.Length -gt 2000) { $other = $other.Substring(0, 2000) + ' …(省略)' }
 
+    $flagVal = Get-XmlFlagValue $xml $FlagRegex $FlagNeedle
     $axIndex = $script:AxIndex; $axNames = $script:AxNames; $axValues = $script:AxValues
     $axIndex.Clear(); $axNames.Clear(); $axValues.Clear()
     $axHttpStatus = 0
-    $maxPairs = $script:MaxAccessPairs
-    $reStatus = $script:ReAccessStatus
-    $xnEl = $script:XnElement; $xnEnd = $script:XnEndElement; $xnTxt = $script:XnText; $xnCd = $script:XnCData
     $note = ''
     $topName = ''
     $topCount = 0
 
-    # XML 宣言・DOCTYPE を除き、仮のルート要素で囲んで解析する (最上位に複数の要素が並んでいても解析できるようにするため)
-    $body = $xml
-    if ($body.IndexOf('<?', $ord) -ge 0 -or $body.IndexOf('<!', $ord) -ge 0) { $body = $script:ReXmlProlog.Replace($body, '') }
-    if ($body.IndexOf([char]'&') -ge 0) { $body = $script:ReXmlBareAmp.Replace($body, '&amp;') }
-    $rd = $null
-    try {
-        $rd = [System.Xml.XmlTextReader]::new([System.IO.TextReader](New-Object System.IO.StringReader(('<r>' + $body + '</r>'))))
-        $rd.Namespaces = $false                                        # 名前空間接頭辞が未定義でも解析する
-        $rd.DtdProcessing = [System.Xml.DtdProcessing]::Ignore
-        $rd.XmlResolver = $null
-        $lvPath = $script:AxLvPath; $lvChild = $script:AxLvChild; $lvText = $script:AxLvText
-        $level = -2                                                    # -1 = 仮のルート要素、0 = 最上位の要素
-        while ($rd.Read()) {
-            $nt = $rd.NodeType
-            if ($nt -eq $xnEl) {
-                $level++
-                if ($level -lt 0) { continue }
-                $name = $rd.Name
-                if ($level -eq 0) {
-                    $path = $name
-                    $topCount++
-                    if ($topCount -eq 1) { $topName = $name }
-                }
-                else {
-                    $path = $lvPath[$level - 1] + '/' + $name
-                    $lvChild[$level - 1] = $true
-                }
-                if ($lvPath.Count -le $level) {
-                    $lvPath.Add($path); $lvChild.Add($false); $lvText.Add('')
-                }
-                else {
-                    $lvPath[$level] = $path; $lvChild[$level] = $false; $lvText[$level] = ''
-                }
-                $isEmpty = $rd.IsEmptyElement
-                $hasAttr = $false
-                if ($rd.HasAttributes) {
-                    while ($rd.MoveToNextAttribute()) {
-                        $an = $rd.Name
-                        if ($an -ceq 'xmlns' -or $an.StartsWith('xmlns:', $ord)) { continue }
-                        $hasAttr = $true
-                        $pn = $path + '@' + $an
-                        $pv = $rd.Value
-                        if ($axHttpStatus -ge 0 -and $pn.IndexOf('status', $ordIc) -ge 0 -and $reStatus.IsMatch($pn)) {
-                            $code = $pv.Trim()
-                            if ($code.Length -eq 3 -and $code[0] -ge '1' -and $code[0] -le '5' -and $code[1] -ge '0' -and $code[1] -le '9' -and $code[2] -ge '0' -and $code[2] -le '9') {
-                                $num = ([int]$code[0] - 48) * 100 + ([int]$code[1] - 48) * 10 + ([int]$code[2] - 48)
-                                if ($axHttpStatus -gt 0 -and $axHttpStatus -ne $num) { $axHttpStatus = -1 } else { $axHttpStatus = $num }
-                            }
-                            else { $axHttpStatus = -1 }
-                        }
-                        if ($pv.Length -gt 8000) { $pv = $pv.Substring(0, 8000) + ' …(省略)' }
-                        $pi = 0
-                        if ($axIndex.TryGetValue($pn, [ref]$pi)) {
-                            if ($axValues[$pi].Length -lt 16000) { $axValues[$pi] = $axValues[$pi] + "`n" + $pv }
-                        }
-                        elseif ($axNames.Count -lt $maxPairs) {
-                            $axIndex.Add($pn, $axNames.Count); $axNames.Add($pn); $axValues.Add($pv)
-                        }
+    $needParse = $Expand -or ($CheckHttpStatus -and $xml.IndexOf('status', $ordIc) -ge 0 -and $script:ReAccessStatusQuick.IsMatch($xml))
+    if ($needParse) {
+        $maxPairs = $script:MaxAccessPairs
+        $reStatus = $script:ReAccessStatus
+        $xnEl = $script:XnElement; $xnEnd = $script:XnEndElement; $xnTxt = $script:XnText; $xnCd = $script:XnCData
+        # XML 宣言・DOCTYPE を除き、仮のルート要素で囲んで解析する (最上位に複数の要素が並んでいても解析できるようにするため)
+        $body = $xml
+        if ($body.IndexOf('<?', $ord) -ge 0 -or $body.IndexOf('<!', $ord) -ge 0) { $body = $script:ReXmlProlog.Replace($body, '') }
+        if ($body.IndexOf([char]'&') -ge 0) { $body = $script:ReXmlBareAmp.Replace($body, '&amp;') }
+        $rd = $null
+        try {
+            $rd = [System.Xml.XmlTextReader]::new([System.IO.TextReader](New-Object System.IO.StringReader(('<r>' + $body + '</r>'))))
+            $rd.Namespaces = $false                                        # 名前空間接頭辞が未定義でも解析する
+            $rd.DtdProcessing = [System.Xml.DtdProcessing]::Ignore
+            $rd.XmlResolver = $null
+            $lvPath = $script:AxLvPath; $lvChild = $script:AxLvChild; $lvText = $script:AxLvText
+            $level = -2                                                    # -1 = 仮のルート要素、0 = 最上位の要素
+            while ($rd.Read()) {
+                $nt = $rd.NodeType
+                if ($nt -eq $xnEl) {
+                    $level++
+                    if ($level -lt 0) { continue }
+                    $name = $rd.Name
+                    if ($level -eq 0) {
+                        $path = $name
+                        $topCount++
+                        if ($topCount -eq 1) { $topName = $name }
                     }
-                    [void]$rd.MoveToElement()
-                }
-                if ($isEmpty) {
-                    # 空要素 (<a/>): 属性がなければ空の値として記録する
-                    if (-not $hasAttr) {
-                        if ($axHttpStatus -ge 0 -and $path.IndexOf('status', $ordIc) -ge 0 -and $reStatus.IsMatch($path)) { $axHttpStatus = -1 }
-                        $pi = 0
-                        if ($axIndex.TryGetValue($path, [ref]$pi)) {
-                            if ($axValues[$pi].Length -lt 16000) { $axValues[$pi] = $axValues[$pi] + "`n" }
+                    else {
+                        $path = $lvPath[$level - 1] + '/' + $name
+                        $lvChild[$level - 1] = $true
+                    }
+                    if ($lvPath.Count -le $level) {
+                        $lvPath.Add($path); $lvChild.Add($false); $lvText.Add('')
+                    }
+                    else {
+                        $lvPath[$level] = $path; $lvChild[$level] = $false; $lvText[$level] = ''
+                    }
+                    $isEmpty = $rd.IsEmptyElement
+                    $hasAttr = $false
+                    if ($rd.HasAttributes) {
+                        while ($rd.MoveToNextAttribute()) {
+                            $an = $rd.Name
+                            if ($an -ceq 'xmlns' -or $an.StartsWith('xmlns:', $ord)) { continue }
+                            $hasAttr = $true
+                            $pn = $path + '@' + $an
+                            $pv = $rd.Value
+                            if ($CheckHttpStatus -and $axHttpStatus -ge 0 -and $pn.IndexOf('status', $ordIc) -ge 0 -and $reStatus.IsMatch($pn)) {
+                                $code = $pv.Trim()
+                                if ($code.Length -eq 3 -and $code[0] -ge '1' -and $code[0] -le '5' -and $code[1] -ge '0' -and $code[1] -le '9' -and $code[2] -ge '0' -and $code[2] -le '9') {
+                                    $num = ([int]$code[0] - 48) * 100 + ([int]$code[1] - 48) * 10 + ([int]$code[2] - 48)
+                                    if ($axHttpStatus -gt 0 -and $axHttpStatus -ne $num) { $axHttpStatus = -1 } else { $axHttpStatus = $num }
+                                }
+                                else { $axHttpStatus = -1 }
+                            }
+                            if ($Expand) {
+                                if ($pv.Length -gt 8000) { $pv = $pv.Substring(0, 8000) + ' …(省略)' }
+                                $pi = 0
+                                if ($axIndex.TryGetValue($pn, [ref]$pi)) {
+                                    if ($axValues[$pi].Length -lt 16000) { $axValues[$pi] = $axValues[$pi] + "`n" + $pv }
+                                }
+                                elseif ($axNames.Count -lt $maxPairs) {
+                                    $axIndex.Add($pn, $axNames.Count); $axNames.Add($pn); $axValues.Add($pv)
+                                }
+                            }
                         }
-                        elseif ($axNames.Count -lt $maxPairs) {
-                            $axIndex.Add($path, $axNames.Count); $axNames.Add($path); $axValues.Add('')
+                        [void]$rd.MoveToElement()
+                    }
+                    if ($isEmpty) {
+                        # 空要素 (<a/>): 属性がなければ空の値として記録する
+                        if (-not $hasAttr) {
+                            if ($CheckHttpStatus -and $axHttpStatus -ge 0 -and $path.IndexOf('status', $ordIc) -ge 0 -and $reStatus.IsMatch($path)) { $axHttpStatus = -1 }
+                            if ($Expand) {
+                                $pi = 0
+                                if ($axIndex.TryGetValue($path, [ref]$pi)) {
+                                    if ($axValues[$pi].Length -lt 16000) { $axValues[$pi] = $axValues[$pi] + "`n" }
+                                }
+                                elseif ($axNames.Count -lt $maxPairs) {
+                                    $axIndex.Add($path, $axNames.Count); $axNames.Add($path); $axValues.Add('')
+                                }
+                            }
+                        }
+                        $level--
+                    }
+                }
+                elseif ($nt -eq $xnTxt -or $nt -eq $xnCd) {
+                    if ($level -ge 0) {
+                        if ($lvText[$level].Length -eq 0) { $lvText[$level] = $rd.Value }
+                        else { $lvText[$level] = $lvText[$level] + $rd.Value }
+                    }
+                }
+                elseif ($nt -eq $xnEnd) {
+                    if ($level -ge 0) {
+                        $tx = $lvText[$level]
+                        if ($tx.Length -gt 0) { $tx = $tx.Trim() }
+                        # 子要素を持たない要素は値として記録する。子要素を持つ要素は、テキストがある場合のみ記録する
+                        if (-not $lvChild[$level] -or $tx.Length -gt 0) {
+                            $pn = $lvPath[$level]
+                            if ($CheckHttpStatus -and $axHttpStatus -ge 0 -and $pn.IndexOf('status', $ordIc) -ge 0 -and $reStatus.IsMatch($pn)) {
+                                if ($tx.Length -eq 3 -and $tx[0] -ge '1' -and $tx[0] -le '5' -and $tx[1] -ge '0' -and $tx[1] -le '9' -and $tx[2] -ge '0' -and $tx[2] -le '9') {
+                                    $num = ([int]$tx[0] - 48) * 100 + ([int]$tx[1] - 48) * 10 + ([int]$tx[2] - 48)
+                                    if ($axHttpStatus -gt 0 -and $axHttpStatus -ne $num) { $axHttpStatus = -1 } else { $axHttpStatus = $num }
+                                }
+                                else { $axHttpStatus = -1 }
+                            }
+                            if ($Expand) {
+                                if ($tx.Length -gt 8000) { $tx = $tx.Substring(0, 8000) + ' …(省略)' }
+                                $pi = 0
+                                if ($axIndex.TryGetValue($pn, [ref]$pi)) {
+                                    if ($axValues[$pi].Length -lt 16000) { $axValues[$pi] = $axValues[$pi] + "`n" + $tx }
+                                }
+                                elseif ($axNames.Count -lt $maxPairs) {
+                                    $axIndex.Add($pn, $axNames.Count); $axNames.Add($pn); $axValues.Add($tx)
+                                }
+                            }
                         }
                     }
                     $level--
                 }
             }
-            elseif ($nt -eq $xnTxt -or $nt -eq $xnCd) {
-                if ($level -ge 0) {
-                    if ($lvText[$level].Length -eq 0) { $lvText[$level] = $rd.Value }
-                    else { $lvText[$level] = $lvText[$level] + $rd.Value }
+        }
+        catch {
+            # XML として解析できない場合 (閉じタグの不足・途中で切れた XML など) は、<名前>値</名前> の組を簡易的に取り出す
+            $axIndex.Clear(); $axNames.Clear(); $axValues.Clear()
+            $axHttpStatus = -1
+            $script:AxHttpStatus = -1
+            $topName = ''
+            $topCount = 0
+            if ($Expand) {
+                $note = 'XML として解析できないため、タグと値の組を簡易抽出: ' + (Get-Truncated $_.Exception.GetBaseException().Message 200)
+                foreach ($lm in $script:ReXmlLeaf.Matches($xml)) {
+                    Add-AxPair $lm.Groups['n'].Value ([System.Net.WebUtility]::HtmlDecode($lm.Groups['v'].Value).Trim())
                 }
             }
-            elseif ($nt -eq $xnEnd) {
-                if ($level -ge 0) {
-                    $tx = $lvText[$level]
-                    if ($tx.Length -gt 0) { $tx = $tx.Trim() }
-                    # 子要素を持たない要素は値として記録する。子要素を持つ要素は、テキストがある場合のみ記録する
-                    if (-not $lvChild[$level] -or $tx.Length -gt 0) {
-                        $pn = $lvPath[$level]
-                        if ($axHttpStatus -ge 0 -and $pn.IndexOf('status', $ordIc) -ge 0 -and $reStatus.IsMatch($pn)) {
-                            if ($tx.Length -eq 3 -and $tx[0] -ge '1' -and $tx[0] -le '5' -and $tx[1] -ge '0' -and $tx[1] -le '9' -and $tx[2] -ge '0' -and $tx[2] -le '9') {
-                                $num = ([int]$tx[0] - 48) * 100 + ([int]$tx[1] - 48) * 10 + ([int]$tx[2] - 48)
-                                if ($axHttpStatus -gt 0 -and $axHttpStatus -ne $num) { $axHttpStatus = -1 } else { $axHttpStatus = $num }
-                            }
-                            else { $axHttpStatus = -1 }
-                        }
-                        if ($tx.Length -gt 8000) { $tx = $tx.Substring(0, 8000) + ' …(省略)' }
-                        $pi = 0
-                        if ($axIndex.TryGetValue($pn, [ref]$pi)) {
-                            if ($axValues[$pi].Length -lt 16000) { $axValues[$pi] = $axValues[$pi] + "`n" + $tx }
-                        }
-                        elseif ($axNames.Count -lt $maxPairs) {
-                            $axIndex.Add($pn, $axNames.Count); $axNames.Add($pn); $axValues.Add($tx)
-                        }
-                    }
-                }
-                $level--
-            }
         }
-    }
-    catch {
-        # XML として解析できない場合 (閉じタグの不足・途中で切れた XML など) は、<名前>値</名前> の組を簡易的に取り出す
-        $axIndex.Clear(); $axNames.Clear(); $axValues.Clear()
-        $axHttpStatus = -1
-        $script:AxHttpStatus = -1
-        $topName = ''
-        $topCount = 0
-        $note = 'XML として解析できないため、タグと値の組を簡易抽出: ' + (Get-Truncated $_.Exception.GetBaseException().Message 200)
-        foreach ($lm in $script:ReXmlLeaf.Matches($xml)) {
-            Add-AxPair $lm.Groups['n'].Value ([System.Net.WebUtility]::HtmlDecode($lm.Groups['v'].Value).Trim())
+        finally {
+            if ($null -ne $rd) { $rd.Close() }
         }
-    }
-    finally {
-        if ($null -ne $rd) { $rd.Close() }
     }
 
     # 最上位の要素が 1 つで子要素を持つ場合は、その要素名をルート要素とし、項目名から省く
     $root = ''
-    if ($topCount -eq 1) {
+    if ($Expand -and $topCount -eq 1) {
         $p1 = $topName + '/'
         $p2 = $topName + '@'
         $hasChild = $false
@@ -2440,28 +2650,101 @@ function Write-AccessRecord {
         }
     }
 
+    # 専用列 ($FlagNeedle: ErrorFlag / CA_ERRORFLG) と完全に同名の列は重複させない (階層付きはそのまま残し強調する)
+    if ($Expand -and $FlagNeedle.Length -gt 0 -and $axNames.Count -gt 0) {
+        $suffixFlag = '/' + $FlagNeedle
+        for ($i = $axNames.Count - 1; $i -ge 0; $i--) {
+            $nm = $axNames[$i]
+            if ($flagVal.Length -eq 0 -and ($nm -ieq $FlagNeedle -or $nm.EndsWith($suffixFlag, $ordIc))) {
+                $flagVal = $axValues[$i]
+            }
+            if ($nm -ieq $FlagNeedle) {
+                $axNames.RemoveAt($i)
+                $axValues.RemoveAt($i)
+            }
+        }
+    }
+
     $raw = $xml
     if ($raw.IndexOf([char]10) -ge 0 -or $raw.IndexOf([char]13) -ge 0 -or $raw.IndexOf([char]9) -ge 0 -or $raw.IndexOf('  ', $ord) -ge 0) {
         $raw = $script:ReWs.Replace($raw, ' ')
     }
     if ($raw.Length -gt $script:MaxCellChars) { $raw = $raw.Substring(0, $script:MaxCellChars) + ' …(省略)' }
+
+    $status = 0
+    if ($CheckHttpStatus -and $topCount -eq 1 -and $axHttpStatus -gt 0) { $status = $axHttpStatus }
+    return [pscustomobject]@{
+        Root = $root; Note = $note; Other = $other; Raw = $raw; Flag = $flagVal; HttpStatus = $status
+    }
+}
+
+function Write-AccessRecord {
+    # accesslog の 1 件 (タイムスタンプ行 + 継続行) から XML を取り出して記録する (CA_ERRORFLG は常に抽出)
+    param([string]$Text, [int]$LineNo, [long]$Ticks)
+
+    $rec = Convert-LogXmlRecord $Text $script:AccessXmlExpand $true $script:ReXmlCaErrorFlg $script:AccessFlagTag
+    if ($null -eq $rec) { return }
+    $axNames = $script:AxNames; $axValues = $script:AxValues
     $w = $script:Ckpt
     $w.Write([byte]5)
-    $w.Write([long]$ticks)
+    $w.Write([long]$Ticks)
     $w.Write([int]$LineNo)
-    $w.Write([string]$root)
-    $w.Write([string]$note)
-    $w.Write([string]$other)
-    $w.Write([string]$raw)
+    $w.Write([string]$rec.Root)
+    $w.Write([string]$rec.Note)
+    $w.Write([string]$rec.Other)
+    $w.Write([string]$rec.Raw)
+    $w.Write([string]$rec.Flag)
     $w.Write([int]$axNames.Count)
     for ($i = 0; $i -lt $axNames.Count; $i++) {
         $w.Write([string]$axNames[$i])
         $w.Write([string]$axValues[$i])
     }
-    $status = 0
-    if ($topCount -eq 1 -and $axHttpStatus -gt 0) { $status = $axHttpStatus }
-    $w.Write([uint16]$status)
+    $w.Write([uint16]$rec.HttpStatus)
     $script:CkAccess++
+}
+
+function Write-TraceXmlRecord {
+    # アプリケーションログの tracelog の 1 件 (CA Dump!! 等) から XML を取り出して記録する (ErrorFlag は常に抽出)
+    param([string]$Text, [int]$LineNo, [long]$Ticks)
+
+    $rec = Convert-LogXmlRecord $Text $script:TraceXmlExpand $false $script:ReXmlErrorFlag $script:TraceXmlFlagTag
+    if ($null -eq $rec) { return }
+    $axNames = $script:AxNames; $axValues = $script:AxValues
+    $w = $script:Ckpt
+    $w.Write([byte]13)
+    $w.Write([long]$Ticks)
+    $w.Write([int]$LineNo)
+    $w.Write([string]$rec.Root)
+    $w.Write([string]$rec.Note)
+    $w.Write([string]$rec.Other)
+    $w.Write([string]$rec.Raw)
+    $w.Write([string]$rec.Flag)
+    $w.Write([int]$axNames.Count)
+    for ($i = 0; $i -lt $axNames.Count; $i++) {
+        $w.Write([string]$axNames[$i])
+        $w.Write([string]$axValues[$i])
+    }
+    $script:CkTraceXml++
+}
+
+function Write-MwAccessRecord {
+    # MW アクセスログ (access_log): 1 ファイル分の (区分 × 時間帯 × 送信元IP × ステータス) 集約を記録する
+    param($Agg)
+    if ($null -eq $Agg -or $Agg.Count -eq 0) { return }
+    $w = $script:Ckpt
+    $w.Write([byte]14)
+    $w.Write([int]$Agg.Count)
+    foreach ($p in $Agg.GetEnumerator()) {
+        $kp = $p.Key.Split('|')
+        $v = $p.Value
+        $w.Write([byte][int]$kp[0])
+        $w.Write([long]$kp[1])
+        $w.Write([string]$kp[2])
+        $w.Write([string]$kp[3])
+        $w.Write([int]$v[0])
+        $w.Write([long]$v[1])
+        $w.Write([long]$v[2])
+    }
 }
 
 function Write-HitRecord {
@@ -2592,6 +2875,7 @@ function Read-Checkpoint {
                 $axNote = $br.ReadString()
                 $axOther = $br.ReadString()
                 $axRaw = $br.ReadString()
+                $axFlag = $br.ReadString()
                 $axN = $br.ReadInt32()
                 $axNames = New-Object string[] $axN
                 $axValues = New-Object string[] $axN
@@ -2600,7 +2884,7 @@ function Read-Checkpoint {
                     $axValues[$ai] = $br.ReadString()
                 }
                 $httpStatus = $br.ReadUInt16()
-                Add-AccessRow $File $ticks $ln $axRoot $axNote $axOther $axRaw $axNames $axValues $httpStatus
+                Add-AccessRow $File $ticks $ln $axRoot $axNote $axOther $axRaw $axFlag $axNames $axValues $httpStatus
             }
             elseif ($tag -eq 6) {
                 # GC イベント
@@ -2682,6 +2966,38 @@ function Read-Checkpoint {
                         $arr[$q] += $v
                         $File.TaskCounts[$q] += $v
                     }
+                }
+            }
+            elseif ($tag -eq 13) {
+                # tracelog の XML 1 件 (ErrorFlag + 展開した項目)
+                $ticks = $br.ReadInt64()
+                $ln = $br.ReadInt32()
+                $txRoot = $br.ReadString()
+                $txNote = $br.ReadString()
+                $txOther = $br.ReadString()
+                $txRaw = $br.ReadString()
+                $txFlag = $br.ReadString()
+                $txN = $br.ReadInt32()
+                $txNames = New-Object string[] $txN
+                $txValues = New-Object string[] $txN
+                for ($ti = 0; $ti -lt $txN; $ti++) {
+                    $txNames[$ti] = $br.ReadString()
+                    $txValues[$ti] = $br.ReadString()
+                }
+                Add-TraceXmlRow $File $ticks $ln $txRoot $txNote $txOther $txRaw $txFlag $txNames $txValues
+            }
+            elseif ($tag -eq 14) {
+                # MW アクセスログ (access_log) の集約レコード (区分 × 時間帯 × 送信元IP × ステータス)
+                $n = $br.ReadInt32()
+                for ($ti = 0; $ti -lt $n; $ti++) {
+                    $mCat = [int]$br.ReadByte()
+                    $mHour = $br.ReadInt64()
+                    $mIp = $br.ReadString()
+                    $mSt = $br.ReadString()
+                    $mCnt = $br.ReadInt32()
+                    $mFirst = $br.ReadInt64()
+                    $mLast = $br.ReadInt64()
+                    Add-MwAccessAgg $File $mCat $mHour $mIp $mSt $mCnt $mFirst $mLast
                 }
             }
             elseif ($tag -eq 9) {
@@ -4898,6 +5214,8 @@ $S_G_TITLE = 19; $S_G_HEADER = 20; $S_G_WRAP = 21; $S_G_TEXT = 22; $S_G_INT = 23
 $S_DEC1 = 26; $S_DEC2 = 27; $S_DEC3 = 28; $S_SEV_CRIT = 29; $S_SEV_INFO = 30; $S_DEC1_ALERT = 31; $S_DT_MIN = 32
 # 小数 2 桁 (警告・太字) / 数値の入力欄 (ECS突合せの試算) / 判定 (折り返し・中央: 均等・参考 / やや偏り・中 / 偏りあり・高)
 $S_DEC2_ALERT = 33; $S_INPUT_NUM = 34; $S_JUDGE0 = 35; $S_JUDGE1 = 36; $S_JUDGE2 = 37
+# XML フラグ強調 (<ErrorFlag> / <CA_ERRORFLG>): 見出し(バーガンディ背景・白太字) / エラー値(赤背景・濃赤太字) / 通常値(淡黄背景)
+$S_HDR_FLAG = 38; $S_FLAG_ALERT = 39; $S_FLAG_NORM = 40
 $SevStyles = @($S_SEV_INFO, $S_CENTER, $S_ALERT_C, $S_SEV_CRIT)      # 所見の重要度 (情報 / 注意 / 警告 / 重大) のスタイル
 # グレーアウトするときのスタイルの置き換え (元のスタイル番号 → グレーのスタイル番号)
 $GrayStyleMap = @{
@@ -5068,6 +5386,7 @@ function Write-TableSheet {
         if ($Columns[$i].ContainsKey('SI')) { $styleIdx[$i] = [int]$Columns[$i].SI; $hasSi = $true }
         $headers[$i] = [string]$Columns[$i].H
         $hStyles[$i] = $script:S_HEADER
+        if ($Columns[$i].ContainsKey('HS')) { $hStyles[$i] = [int]$Columns[$i].HS }
     }
     $titleStyle = $script:S_TITLE
     $noteStyle = $script:S_NOTE
@@ -5195,8 +5514,8 @@ function Get-StylesXml {
     [void]$sb.Append('<numFmts count="6"><numFmt numFmtId="164" formatCode="yyyy/mm/dd\ hh:mm:ss.000"/><numFmt numFmtId="165" formatCode="#,##0"/>')
     [void]$sb.Append('<numFmt numFmtId="166" formatCode="#,##0.0"/><numFmt numFmtId="167" formatCode="#,##0.00"/><numFmt numFmtId="168" formatCode="#,##0.000"/>')
     [void]$sb.Append('<numFmt numFmtId="169" formatCode="yyyy/mm/dd\ hh:mm"/></numFmts>')
-    # fonts: 0 標準 / 1 太字 / 2 タイトル / 3 見出し(白) / 4 警告太字 / 5 警告 / 6 セクション / 7 注記 / 8 タイトル(グレー) / 9 太字(グレー) / 10 標準(グレー)
-    [void]$sb.Append('<fonts count="11">')
+    # fonts: 0 標準 / 1 太字 / 2 タイトル / 3 見出し(白) / 4 警告太字 / 5 警告 / 6 セクション / 7 注記 / 8 タイトル(グレー) / 9 太字(グレー) / 10 標準(グレー) / 11 フラグ異常(濃赤太字)
+    [void]$sb.Append('<fonts count="12">')
     [void]$sb.Append('<font><sz val="10"/><color rgb="FF' + $t + '"/>' + $fontTail)
     [void]$sb.Append('<font><b/><sz val="10"/><color rgb="FF' + $t + '"/>' + $fontTail)
     [void]$sb.Append('<font><b/><sz val="16"/><color rgb="FF' + $a + '"/>' + $fontTail)
@@ -5208,12 +5527,16 @@ function Get-StylesXml {
     [void]$sb.Append('<font><b/><sz val="16"/><color rgb="FFA6A6A6"/>' + $fontTail)
     [void]$sb.Append('<font><b/><sz val="10"/><color rgb="FF7F7F7F"/>' + $fontTail)
     [void]$sb.Append('<font><sz val="10"/><color rgb="FF8C8C8C"/>' + $fontTail)
+    [void]$sb.Append('<font><b/><sz val="10"/><color rgb="FF9C0006"/>' + $fontTail)
     [void]$sb.Append('</fonts>')
-    # fills: 0 なし / 1 gray125(予約) / 2 ネイビー / 3 ライトグレー / 4 グレー (グレーアウトしたシートの見出し)
-    [void]$sb.Append('<fills count="5"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill>')
+    # fills: 0 なし / 1 gray125(予約) / 2 ネイビー / 3 ライトグレー / 4 グレー / 5 バーガンディ(フラグ見出し) / 6 赤(フラグ異常) / 7 淡黄(フラグ列)
+    [void]$sb.Append('<fills count="8"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill>')
     [void]$sb.Append('<fill><patternFill patternType="solid"><fgColor rgb="FF' + $a + '"/><bgColor indexed="64"/></patternFill></fill>')
     [void]$sb.Append('<fill><patternFill patternType="solid"><fgColor rgb="FFEDEDED"/><bgColor indexed="64"/></patternFill></fill>')
-    [void]$sb.Append('<fill><patternFill patternType="solid"><fgColor rgb="FFD9D9D9"/><bgColor indexed="64"/></patternFill></fill></fills>')
+    [void]$sb.Append('<fill><patternFill patternType="solid"><fgColor rgb="FFD9D9D9"/><bgColor indexed="64"/></patternFill></fill>')
+    [void]$sb.Append('<fill><patternFill patternType="solid"><fgColor rgb="FF' + $w + '"/><bgColor indexed="64"/></patternFill></fill>')
+    [void]$sb.Append('<fill><patternFill patternType="solid"><fgColor rgb="FFFFC7CE"/><bgColor indexed="64"/></patternFill></fill>')
+    [void]$sb.Append('<fill><patternFill patternType="solid"><fgColor rgb="FFFFF2CC"/><bgColor indexed="64"/></patternFill></fill></fills>')
     # borders: 0 なし / 1 細線グレー / 2 下線ネイビー / 3 細線ネイビー (入力欄)
     $edge = ' style="thin"><color rgb="FFBFBFBF"/></'
     $edgeA = ' style="thin"><color rgb="FF' + $a + '"/></'
@@ -5226,7 +5549,7 @@ function Get-StylesXml {
         param([int]$NumFmt, [int]$Font, [int]$Fill, [int]$Border, [string]$Align)
         '<xf numFmtId="{0}" fontId="{1}" fillId="{2}" borderId="{3}" xfId="0" applyNumberFormat="1" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment {4}/></xf>' -f $NumFmt, $Font, $Fill, $Border, $Align
     }
-    [void]$sb.Append('<cellXfs count="38">')
+    [void]$sb.Append('<cellXfs count="41">')
     [void]$sb.Append((& $xf 0 0 0 0 'vertical="center"'))                                   # 0 標準
     [void]$sb.Append((& $xf 0 2 0 0 'vertical="center"'))                                   # 1 タイトル
     [void]$sb.Append((& $xf 0 6 0 2 'vertical="center"'))                                   # 2 セクション見出し
@@ -5265,6 +5588,9 @@ function Get-StylesXml {
     [void]$sb.Append((& $xf 0 7 0 1 'horizontal="center" vertical="top" wrapText="1"'))     # 35 判定: 均等・参考 (注記・中央・折り返し)
     [void]$sb.Append((& $xf 0 5 0 1 'horizontal="center" vertical="top" wrapText="1"'))     # 36 判定: やや偏り・中 (警告・中央・折り返し)
     [void]$sb.Append((& $xf 0 4 0 1 'horizontal="center" vertical="top" wrapText="1"'))     # 37 判定: 偏りあり・高 (警告・太字・中央・折り返し)
+    [void]$sb.Append((& $xf 0 3 5 1 'horizontal="center" vertical="center" wrapText="1"'))  # 38 フラグ強調見出し (バーガンディ背景・白太字)
+    [void]$sb.Append((& $xf 0 11 6 1 'horizontal="center" vertical="top" wrapText="1"'))    # 39 フラグ異常値 (赤背景・濃赤太字・中央)
+    [void]$sb.Append((& $xf 0 0 7 1 'horizontal="center" vertical="top" wrapText="1"'))     # 40 フラグ通常値 (淡黄背景・中央)
     [void]$sb.Append('</cellXfs>')
     [void]$sb.Append('<cellStyles count="1"><cellStyle name="標準" xfId="0" builtinId="0"/></cellStyles>')
     [void]$sb.Append('<dxfs count="0"/><tableStyles count="0" defaultTableStyle="TableStyleMedium2" defaultPivotStyle="PivotStyleLight16"/>')
@@ -7096,6 +7422,432 @@ function Write-TaskDataSheet {
 
 #endregion
 
+#region ---------- MW アクセスログ集計 (Excel 出力) ----------
+
+function Get-HttpStatusClass {
+    param([string]$Status)
+    if ([string]::IsNullOrEmpty($Status) -or $Status -eq '(不明)') { return '不明' }
+    switch ($Status[0]) {
+        '2' { return '2xx 成功' }
+        '3' { return '3xx リダイレクト' }
+        '4' { return '4xx クライアントエラー' }
+        '5' { return '5xx サーバーエラー' }
+        '1' { return '1xx 情報' }
+        default { return '不明' }
+    }
+}
+
+function Get-MwStatusBucket {
+    # 0: 2xx / 1: 3xx / 2: 4xx / 3: 5xx / 4: その他・不明
+    param([string]$Status)
+    if ([string]::IsNullOrEmpty($Status) -or $Status -eq '(不明)') { return 4 }
+    switch ($Status[0]) {
+        '2' { return 0 }
+        '3' { return 1 }
+        '4' { return 2 }
+        '5' { return 3 }
+        default { return 4 }
+    }
+}
+
+function New-MwStatBucket {
+    return @{
+        Total  = [long]0
+        B      = [long[]]@(0L, 0L, 0L, 0L, 0L)
+        Ips    = (New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal))
+        Status = (New-Object 'System.Collections.Generic.Dictionary[string,long]' ([System.StringComparer]::Ordinal))
+        First  = [long]::MaxValue
+        Last   = [long]0
+    }
+}
+
+function Add-MwStatBucket {
+    param($Bucket, $Rec)
+    $Bucket.Total += $Rec.Count
+    $bi = Get-MwStatusBucket $Rec.Status
+    $Bucket.B[$bi] += $Rec.Count
+    [void]$Bucket.Ips.Add($Rec.Ip)
+    $prev = [long]0
+    [void]$Bucket.Status.TryGetValue($Rec.Status, [ref]$prev)
+    $Bucket.Status[$Rec.Status] = $prev + $Rec.Count
+    if ($Rec.First -gt 0 -and $Rec.First -lt $Bucket.First) { $Bucket.First = $Rec.First }
+    if ($Rec.Last -gt $Bucket.Last) { $Bucket.Last = $Rec.Last }
+}
+
+function Get-MwSortedStatusCodes {
+    param($StatusDict, [int]$Limit = 0)
+    $numeric = New-Object System.Collections.Generic.List[string]
+    $other = New-Object System.Collections.Generic.List[string]
+    foreach ($k in $StatusDict.Keys) {
+        if ($k -match '^\d{3}$') { $numeric.Add($k) } else { $other.Add($k) }
+    }
+    $numeric.Sort([System.StringComparer]::Ordinal)
+    $other.Sort([System.StringComparer]::Ordinal)
+    $all = New-Object System.Collections.Generic.List[string]
+    foreach ($k in $numeric) { $all.Add($k) }
+    foreach ($k in $other) { $all.Add($k) }
+    if ($Limit -gt 0 -and $all.Count -gt $Limit) {
+        # 上限を超える場合は件数の多いステータスコードを優先して残す
+        $topKeys = @($StatusDict.GetEnumerator() | Sort-Object @{ Expression = 'Value'; Descending = $true }, @{ Expression = 'Key' } | Select-Object -First $Limit | ForEach-Object { $_.Key })
+        $topSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
+        foreach ($tk in $topKeys) { [void]$topSet.Add($tk) }
+        $filtered = New-Object System.Collections.Generic.List[string]
+        foreach ($k in $all) { if ($topSet.Contains($k)) { $filtered.Add($k) } }
+        return , $filtered.ToArray()
+    }
+    return , $all.ToArray()
+}
+
+function Format-MwStatusBreakdown {
+    param($StatusDict)
+    $codes = Get-MwSortedStatusCodes $StatusDict
+    if ($codes.Length -eq 0) { return '' }
+    $parts = New-Object System.Collections.Generic.List[string]
+    foreach ($code in $codes) {
+        $parts.Add(('{0}: {1:N0}' -f $code, $StatusDict[$code]))
+    }
+    return ($parts.ToArray() -join ' / ')
+}
+
+function Get-MwAccessCategorySummary {
+    # サマリーシート・MWアクセス集計シート共用: 区分 (0 JMeter / 1 ヘルスチェック / 2 通常リクエスト) ごと、および全体の統計
+    $cats = @((New-MwStatBucket), (New-MwStatBucket), (New-MwStatBucket))
+    $all = New-MwStatBucket
+    foreach ($rec in $script:MwAccessAgg.Values) {
+        Add-MwStatBucket $cats[$rec.Cat] $rec
+        Add-MwStatBucket $all $rec
+    }
+    return @{ Cats = $cats; All = $all }
+}
+
+function Write-MwAccessSheets {
+    # MW アクセスログ (access_log) の 4 シートを出力する:
+    #   MWアクセス集計 / MWアクセス_IP別 / MWアクセス_時間帯別 / MWアクセス_詳細集計
+    param($Xlsx)
+
+    $allRecs = @($script:MwAccessAgg.Values)
+    $catSum = Get-MwAccessCategorySummary
+    $cats = $catSum.Cats
+    $allBucket = $catSum.All
+    $allStatusCodes = Get-MwSortedStatusCodes $allBucket.Status $script:MaxMwAccessStatusCols
+
+    # ===== 1. MWアクセス集計 =====
+    $widths = [double[]]@(20, 20, 15, 13, 11, 30, 22, 22, 12, 12, 28, 30, 23, 23)
+    $nc = $widths.Length
+    $sheet = Open-XlsxSheet -Zip $Xlsx -Name $script:MwAccessSheetSummary -ColWidths $widths
+    $sheet.Def.TitleRow = 0
+    Write-XlsxRow $sheet 1 @('ミドルウェア アクセスログ集計 (JMeter / ヘルスチェック / 通常リクエスト)') @($script:S_TITLE) 27
+    Write-XlsxRow $sheet 2 @(('{0} ／ 対象 access_log {1:N0} ファイル ／ 合計 {2:N0} リクエスト (JMeter {3:N0} / ヘルスチェック {4:N0} / 通常リクエスト {5:N0})' -f $script:scopeNote, $script:taskAccessFiles.Length, $script:MwAccessTotal, $script:MwAccessCatTotals[0], $script:MwAccessCatTotals[1], $script:MwAccessCatTotals[2])) @($script:S_NOTE)
+    Write-XlsxRow $sheet 3 @(('分類基準: ヘルスチェック = {0} またはリクエストパス {1} ／ JMeter = User-Agent に {2} または JMeter を含む行 ／ 通常リクエスト = それ以外の行 ／ IP別・時間帯別・詳細集計シートで各区分をオートフィルターで絞り込めます。' -f $script:TaskHealthWord, $script:MwAccessHealthPath, $script:MwAccessJmeterWord)) @($script:S_NOTE)
+
+    # ■ リクエスト区分別サマリー
+    $r = 5
+    Write-TaskSection $sheet $r '■ リクエスト区分別サマリー' $nc
+    $r++
+    $cols = @(
+        @{ H = 'リクエスト区分'; S = $script:S_LABEL }, @{ H = 'リクエスト数'; S = $script:S_INT }, @{ H = '割合 (%)'; S = $script:S_DEC2 },
+        @{ H = '送信元IP数'; S = $script:S_INT }, @{ H = '2xx'; S = $script:S_INT }, @{ H = '3xx'; S = $script:S_INT },
+        @{ H = '4xx'; S = $script:S_INT }, @{ H = '5xx'; S = $script:S_INT }, @{ H = 'その他・不明'; S = $script:S_INT },
+        @{ H = ('エラー率' + "`n" + '(4xx+5xx, %)'); S = $script:S_DEC2 }, @{ H = 'ステータスコード別内訳'; S = $script:S_WRAP },
+        @{ H = '初回時刻'; S = $script:S_DT }, @{ H = '最終時刻'; S = $script:S_DT }
+    )
+    $rows = New-Object System.Collections.Generic.List[object]
+    for ($ci = 0; $ci -lt 3; $ci++) {
+        $b = $cats[$ci]
+        $share = $null
+        if ($allBucket.Total -gt 0) { $share = 100.0 * $b.Total / $allBucket.Total }
+        $errRate = $null
+        if ($b.Total -gt 0) { $errRate = 100.0 * ($b.B[2] + $b.B[3]) / $b.Total }
+        $s4 = $script:S_INT; if ($b.B[2] -gt 0) { $s4 = $script:S_INT_ALERT }
+        $s5 = $script:S_INT; if ($b.B[3] -gt 0) { $s5 = $script:S_INT_ALERT_B }
+        $sEr = $script:S_DEC2; if ($null -ne $errRate -and $errRate -gt 0) { $sEr = $script:S_DEC2_ALERT }
+        $rows.Add([object[]]@(
+                $script:MwAccessCatLabels[$ci], $b.Total, $share, $b.Ips.Count,
+                $b.B[0], $b.B[1], @{ V = $b.B[2]; S = $s4 }, @{ V = $b.B[3]; S = $s5 }, $b.B[4],
+                @{ V = $errRate; S = $sEr }, (Format-MwStatusBreakdown $b.Status),
+                (Get-TaskDate $b.First), (Get-TaskDate $b.Last)
+            ))
+    }
+    $allErrRate = $null
+    if ($allBucket.Total -gt 0) { $allErrRate = 100.0 * ($allBucket.B[2] + $allBucket.B[3]) / $allBucket.Total }
+    $rows.Add([object[]]@(
+            @{ V = '合計'; S = $script:S_LABEL }, @{ V = $allBucket.Total; S = $script:S_INT_LABEL }, @{ V = $(if ($allBucket.Total -gt 0) { 100.0 } else { $null }); S = $script:S_DEC2 },
+            @{ V = $allBucket.Ips.Count; S = $script:S_INT_LABEL },
+            @{ V = $allBucket.B[0]; S = $script:S_INT_LABEL }, @{ V = $allBucket.B[1]; S = $script:S_INT_LABEL },
+            @{ V = $allBucket.B[2]; S = $script:S_INT_LABEL }, @{ V = $allBucket.B[3]; S = $script:S_INT_LABEL }, @{ V = $allBucket.B[4]; S = $script:S_INT_LABEL },
+            $allErrRate, (Format-MwStatusBreakdown $allBucket.Status),
+            (Get-TaskDate $allBucket.First), (Get-TaskDate $allBucket.Last)
+        ))
+    $r = Write-TaskTable $sheet $r $cols $rows
+
+    # ■ コンテナ × ECS サービス × リクエスト区分別集計
+    $svcMap = New-Object 'System.Collections.Generic.Dictionary[string,object]' ([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($rec in $allRecs) {
+        $sk = ([string]$rec.Cat) + '|' + $rec.Container + '|' + $rec.Service
+        $sbk = $null
+        if (-not $svcMap.TryGetValue($sk, [ref]$sbk)) {
+            $sbk = @{ Cat = $rec.Cat; Container = $rec.Container; Service = $rec.Service; Stat = (New-MwStatBucket) }
+            $svcMap.Add($sk, $sbk)
+        }
+        Add-MwStatBucket $sbk.Stat $rec
+    }
+    $r += 2
+    Write-TaskSection $sheet $r '■ コンテナ × ECS サービス × リクエスト区分別集計' $nc
+    $r++
+    $cols = @(
+        @{ H = 'リクエスト区分'; S = $script:S_LABEL }, @{ H = 'コンテナ'; S = $script:S_CENTER }, @{ H = 'ECS サービス'; S = $script:S_TEXT },
+        @{ H = 'リクエスト数'; S = $script:S_INT }, @{ H = '送信元IP数'; S = $script:S_INT },
+        @{ H = '2xx'; S = $script:S_INT }, @{ H = '3xx'; S = $script:S_INT }, @{ H = '4xx'; S = $script:S_INT }, @{ H = '5xx'; S = $script:S_INT },
+        @{ H = 'その他・不明'; S = $script:S_INT }, @{ H = ('エラー率' + "`n" + '(4xx+5xx, %)'); S = $script:S_DEC2 },
+        @{ H = 'ステータスコード別内訳'; S = $script:S_WRAP }, @{ H = '初回時刻'; S = $script:S_DT }, @{ H = '最終時刻'; S = $script:S_DT }
+    )
+    $rows = New-Object System.Collections.Generic.List[object]
+    foreach ($item in @($svcMap.Values | Sort-Object Cat, @{ Expression = { [Array]::IndexOf($script:KnownContainers, $_.Container) } }, Service)) {
+        $b = $item.Stat
+        $errRate = $null
+        if ($b.Total -gt 0) { $errRate = 100.0 * ($b.B[2] + $b.B[3]) / $b.Total }
+        $s4 = $script:S_INT; if ($b.B[2] -gt 0) { $s4 = $script:S_INT_ALERT }
+        $s5 = $script:S_INT; if ($b.B[3] -gt 0) { $s5 = $script:S_INT_ALERT_B }
+        $rows.Add([object[]]@(
+                $script:MwAccessCatLabels[$item.Cat], $item.Container, $item.Service,
+                $b.Total, $b.Ips.Count, $b.B[0], $b.B[1], @{ V = $b.B[2]; S = $s4 }, @{ V = $b.B[3]; S = $s5 }, $b.B[4],
+                $errRate, (Format-MwStatusBreakdown $b.Status), (Get-TaskDate $b.First), (Get-TaskDate $b.Last)
+            ))
+    }
+    if ($rows.Count -eq 0) {
+        $r++
+        Write-XlsxRow $sheet $r @('該当するデータはありません。') @($script:S_NOTE)
+    }
+    else {
+        $r = Write-TaskTable $sheet $r $cols $rows
+    }
+
+    # ■ 区分別 ステータスコード集計 (JMeter / ヘルスチェック / 通常リクエスト をそれぞれ独立して出力)
+    $stByCat = @(
+        (New-Object 'System.Collections.Generic.Dictionary[string,object]' ([System.StringComparer]::Ordinal)),
+        (New-Object 'System.Collections.Generic.Dictionary[string,object]' ([System.StringComparer]::Ordinal)),
+        (New-Object 'System.Collections.Generic.Dictionary[string,object]' ([System.StringComparer]::Ordinal))
+    )
+    foreach ($rec in $allRecs) {
+        $dict = $stByCat[$rec.Cat]
+        $entry = $null
+        if (-not $dict.TryGetValue($rec.Status, [ref]$entry)) {
+            $entry = @{ Status = $rec.Status; Count = [long]0; Ips = (New-Object 'System.Collections.Generic.Dictionary[string,long]' ([System.StringComparer]::Ordinal)); First = [long]::MaxValue; Last = [long]0 }
+            $dict.Add($rec.Status, $entry)
+        }
+        $entry.Count += $rec.Count
+        $prevIp = [long]0
+        [void]$entry.Ips.TryGetValue($rec.Ip, [ref]$prevIp)
+        $entry.Ips[$rec.Ip] = $prevIp + $rec.Count
+        if ($rec.First -gt 0 -and $rec.First -lt $entry.First) { $entry.First = $rec.First }
+        if ($rec.Last -gt $entry.Last) { $entry.Last = $rec.Last }
+    }
+    $stCols = @(
+        @{ H = 'ステータスコード'; S = $script:S_CENTER }, @{ H = 'ステータス分類'; S = $script:S_TEXT },
+        @{ H = 'リクエスト数'; S = $script:S_INT }, @{ H = '区分内割合 (%)'; S = $script:S_DEC2 },
+        @{ H = '送信元IP数'; S = $script:S_INT }, @{ H = '主な送信元IP (上位 5 件)'; S = $script:S_WRAP },
+        @{ H = '初回時刻'; S = $script:S_DT }, @{ H = '最終時刻'; S = $script:S_DT }
+    )
+    for ($ci = 0; $ci -lt 3; $ci++) {
+        $r += 2
+        Write-TaskSection $sheet $r ('■ {0}：ステータスコード別集計 (合計 {1:N0} 件)' -f $script:MwAccessCatLabels[$ci], $cats[$ci].Total) $nc
+        $r++
+        $dict = $stByCat[$ci]
+        if ($dict.Count -eq 0) {
+            Write-XlsxRow $sheet $r @(('{0} に該当するリクエストはありません。' -f $script:MwAccessCatLabels[$ci])) @($script:S_NOTE)
+            continue
+        }
+        $sRows = New-Object System.Collections.Generic.List[object]
+        $codes = Get-MwSortedStatusCodes $cats[$ci].Status
+        foreach ($code in $codes) {
+            $e = $dict[$code]
+            $pct = $null
+            if ($cats[$ci].Total -gt 0) { $pct = 100.0 * $e.Count / $cats[$ci].Total }
+            $topIps = @($e.Ips.GetEnumerator() | Sort-Object @{ Expression = 'Value'; Descending = $true }, @{ Expression = 'Key' } | Select-Object -First 5 | ForEach-Object { '{0} ({1:N0})' -f $_.Key, $_.Value })
+            $stStyle = $script:S_CENTER
+            if ($code.StartsWith('5')) { $stStyle = $script:S_SEV_CRIT }
+            elseif ($code.StartsWith('4')) { $stStyle = $script:S_ALERT_C }
+            $sRows.Add([object[]]@(
+                    @{ V = $code; S = $stStyle }, (Get-HttpStatusClass $code),
+                    $e.Count, $pct, $e.Ips.Count, ($topIps -join ' / '),
+                    (Get-TaskDate $e.First), (Get-TaskDate $e.Last)
+                ))
+        }
+        $r = Write-TaskTable $sheet $r $stCols $sRows
+    }
+    Close-XlsxSheet $sheet $null $null
+
+    # ===== 2. MWアクセス_IP別 (オートフィルターで JMeter / ヘルスチェック / 通常リクエスト を絞り込み可能) =====
+    $ipMap = New-Object 'System.Collections.Generic.Dictionary[string,object]' ([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($rec in $allRecs) {
+        $ik = ([string]$rec.Cat) + '|' + $rec.Container + '|' + $rec.Service + '|' + $rec.Ip
+        $ib = $null
+        if (-not $ipMap.TryGetValue($ik, [ref]$ib)) {
+            $ib = @{ Cat = $rec.Cat; Container = $rec.Container; Service = $rec.Service; Ip = $rec.Ip; Stat = (New-MwStatBucket) }
+            $ipMap.Add($ik, $ib)
+        }
+        Add-MwStatBucket $ib.Stat $rec
+    }
+    $nSt = $allStatusCodes.Length
+    $ipRows = New-Object 'System.Collections.Generic.List[object[]]'
+    foreach ($item in @($ipMap.Values | Sort-Object Cat, @{ Expression = { $_.Stat.Total }; Descending = $true }, Container, Service, Ip)) {
+        $b = $item.Stat
+        $share = $null
+        if ($cats[$item.Cat].Total -gt 0) { $share = 100.0 * $b.Total / $cats[$item.Cat].Total }
+        $errRate = $null
+        if ($b.Total -gt 0) { $errRate = 100.0 * ($b.B[2] + $b.B[3]) / $b.Total }
+        $row = New-Object object[] (15 + $nSt)
+        $row[0] = $script:MwAccessCatLabels[$item.Cat]
+        $row[1] = $item.Container
+        $row[2] = $item.Service
+        $row[3] = $item.Ip
+        $row[4] = $b.Total
+        $row[5] = $share
+        $row[6] = $b.B[0]
+        $row[7] = $b.B[1]
+        $row[8] = $b.B[2]
+        $row[9] = $b.B[3]
+        $row[10] = $b.B[4]
+        $row[11] = $errRate
+        $row[12] = Format-MwStatusBreakdown $b.Status
+        $row[13] = Get-TaskDate $b.First
+        $row[14] = Get-TaskDate $b.Last
+        for ($si = 0; $si -lt $nSt; $si++) {
+            $sv = [long]0
+            [void]$b.Status.TryGetValue($allStatusCodes[$si], [ref]$sv)
+            $row[15 + $si] = $sv
+        }
+        $ipRows.Add($row)
+    }
+    $ipCols = New-Object System.Collections.Generic.List[object]
+    $ipCols.Add(@{ H = 'No'; W = 7; S = $script:S_INT; I = -1 })
+    $ipCols.Add(@{ H = 'リクエスト区分'; W = 16; S = $script:S_CENTER; I = 0 })
+    $ipCols.Add(@{ H = 'コンテナ'; W = 9; S = $script:S_CENTER; I = 1 })
+    $ipCols.Add(@{ H = 'ECS サービス'; W = 14; S = $script:S_TEXT; I = 2 })
+    $ipCols.Add(@{ H = '送信元IPアドレス'; W = 18; S = $script:S_TEXT; I = 3 })
+    $ipCols.Add(@{ H = 'リクエスト数'; W = 13; S = $script:S_INT; I = 4 })
+    $ipCols.Add(@{ H = ('区分内割合' + "`n" + '(%)'); W = 11; S = $script:S_DEC2; I = 5 })
+    $ipCols.Add(@{ H = '2xx'; W = 10; S = $script:S_INT; I = 6 })
+    $ipCols.Add(@{ H = '3xx'; W = 10; S = $script:S_INT; I = 7 })
+    $ipCols.Add(@{ H = '4xx'; W = 10; S = $script:S_INT; I = 8 })
+    $ipCols.Add(@{ H = '5xx'; W = 10; S = $script:S_INT; I = 9 })
+    $ipCols.Add(@{ H = ('その他・' + "`n" + '不明'); W = 10; S = $script:S_INT; I = 10 })
+    $ipCols.Add(@{ H = ('エラー率' + "`n" + '(4xx+5xx, %)'); W = 12; S = $script:S_DEC2; I = 11 })
+    for ($si = 0; $si -lt $nSt; $si++) {
+        $code = $allStatusCodes[$si]
+        $lbl = 'HTTP ' + $code
+        if ($code -eq '(不明)') { $lbl = 'ステータス不明' }
+        $ipCols.Add(@{ H = $lbl; W = 10; S = $script:S_INT; I = (15 + $si) })
+    }
+    $ipCols.Add(@{ H = 'ステータスコード別内訳'; W = 32; S = $script:S_WRAP; I = 12 })
+    $ipCols.Add(@{ H = '初回時刻'; W = 23; S = $script:S_DT; I = 13 })
+    $ipCols.Add(@{ H = '最終時刻'; W = 23; S = $script:S_DT; I = 14 })
+    $note = ('{0} ／ リクエスト区分 (JMeter / ヘルスチェック / 通常リクエスト) × コンテナ × サービス × 送信元IPアドレス別に集計 ({1:N0} 行) ／ オートフィルターで区分・IP・サービス別に絞り込めます' -f $script:scopeNote, $ipRows.Count)
+    Write-TableSheet -Zip $Xlsx -Name $script:MwAccessSheetIp -Title 'MW アクセスログ：IP アドレス別集計' -Note $note -NoteIsAlert $false -Columns $ipCols.ToArray() -Rows $ipRows
+
+    # ===== 3. MWアクセス_時間帯別 (1時間ごと) =====
+    $hrMap = New-Object 'System.Collections.Generic.Dictionary[string,object]' ([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($rec in $allRecs) {
+        $hk = ([string]$rec.Cat) + '|' + $rec.Hour + '|' + $rec.Container + '|' + $rec.Service
+        $hb = $null
+        if (-not $hrMap.TryGetValue($hk, [ref]$hb)) {
+            $hb = @{ Cat = $rec.Cat; Hour = $rec.Hour; Container = $rec.Container; Service = $rec.Service; Stat = (New-MwStatBucket) }
+            $hrMap.Add($hk, $hb)
+        }
+        Add-MwStatBucket $hb.Stat $rec
+    }
+    $hrRows = New-Object 'System.Collections.Generic.List[object[]]'
+    foreach ($item in @($hrMap.Values | Sort-Object Cat, Hour, @{ Expression = { [Array]::IndexOf($script:KnownContainers, $_.Container) } }, Service)) {
+        $b = $item.Stat
+        $errRate = $null
+        if ($b.Total -gt 0) { $errRate = 100.0 * ($b.B[2] + $b.B[3]) / $b.Total }
+        $row = New-Object object[] (13 + $nSt)
+        $row[0] = $script:MwAccessCatLabels[$item.Cat]
+        $row[1] = Get-TaskDate $item.Hour
+        $row[2] = $item.Container
+        $row[3] = $item.Service
+        $row[4] = $b.Total
+        $row[5] = $b.Ips.Count
+        $row[6] = $b.B[0]
+        $row[7] = $b.B[1]
+        $row[8] = $b.B[2]
+        $row[9] = $b.B[3]
+        $row[10] = $b.B[4]
+        $row[11] = $errRate
+        $row[12] = Format-MwStatusBreakdown $b.Status
+        for ($si = 0; $si -lt $nSt; $si++) {
+            $sv = [long]0
+            [void]$b.Status.TryGetValue($allStatusCodes[$si], [ref]$sv)
+            $row[13 + $si] = $sv
+        }
+        $hrRows.Add($row)
+    }
+    $hrCols = New-Object System.Collections.Generic.List[object]
+    $hrCols.Add(@{ H = 'No'; W = 7; S = $script:S_INT; I = -1 })
+    $hrCols.Add(@{ H = 'リクエスト区分'; W = 16; S = $script:S_CENTER; I = 0 })
+    $hrCols.Add(@{ H = ('時間帯' + "`n" + '(1 時間ごと)'); W = 18; S = $script:S_DT_MIN; I = 1 })
+    $hrCols.Add(@{ H = 'コンテナ'; W = 9; S = $script:S_CENTER; I = 2 })
+    $hrCols.Add(@{ H = 'ECS サービス'; W = 14; S = $script:S_TEXT; I = 3 })
+    $hrCols.Add(@{ H = 'リクエスト数'; W = 13; S = $script:S_INT; I = 4 })
+    $hrCols.Add(@{ H = '送信元IP数'; W = 11; S = $script:S_INT; I = 5 })
+    $hrCols.Add(@{ H = '2xx'; W = 10; S = $script:S_INT; I = 6 })
+    $hrCols.Add(@{ H = '3xx'; W = 10; S = $script:S_INT; I = 7 })
+    $hrCols.Add(@{ H = '4xx'; W = 10; S = $script:S_INT; I = 8 })
+    $hrCols.Add(@{ H = '5xx'; W = 10; S = $script:S_INT; I = 9 })
+    $hrCols.Add(@{ H = ('その他・' + "`n" + '不明'); W = 10; S = $script:S_INT; I = 10 })
+    $hrCols.Add(@{ H = ('エラー率' + "`n" + '(4xx+5xx, %)'); W = 12; S = $script:S_DEC2; I = 11 })
+    for ($si = 0; $si -lt $nSt; $si++) {
+        $code = $allStatusCodes[$si]
+        $lbl = 'HTTP ' + $code
+        if ($code -eq '(不明)') { $lbl = 'ステータス不明' }
+        $hrCols.Add(@{ H = $lbl; W = 10; S = $script:S_INT; I = (13 + $si) })
+    }
+    $hrCols.Add(@{ H = 'ステータスコード別内訳'; W = 32; S = $script:S_WRAP; I = 12 })
+    $note = ('{0} ／ リクエスト区分 (JMeter / ヘルスチェック / 通常リクエスト) × 時間帯 (1 時間ごと) × コンテナ × サービス別に集計 ({1:N0} 行)' -f $script:scopeNote, $hrRows.Count)
+    Write-TableSheet -Zip $Xlsx -Name $script:MwAccessSheetHourly -Title 'MW アクセスログ：時間帯別集計' -Note $note -NoteIsAlert $false -Columns $hrCols.ToArray() -Rows $hrRows
+
+    # ===== 4. MWアクセス_詳細集計 (区分 × 時間帯 × コンテナ × サービス × タスクID × 送信元IP × ステータスコード) =====
+    $sortedDet = @($allRecs | Sort-Object Cat, Hour, @{ Expression = { [Array]::IndexOf($script:KnownContainers, $_.Container) } }, Service, Task, Ip, Status)
+    $detRows = New-Object 'System.Collections.Generic.List[object[]]'
+    $detLimit = [Math]::Min($sortedDet.Length, $script:MaxMwAccessRows)
+    for ($di = 0; $di -lt $detLimit; $di++) {
+        $rec = $sortedDet[$di]
+        $stStyle = $script:S_CENTER
+        if ($rec.Status.StartsWith('5')) { $stStyle = $script:S_SEV_CRIT }
+        elseif ($rec.Status.StartsWith('4')) { $stStyle = $script:S_ALERT_C }
+        $detRows.Add(@(
+                $script:MwAccessCatLabels[$rec.Cat], (Get-TaskDate $rec.Hour), $rec.Container, $rec.Service, $rec.Task,
+                $rec.Ip, $rec.Status, (Get-HttpStatusClass $rec.Status), $rec.Count,
+                (Get-TaskDate $rec.First), (Get-TaskDate $rec.Last), $stStyle
+            ))
+    }
+    $detCols = @(
+        @{ H = 'No'; W = 8; S = $script:S_INT; I = -1 },
+        @{ H = 'リクエスト区分'; W = 16; S = $script:S_CENTER; I = 0 },
+        @{ H = ('時間帯' + "`n" + '(1 時間ごと)'); W = 18; S = $script:S_DT_MIN; I = 1 },
+        @{ H = 'コンテナ'; W = 9; S = $script:S_CENTER; I = 2 },
+        @{ H = 'ECS サービス'; W = 14; S = $script:S_TEXT; I = 3 },
+        @{ H = 'ECS タスクID'; W = 34; S = $script:S_TEXT; I = 4 },
+        @{ H = '送信元IPアドレス'; W = 18; S = $script:S_TEXT; I = 5 },
+        @{ H = 'ステータスコード'; W = 14; S = $script:S_CENTER; I = 6; SI = 11 },
+        @{ H = 'ステータス分類'; W = 20; S = $script:S_TEXT; I = 7 },
+        @{ H = 'リクエスト数'; W = 13; S = $script:S_INT; I = 8 },
+        @{ H = '初回時刻'; W = 23; S = $script:S_DT; I = 9 },
+        @{ H = '最終時刻'; W = 23; S = $script:S_DT; I = 10 }
+    )
+    $detNoteAlert = $false
+    if ($sortedDet.Length -gt $detLimit) {
+        $detNote = ('{0} ／ 注意: {1:N0} 行のうち {2:N0} 行のみ出力 (上限 -MaxMwAccessRows。集計・IP別・時間帯別は全件を反映)' -f $script:scopeNote, $sortedDet.Length, $detLimit)
+        $detNoteAlert = $true
+    }
+    else {
+        $detNote = ('{0} ／ 区分 × 時間帯 × コンテナ × サービス × タスクID × 送信元IP × ステータスコードで集約 ({1:N0} 行) ／ オートフィルターやピボットテーブルで自由に絞り込めます' -f $script:scopeNote, $detRows.Count)
+    }
+    Write-TableSheet -Zip $Xlsx -Name $script:MwAccessSheetDetail -Title 'MW アクセスログ：詳細集計 (区分 × 時間帯 × IP × ステータス)' -Note $detNote -NoteIsAlert $detNoteAlert -Columns $detCols -Rows $detRows
+}
+
+#endregion
+
 #region ---------- 1. 入力チェック・対象ファイルの抽出 ----------
 
 $zipFull = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ZipPath)
@@ -7251,14 +8003,17 @@ try {
             RawErr = 0                    # MW エラーの 1 行マージ前の行数
             # tracelog 抽出の対象か (出力対象のログのうち、ファイル名に tracelog を含むもの)
             Trace = ($analyze -and $logEntry.Name.IndexOf($TraceFileWord, $TraceCmp) -ge 0); TraceHits = 0
+            # tracelog XML 一覧の対象か (出力対象のアプリケーションログのうち、ファイル名に tracelog を含むもの)
+            TraceXml = ($analyze -and $kind -eq 'AP' -and $logEntry.Name.IndexOf($TraceFileWord, $TraceCmp) -ge 0); TraceXmlRows = 0; TraceXmlFlagErr = 0
             # accesslog 一覧の対象か (出力対象のアプリケーションログのうち、ファイル名に accesslog を含むもの)
-            Access = ($analyze -and $kind -eq 'AP' -and $logEntry.Name.IndexOf($AccessFileWord, $TraceCmp) -ge 0); AccessRows = 0
+            Access = ($analyze -and $kind -eq 'AP' -and $logEntry.Name.IndexOf($AccessFileWord, $TraceCmp) -ge 0); AccessRows = 0; AccessFlagErr = 0
             HttpKnown = 0; Http4xx = 0; Http5xx = 0
             # GC ログの解析の対象か (-GcLog 指定時。出力対象のミドルウェアログのうち、ファイル名が gc.log で始まるもの)
             Gc = ($GcLog -and $analyze -and $logEntry.Gc); GcEvents = 0
-            # タスク負荷分散: 集計元 (ACCESS / TRACE / 空文字は対象外)・タスク (ECS タスクID / IP アドレス)・ファイル名の IP アドレス・
-            # 集計先 (Get-TaskLoad)・計数の区分ごとの件数・リクエスト数 (計数の基準の件数)
+            # タスク負荷分散・MW アクセスログ集計: 集計元 (ACCESS / TRACE / 空文字は対象外)・タスク (ECS タスクID / IP アドレス)・ファイル名の IP アドレス・
+            # 集計先 (Get-TaskLoad)・計数の区分ごとの件数・リクエスト数 (計数の基準の件数)・MWアクセス区分別件数 (JMeter / ヘルスチェック / 通常)
             TaskSrc = $taskSrc; TaskKey = $taskKey; TaskIp = $taskIp; TaskLoad = $null; TaskCounts = $null; TaskReq = $null
+            MwAccessCounts = [long[]]@(0L, 0L, 0L)
         }
         if ($analyze) { $files.Add($fileObj) } else { $searchFiles.Add($fileObj) }
     }
@@ -7289,6 +8044,7 @@ try {
     $containerSeen = @{}
     $fileCounts = @{}
     $traceList = New-Object System.Collections.Generic.List[object]
+    $traceXmlList = New-Object System.Collections.Generic.List[object]
     $accessList = New-Object System.Collections.Generic.List[object]
     $gcList = New-Object System.Collections.Generic.List[object]
     $taskAccessList = New-Object System.Collections.Generic.List[object]
@@ -7298,6 +8054,7 @@ try {
         $fcKey = $f.Container + '|' + $f.Service
         $fileCounts[$fcKey] = [int]$fileCounts[$fcKey] + 1
         if ($f.Trace) { $traceList.Add($f) }
+        if ($f.TraceXml) { $traceXmlList.Add($f) }
         if ($f.Access) { $accessList.Add($f) }
         if ($f.Gc) { $gcList.Add($f) }
         if ($f.TaskSrc -eq 'ACCESS') { $taskAccessList.Add($f) }
@@ -7306,6 +8063,7 @@ try {
     $scopeContainers = @($KnownContainers | Where-Object { $containerSeen.ContainsKey($_) })
     $scopeServices = @($files | ForEach-Object { $_.Service } | Sort-Object -Unique)
     $traceFiles = $traceList.ToArray()
+    $traceXmlFiles = $traceXmlList.ToArray()
     $accessFiles = $accessList.ToArray()
     $gcFiles = $gcList.ToArray()
     $taskAccessFiles = $taskAccessList.ToArray()
@@ -7329,7 +8087,8 @@ try {
             $CkptMagic, $zipFull.ToLowerInvariant(), [string]$zipInfo.Length, [string]$zipInfo.LastWriteTimeUtc.Ticks,
             $encoding.WebName, ('container=' + $sigContainers), ('service=' + $sigServices),
             ('search=' + [string]::Join([string][char]1, $searchWords)),
-            ('caseSensitive=' + [bool]$SearchCaseSensitive), ('searchAll=' + $searchAll), ('gc=' + [bool]$GcLog)
+            ('caseSensitive=' + [bool]$SearchCaseSensitive), ('searchAll=' + $searchAll), ('gc=' + [bool]$GcLog),
+            ('traceXmlMode=' + $TraceXmlMode), ('accessXmlMode=' + $AccessXmlMode)
         ))
     [void][IO.Directory]::CreateDirectory($workDir)
     $lockPath = Join-Path $workDir '.loganalysis.lock'
@@ -7393,11 +8152,12 @@ try {
     $sample = New-Object System.Collections.Generic.List[string]
     $pCont = New-Object System.Collections.Generic.List[string]
     $aSb = New-Object System.Text.StringBuilder          # accesslog: 読み込み中の 1 件 (タイムスタンプ行 + 継続行)
-    # タスク負荷分散: 解析中のファイルの分ごとの件数 (access_log: リクエスト・4xx・5xx・ヘルスチェック / tracelog: タイムスタンプ付きの行) と、
-    # access_log の行に出現する IP アドレスの行数
+    $txSb = New-Object System.Text.StringBuilder         # tracelog XML: 読み込み中の 1 件 (タイムスタンプ行 + 継続行)
+    # タスク負荷分散・MW アクセスログ集計: 解析中のファイルの分ごとの件数・行に出現する IP アドレス・(区分×時間×IP×ステータス) 集約
     $tpMin = New-Object 'System.Collections.Generic.Dictionary[long,int[]]'
     $tpIps = New-Object 'System.Collections.Generic.Dictionary[string,int]'
     $tpLineIps = New-Object 'System.Collections.Generic.HashSet[string]'
+    $mwAgg = New-Object 'System.Collections.Generic.Dictionary[string,long[]]' ([System.StringComparer]::Ordinal)
 
     foreach ($f in $allFiles) {
         $fileNo++
@@ -7433,13 +8193,14 @@ try {
         $reader = $null
         $readError = $null
         $script:Ckpt = $null
-        $script:CkErr = 0; $script:CkWarn = 0; $script:CkSql = 0; $script:CkHit = 0; $script:CkTrace = 0; $script:CkAccess = 0; $script:CkGc = 0
+        $script:CkErr = 0; $script:CkWarn = 0; $script:CkSql = 0; $script:CkHit = 0; $script:CkTrace = 0; $script:CkTraceXml = 0; $script:CkAccess = 0; $script:CkGc = 0
         $isTrace = $f.Trace
+        $isTraceXml = $f.TraceXml
         $isAp = ($f.Kind -eq 'AP')
         $isAccess = $f.Access
         $isGc = $f.Gc
         if ($isGc) { Reset-GcParser }
-        # タスク負荷分散: access_log (分ごとのリクエスト数) / tracelog (分ごとのタイムスタンプ付きの行数)
+        # タスク負荷分散・MW アクセスログ集計: access_log / tracelog
         $isTaskAccess = ($f.TaskSrc -eq 'ACCESS')
         $isTaskTrace = ($f.TaskSrc -eq 'TRACE')
         $tpPrevTsLen = 0
@@ -7449,6 +8210,7 @@ try {
             $tpMin.Clear(); $tpIps.Clear()
             $tpZone = ''; $tpUnparsed = 0; $tpNoStatus = 0; $tpSampled = 0; $tpPrevTs = ''; $tpPrevTicks = [long]0; $tpReq = 0
         }
+        if ($isTaskAccess) { $mwAgg.Clear() }
         $baseDate = $f.BaseDate
         $lineNo = 0
         $chars = [long]0
@@ -7580,6 +8342,8 @@ try {
                     $pTime = $baseDate; $pLevel = ''; $pClass = $null; $pLineNo = 0; $pLogger = $null; $pThread = $null; $pRest = ''; $pMax = 0
                     $aActive = $false
                     $aTicks = [long]0; $aLineNo = 0; $aLines = 0; $aDepth = 0; $aSeenTag = $false
+                    $txActive = $false
+                    $txTicks = [long]0; $txLineNo = 0; $txLines = 0; $txDepth = 0; $txSeenTag = $false
                     $si = 0
 
                     while ($true) {
@@ -7662,20 +8426,97 @@ try {
                                     if (-not $tpMin.TryGetValue($tpKey, [ref]$tpCnt)) { $tpCnt = New-Object int[] 4; $tpMin.Add($tpKey, $tpCnt) }
                                     $tpPrevMinKey = $tpKey; $tpPrevMinArr = $tpCnt
                                 }
-                                if ($line.IndexOf($TaskHealthWord, $OrdinalCmp) -ge 0) { $tpCnt[3]++ }
+                                $mwIp = '(不明)'
+                                if ($lb -gt 0) {
+                                    $sp0 = $line.IndexOf([char]' ')
+                                    if ($sp0 -gt 0 -and $sp0 -lt $lb) {
+                                        $tok = $line.Substring(0, $sp0).TrimEnd([char]',')
+                                        if ($tok.Length -gt 0 -and $tok -ne '-' -and ($tok.IndexOf([char]'.') -ge 0 -or $tok.IndexOf([char]':') -ge 0)) { $mwIp = $tok }
+                                    }
+                                    elseif ($lb -gt 1) {
+                                        $tok = $line.Substring(0, $lb).Trim().TrimEnd([char]',')
+                                        if ($tok.Length -gt 0 -and $tok -ne '-' -and ($tok.IndexOf([char]'.') -ge 0 -or $tok.IndexOf([char]':') -ge 0)) { $mwIp = $tok }
+                                    }
+                                }
+                                $mwStatus = '(不明)'
+                                $tpStatusParsed = $false
+                                $qPos = $line.IndexOf([char]'"')
+                                $reqEnd = -1
+                                $tailPos = 0
+                                if ($qPos -ge 0) {
+                                    $tpS = $ReTaskStatus.Match($line, $qPos)
+                                    if ($tpS.Success) {
+                                        $mwStatus = $tpS.Groups['st'].Value
+                                        $tpStatusParsed = $true
+                                        $tailPos = $tpS.Index + $tpS.Length
+                                        $reqEnd = $line.IndexOf([char]'"', $qPos + 1)
+                                    }
+                                    else {
+                                        $reqEnd = $line.IndexOf([char]'"', $qPos + 1)
+                                        if ($reqEnd -gt $qPos) {
+                                            $fbS = $ReTaskStatusFallback.Match($line, $reqEnd + 1)
+                                            if ($fbS.Success) {
+                                                $mwStatus = $fbS.Groups['st'].Value
+                                                $tpStatusParsed = $true
+                                                $tailPos = $fbS.Index + $fbS.Length
+                                            }
+                                            else { $tailPos = $reqEnd + 1 }
+                                        }
+                                    }
+                                }
+                                $isHealth = ($line.IndexOf($TaskHealthWord, $TraceCmp) -ge 0)
+                                $isJmeter = $false
+                                if (-not $isHealth) {
+                                    $uaStart = $tailPos
+                                    if ($uaStart -ge $len) { $uaStart = 0 }
+                                    if ($line.IndexOf($MwAccessJmeterWord, $uaStart, $TraceCmp) -ge 0 -or $line.IndexOf('JMeter', $uaStart, $TraceCmp) -ge 0) {
+                                        $isJmeter = $true
+                                    }
+                                    elseif ($qPos -ge 0 -and $reqEnd -gt $qPos) {
+                                        $reqSpan = $reqEnd - $qPos
+                                        if ($line.IndexOf($MwAccessHealthPath, $qPos, $reqSpan, $TraceCmp) -ge 0) {
+                                            $hmPath = $ReHealthPath.Match($line, $qPos)
+                                            if ($hmPath.Success -and $hmPath.Index -lt $reqEnd) { $isHealth = $true }
+                                        }
+                                    }
+                                }
+                                if ($isHealth) {
+                                    $mwCat = 1
+                                    $tpCnt[3]++
+                                }
                                 else {
+                                    if ($isJmeter) { $mwCat = 0 } else { $mwCat = 2 }
                                     $tpCnt[0]++
                                     $tpReq++
-                                    $qPos = $line.IndexOf([char]'"')
-                                    if ($qPos -ge 0) {
-                                        $tpS = $ReTaskStatus.Match($line, $qPos)
-                                        if ($tpS.Success) {
-                                            $tpSt = $tpS.Groups['st'].Value[0]
-                                            if ($tpSt -eq '5') { $tpCnt[2]++ } elseif ($tpSt -eq '4') { $tpCnt[1]++ }
-                                        }
-                                        else { $tpNoStatus++ }
+                                    if ($tpStatusParsed) {
+                                        $tpSt = $mwStatus[0]
+                                        if ($tpSt -eq '5') { $tpCnt[2]++ } elseif ($tpSt -eq '4') { $tpCnt[1]++ }
                                     }
                                     else { $tpNoStatus++ }
+                                }
+                                $mwHour = $lastTicks - ($lastTicks % $HourTicks)
+                                $mwKey = ([string]$mwCat) + '|' + $mwHour + '|' + $mwIp + '|' + $mwStatus
+                                $mwArr = $null
+                                if ($mwAgg.TryGetValue($mwKey, [ref]$mwArr)) {
+                                    $mwArr[0]++
+                                    if ($lastTicks -lt $mwArr[1]) { $mwArr[1] = $lastTicks }
+                                    if ($lastTicks -gt $mwArr[2]) { $mwArr[2] = $lastTicks }
+                                }
+                                else {
+                                    if ($mwAgg.Count -ge $MaxMwAccessFileKeys) {
+                                        $mwKey = ([string]$mwCat) + '|' + $mwHour + '|(その他IP)|' + $mwStatus
+                                        if ($mwAgg.TryGetValue($mwKey, [ref]$mwArr)) {
+                                            $mwArr[0]++
+                                            if ($lastTicks -lt $mwArr[1]) { $mwArr[1] = $lastTicks }
+                                            if ($lastTicks -gt $mwArr[2]) { $mwArr[2] = $lastTicks }
+                                        }
+                                        else {
+                                            $mwAgg.Add($mwKey, [long[]]@(1L, $lastTicks, $lastTicks))
+                                        }
+                                    }
+                                    else {
+                                        $mwAgg.Add($mwKey, [long[]]@(1L, $lastTicks, $lastTicks))
+                                    }
                                 }
                                 if ($tpSampled -lt $TaskIpSampleLines) {
                                     # 行に出現する IP アドレス (書式に %A (ローカル IP) を含む場合は、タスクの IP アドレスがすべての行に出現する)
@@ -7773,6 +8614,46 @@ try {
                         # tracelog: ApiAuthInterceptor を含み、かつ RequestHeaders / 入力情報 を含む行を抽出する
                         if ($isTrace -and $line.IndexOf($TraceRequired, $TraceCmp) -ge 0) {
                             Write-TraceRecord $line $lineNo $lastTicks
+                        }
+
+                        # tracelog (アプリケーションログ): XML (CA Dump!! の <CA><InfraHeader>... 等) を読み込み記録する
+                        if ($isTraceXml) {
+                            $txStart = $false
+                            if ($m.Success) {
+                                if ($txActive) {
+                                    Write-TraceXmlRecord ($txSb.ToString()) $txLineNo $txTicks
+                                    $txActive = $false
+                                }
+                                if ($line.IndexOf([char]'<') -ge 0 -and $ReXmlTagStart.IsMatch($line)) {
+                                    $txStart = $true
+                                }
+                            }
+                            elseif (-not $txActive -and $line.IndexOf([char]'<') -ge 0 -and -not $ReStackFrame.IsMatch($line) -and $ReXmlTagStart.IsMatch($line)) {
+                                $txStart = $true
+                            }
+                            if ($txStart) {
+                                $txActive = $true
+                                $txTicks = $lastTicks
+                                $txLineNo = $lineNo; $txLines = 0; $txDepth = 0; $txSeenTag = $false
+                                [void]$txSb.Clear()
+                            }
+                            if ($txActive) {
+                                if ($txLines -gt 0) { [void]$txSb.Append("`n") }
+                                [void]$txSb.Append($line)
+                                $txLines++
+                                if ($line.IndexOf([char]'<') -ge 0) {
+                                    $xo = $ReXmlOpen.Matches($line).Count
+                                    $xc = $ReXmlClose.Matches($line).Count
+                                    if (($xo + $xc) -gt 0 -or $ReXmlSelfClose.IsMatch($line)) {
+                                        $txSeenTag = $true
+                                        $txDepth += $xo - $xc
+                                    }
+                                }
+                                if (($txSeenTag -and $txDepth -le 0) -or $txSb.Length -gt $MaxAccessEntryChars -or $txLines -ge $MaxAccessEntryLines) {
+                                    Write-TraceXmlRecord ($txSb.ToString()) $txLineNo $txTicks
+                                    $txActive = $false
+                                }
+                            }
                         }
 
                         # accesslog: タイムスタンプ行から XML の終わりまでを 1 件として読み込み、XML の内容を記録する
@@ -7996,6 +8877,9 @@ try {
                     if ($aActive) {
                         Write-AccessRecord ($aSb.ToString()) $aLineNo $aTicks
                     }
+                    if ($txActive) {
+                        Write-TraceXmlRecord ($txSb.ToString()) $txLineNo $txTicks
+                    }
                     if ($isGc) { Complete-GcFile $f }
                     if ($lineNo -gt 0 -and $maxTicks -eq 0 -and -not ($isGc -and ($script:GcNeedAnchor -or $script:CkGc -gt 0))) { $note = 'タイムスタンプ付きの行なし (解析対象外の形式)' }
                     if ($isTaskAccess) {
@@ -8011,10 +8895,11 @@ try {
                 if ($null -eq $script:Ckpt) { $script:Ckpt = Open-CheckpointWriter $ckTmp $f '' '' }
             }
 
-            # タスク負荷分散: 分ごとの件数 (access_log: リクエスト・4xx・5xx・ヘルスチェック / tracelog: タイムスタンプ付きの行)
+            # タスク負荷分散・MW アクセスログ集計
             if ($isTaskAccess -or $isTaskTrace) {
                 if ($null -eq $script:Ckpt) { $script:Ckpt = Open-CheckpointWriter $ckTmp $f '' '' }
                 Write-TaskLoadRecord $isTaskAccess $tpMin $tpIps $tpZone $tpUnparsed $tpNoStatus $tpSampled
+                if ($isTaskAccess) { Write-MwAccessRecord $mwAgg }
             }
 
             # 終端レコード
@@ -8041,6 +8926,7 @@ try {
         $resultText = ('{0:N0} 行' -f $lineNo)
         if ($f.Analyze) { $resultText += (' / エラー {0:N0} / 警告 {1:N0} / SQL {2:N0}' -f $script:CkErr, $script:CkWarn, $script:CkSql) }
         if ($isTrace) { $resultText += (' / tracelog 抽出 {0:N0}' -f $script:CkTrace) }
+        if ($isTraceXml -and $script:CkTraceXml -gt 0) { $resultText += (' / tracelog XML {0:N0}' -f $script:CkTraceXml) }
         if ($isAccess) { $resultText += (' / accesslog {0:N0}' -f $script:CkAccess) }
         if ($isTaskAccess) { $resultText += (' / access_log リクエスト {0:N0}' -f $tpReq) }
         if ($isGc) { $resultText += (' / GC {0:N0}' -f $script:CkGc) }
@@ -8070,7 +8956,9 @@ $script:MaxDetailRows = $MaxDetailRows
 $script:MaxSqlRows = $MaxSqlRows
 $script:MaxSearchRows = $MaxSearchRows
 $script:MaxTraceRows = $MaxTraceRows
+$script:MaxTraceXmlRows = $MaxTraceXmlRows
 $script:MaxAccessRows = $MaxAccessRows
+$script:MaxMwAccessRows = $MaxMwAccessRows
 $script:Groups = New-Object 'System.Collections.Generic.Dictionary[string,object]'
 $script:SeriesMap = New-Object 'System.Collections.Generic.Dictionary[string,object]' ([System.StringComparer]::OrdinalIgnoreCase)
 $script:Counts = @{}
@@ -8092,13 +8980,28 @@ $script:SearchTotal = 0
 $script:TraceRows = New-Object 'System.Collections.Generic.List[object[]]'
 $script:TraceCounts = New-Object int[] ($TraceKeywords.Length)
 $script:TraceTotal = 0
+$script:TraceXmlRows = New-Object 'System.Collections.Generic.List[object[]]'
+$script:TraceXmlColIndex = New-Object 'System.Collections.Generic.Dictionary[string,int]' ([System.StringComparer]::Ordinal)
+$script:TraceXmlColNames = New-Object System.Collections.Generic.List[string]
+$script:TraceXmlColWidth = New-Object System.Collections.Generic.List[int]
+$script:TraceXmlTotal = 0
+$script:TraceXmlFlagErr = 0
+$script:TraceXmlHasOver = $false
+$script:TraceXmlHasNote = $false
 $script:AccessRows = New-Object 'System.Collections.Generic.List[object[]]'
 $script:AccessColIndex = New-Object 'System.Collections.Generic.Dictionary[string,int]' ([System.StringComparer]::Ordinal)
 $script:AccessColNames = New-Object System.Collections.Generic.List[string]     # XML の項目名 (シートの列。出現順)
 $script:AccessColWidth = New-Object System.Collections.Generic.List[int]        # 列幅の目安
 $script:AccessTotal = 0
+$script:AccessFlagErr = 0
 $script:AccessHasOver = $false
 $script:AccessHasNote = $false
+# MW アクセスログ集計 (access_log: JMeter / ヘルスチェック / 通常リクエスト)
+$script:MwAccessAgg = New-Object 'System.Collections.Generic.Dictionary[string,object]' ([System.StringComparer]::OrdinalIgnoreCase)
+$script:MwAccessCatTotals = [long[]]@(0L, 0L, 0L)
+$script:MwAccessTotal = [long]0
+$script:MwAccessDetailTruncated = $false
+$script:MwAccessDetailTotalRows = 0
 # MW エラーの 1 行マージ: マージ前の行の分析・一覧と、ファイルごとのマージの状態
 $script:RawGroups = New-Object 'System.Collections.Generic.Dictionary[string,object]'
 $script:RawDetails = New-Object 'System.Collections.Generic.List[object[]]'
@@ -8422,6 +9325,8 @@ if ($taskGroups.Length -gt 0) {
         throw ('タスク負荷データシートが Excel の行数の上限を超えます ({0:N0} 行)。-TaskBucketMinutes を大きくしてください。' -f $taskRows)
     }
 }
+$script:MwAccessDetailTotalRows = $script:MwAccessAgg.Count
+$script:MwAccessDetailTruncated = ($script:MwAccessAgg.Count -gt $MaxMwAccessRows)
 
 #endregion
 
@@ -8433,9 +9338,15 @@ $scopeContainerText = (($scopeContainers | ForEach-Object { $ContainerLabel[$_] 
 $scopeServiceText = ($scopeServices -join '、')
 $scopeNote = ('対象: {0} ／ {1}' -f $scopeContainerText, $scopeServiceText)
 $generatedAt = Get-Date
-$accessCondText = ('ファイル名に {0} を含むアプリケーションログ ({1:N0} ファイル) の XML を列に展開して出力: {2:N0} 行 / XML の項目 {3:N0} 列' -f $AccessFileWord, $accessFiles.Length, $script:AccessTotal, $script:AccessColNames.Count)
+$traceXmlModeText = 'XML を Excel 表に展開 (ErrorFlag は専用列に強調表示)'
+if (-not $script:TraceXmlExpand) { $traceXmlModeText = 'XML は文字列のまま (ErrorFlag のみ専用列に強調表示)' }
+$accessXmlModeText = 'XML を Excel 表に展開 (CA_ERRORFLG は専用列に展開)'
+if (-not $script:AccessXmlExpand) { $accessXmlModeText = 'XML は文字列のまま (CA_ERRORFLG のみ Excel 表の列に展開)' }
+$traceXmlCondText = ('ファイル名に {0} を含むアプリケーションログ ({1:N0} ファイル) ／ 出力形式: {2} ／ {3:N0} 行 (ErrorFlag 異常 {4:N0} 件)' -f $TraceFileWord, $traceXmlFiles.Length, $traceXmlModeText, $script:TraceXmlTotal, $script:TraceXmlFlagErr)
+$accessCondText = ('ファイル名に {0} を含むアプリケーションログ ({1:N0} ファイル) ／ 出力形式: {2} ／ {3:N0} 行 (XML の項目 {4:N0} 列 / CA_ERRORFLG 異常 {5:N0} 件)' -f $AccessFileWord, $accessFiles.Length, $accessXmlModeText, $script:AccessTotal, $script:AccessColNames.Count, $script:AccessFlagErr)
 $traceCondText = ('ファイル名に {0} を含むログ ({1:N0} ファイル) のうち、{2} を含み、かつ {3} のいずれかを含む行' -f $TraceFileWord, $traceFiles.Length, $TraceRequired, ($TraceKeywords -join ' / '))
-$taskCondText = ('tracelog {0:N0} ファイル (ファイル名の IP アドレスをタスクとし、{1} と {2} を含む行を 1 リクエストとして数える。ない場合は {3}) ／ access_log {4:N0} ファイル (mid/<ECSタスクID>/ 配下のファイル名が {5} で始まるログの 1 行を 1 リクエストとして数える。{6} を含む行は除く) ／ 時系列グラフの集計単位: {7}' -f $taskTraceFiles.Length, $TraceRequired, $TraceKeywords[0], (($TraceKeywords | Select-Object -Skip 1) -join ' / '), $taskAccessFiles.Length, $TaskAccessPrefix, $TaskHealthWord, $taskUnitText)
+$mwAccessCondText = ('mid/<ECSタスクID>/access_log* ({0:N0} ファイル) ／ 合計 {1:N0} 件 (JMeter {2:N0} / ヘルスチェック {3:N0} / 通常リクエスト {4:N0}) ／ IP別・時間帯別・ステータス別・詳細集計で出力' -f $taskAccessFiles.Length, $script:MwAccessTotal, $script:MwAccessCatTotals[0], $script:MwAccessCatTotals[1], $script:MwAccessCatTotals[2])
+$taskCondText = ('tracelog {0:N0} ファイル (ファイル名の IP アドレスをタスクとし、{1} と {2} を含む行を 1 リクエストとして数える。ない場合は {3}) ／ access_log {4:N0} ファイル (mid/<ECSタスクID>/ 配下のファイル名が {5} で始まるログの 1 行を 1 リクエストとして数える。{6}・{7} は除く) ／ 時系列グラフの集計単位: {8}' -f $taskTraceFiles.Length, $TraceRequired, $TraceKeywords[0], (($TraceKeywords | Select-Object -Skip 1) -join ' / '), $taskAccessFiles.Length, $TaskAccessPrefix, $TaskHealthWord, $MwAccessHealthPath, $taskUnitText)
 $script:TaskDrawing = $null
 
 function Get-NoteHeight {
@@ -8481,8 +9392,10 @@ function Get-LogReportNotes {
     elseif ($script:GcJvms.Count -eq 0) { $lead.Add('対象の gc.log から、時刻のある GC イベントは得られませんでした。') }
     elseif ($gcCrit -eq 0 -and $gcWarn -gt 0) { $lead.Add(('GC の総合評価が警告の JVM が {0:N0} 個あります。' -f $gcWarn)) }
     if ($null -ne $http -and $http[3] -gt 0) { $lead.Add(('accesslog の XML で 5xx と判定した応答が {0:N0} 件あります。' -f $http[3])) }
+    if ($script:TraceXmlFlagErr -gt 0) { $lead.Add(('tracelog XML の <ErrorFlag> に異常値が {0:N0} 件あります ({1} シートで確認してください)。' -f $script:TraceXmlFlagErr, $TraceXmlSheetName)) }
+    if ($script:AccessFlagErr -gt 0) { $lead.Add(('accesslog XML の <CA_ERRORFLG> に異常値が {0:N0} 件あります ({1} シートで確認してください)。' -f $script:AccessFlagErr, $AccessSheetName)) }
     if ($taskSkew.Length -gt 0) { $lead.Add(('タスク間の偏りが「偏りあり」の集計が {0:N0} 件あります。' -f $taskSkew.Length)) }
-    $overview.Add(@('総合評価', ($lead.ToArray() -join ' '), ($gcCrit -gt 0 -or $partialFiles.Length -gt 0)))
+    $overview.Add(@('総合評価', ($lead.ToArray() -join ' '), ($gcCrit -gt 0 -or $partialFiles.Length -gt 0 -or $script:TraceXmlFlagErr -gt 0 -or $script:AccessFlagErr -gt 0)))
 
     $errText = ('アプリケーションのエラー {0:N0} 件、警告 {1:N0} 件、ミドルウェアのエラー {2:N0} 件 (1 行に分かれたスタックトレースを 1 件にまとめた後)、警告 {3:N0} 件です。' -f $apErr, $apWarn, $mwErr, $mwWarn)
     $svcWithFiles = 0
@@ -8577,7 +9490,9 @@ function Get-LogReportNotes {
     }
     if ($script:SqlTotal -gt $script:SqlRows.Count) { $cuts.Add(('SQL一覧 は {0:N0} 件中 {1:N0} 件' -f $script:SqlTotal, $script:SqlRows.Count)) }
     if ($script:TraceTotal -gt $script:TraceRows.Count) { $cuts.Add(('tracelog抽出 は {0:N0} 行中 {1:N0} 行' -f $script:TraceTotal, $script:TraceRows.Count)) }
+    if ($script:TraceXmlTotal -gt $script:TraceXmlRows.Count) { $cuts.Add(('{0} は {1:N0} 件中 {2:N0} 件' -f $TraceXmlSheetName, $script:TraceXmlTotal, $script:TraceXmlRows.Count)) }
     if ($script:AccessTotal -gt $script:AccessRows.Count) { $cuts.Add(('accesslog一覧 は {0:N0} 件中 {1:N0} 件' -f $script:AccessTotal, $script:AccessRows.Count)) }
+    if ($script:MwAccessDetailTruncated) { $cuts.Add(('{0} は {1:N0} 行中 {2:N0} 行' -f $MwAccessSheetDetail, $script:MwAccessDetailTotalRows, $MaxMwAccessRows)) }
     if ($script:SearchTotal -gt $script:SearchRows.Count) { $cuts.Add(('検索結果 は {0:N0} 行中 {1:N0} 行' -f $script:SearchTotal, $script:SearchRows.Count)) }
     if ($GcLog -and $script:GcListTotal -gt $script:GcListRows.Count) { $cuts.Add(('GC一覧 は {0:N0} 行中 {1:N0} 行' -f $script:GcListTotal, $script:GcListRows.Count)) }
     if ($cuts.Count -gt 0) { $quality.Add(@('一覧の上限', ('次の一覧は上限で省略しています。{0}。分析・グラフ・サマリーの件数は全件です。' -f ($cuts.ToArray() -join '、')), $true)) }
@@ -8626,8 +9541,10 @@ function Write-LogWorkbook {
         @('調査対象から除外', ('mid フォルダー配下の perf フォルダー内のファイル: {0:N0} ファイル' -f $excludedFiles.Count)),
         @('SQL のパラメーター (?)', ('SQL 文のあとにカンマ区切りで出力されている実値を ? に埋め込み、そのまま実行できる SQL 文として SQL一覧シートに出力 (置換済 {0:N0} 件 / 未置換 {1:N0} 件)' -f $script:SqlBindCounts[1], $script:SqlBindCounts[2])),
         @('tracelog 抽出条件', $traceCondText),
+        @('tracelog XML 一覧', $traceXmlCondText),
         @('accesslog 一覧', $accessCondText),
         @('タスク負荷分散', $taskCondText),
+        @('MW アクセスログ集計', $mwAccessCondText),
         @('MW エラーの 1 行マージ', ('JBoss の標準エラー出力 ([stderr]) などで 1 行ずつ別のログとして出力されたスタックトレースを、Java のスタックトレースの出力形式 (at 行・... N more・Caused by: など) と、出力元の同一性 (同じログファイル・レベル・ロガー・スレッド、連続する行番号、同じ発生時刻) から 1 件にまとめて集計 ({0:N0} 行 → {1:N0} 件)。まとめる前の行は {2} / {3} シート (グレーアウト) に出力' -f $script:RawErrTotal, (Get-KindTotal 'MW|ERROR'), $MwErrRawAnalysis, $MwErrRawList))
     )
     if ($GcLog) {
@@ -8715,6 +9632,10 @@ function Write-LogWorkbook {
         $merges.Add(('A{0}:B{0}' -f $r))
         $r++
         Write-XlsxRow $sheet $r @('4xx + 5xx (%) は HTTP 判定数を分母とします。判定数が 0 の場合は空欄です。明細の出力上限を超えた XML も集計します。') @($S_NOTE)
+        if ($script:AccessFlagErr -gt 0) {
+            $r++
+            Write-XlsxRow $sheet $r @(('※ 注意: accesslog の <CA_ERRORFLG> が異常値 (0 以外) の行が {0:N0} 件あります。「{1}」シートの CA_ERRORFLG 列を確認してください。' -f $script:AccessFlagErr, $AccessSheetName)) @($S_ALERT_NOTE)
+        }
     }
 
     # GC の状況 (-GcLog 指定時): コンテナ × ECS サービスごと
@@ -8773,6 +9694,31 @@ function Write-LogWorkbook {
         Write-XlsxRow $sheet $r @(('※ 分析・グラフ・1 時間ごとの表・ECS メトリクスとの突き合わせ (確認すべきタスクID) は「{0}」「{1}」「{2}」「{3}」シートを参照してください。' -f $TaskSheetAnalysis, $TaskSheetChart, $TaskSheetHourly, $TaskSheetEcs)) @($S_NOTE)
     }
 
+    # MW アクセスログ (access_log) リクエスト区分別件数 (JMeter / ヘルスチェック / 通常リクエスト)
+    if ($taskAccessFiles.Length -gt 0) {
+        $mwSum = Get-MwAccessCategorySummary
+        $r += 2
+        Write-XlsxRow $sheet $r @('■ ミドルウェア access_log リクエスト区分別件数', $null, $null, $null, $null, $null, $null, $null) @($S_SECTION, $S_SECTION, $S_SECTION, $S_SECTION, $S_SECTION, $S_SECTION, $S_SECTION, $S_SECTION) 22
+        $r++
+        Write-XlsxRow $sheet $r @('リクエスト区分', '件数', '割合 (%)', '送信元IP数', '2xx', '3xx', '4xx', '5xx') @($S_HEADER, $S_HEADER, $S_HEADER, $S_HEADER, $S_HEADER, $S_HEADER, $S_HEADER, $S_HEADER) 24
+        for ($ci = 0; $ci -lt 3; $ci++) {
+            $mb = $mwSum.Cats[$ci]
+            $mShare = $null
+            if ($mwSum.All.Total -gt 0) { $mShare = 100.0 * $mb.Total / $mwSum.All.Total }
+            $mst = @($S_TEXT, $S_INT, $S_DEC2, $S_INT, $S_INT, $S_INT, $S_INT, $S_INT)
+            if ($mb.B[2] -gt 0) { $mst[6] = $S_INT_ALERT }
+            if ($mb.B[3] -gt 0) { $mst[7] = $S_INT_ALERT_B }
+            $r++
+            Write-XlsxRow $sheet $r @($MwAccessCatLabels[$ci], $mb.Total, $mShare, $mb.Ips.Count, $mb.B[0], $mb.B[1], $mb.B[2], $mb.B[3]) $mst
+        }
+        $r++
+        $allShare = $null
+        if ($mwSum.All.Total -gt 0) { $allShare = 100.0 }
+        Write-XlsxRow $sheet $r @('合計', $mwSum.All.Total, $allShare, $mwSum.All.Ips.Count, $mwSum.All.B[0], $mwSum.All.B[1], $mwSum.All.B[2], $mwSum.All.B[3]) @($S_LABEL, $S_INT_LABEL, $S_DEC2, $S_INT_LABEL, $S_INT_LABEL, $S_INT_LABEL, $S_INT_LABEL, $S_INT_LABEL)
+        $r++
+        Write-XlsxRow $sheet $r @(('※ IP 別・時間帯別・ステータスコード別の集計および絞り込みは「{0}」「{1}」「{2}」「{3}」シートを参照してください。' -f $MwAccessSheetSummary, $MwAccessSheetIp, $MwAccessSheetHourly, $MwAccessSheetDetail)) @($S_NOTE)
+    }
+
     $r += 2
     Write-XlsxRow $sheet $r @('■ 原因分類別件数', $null, $null, $null, $null, $null, $null, $null) @($S_SECTION, $S_SECTION, $S_SECTION, $S_SECTION, $S_SECTION, $S_SECTION, $S_SECTION, $S_SECTION) 22
     $r++
@@ -8818,6 +9764,12 @@ function Write-LogWorkbook {
         $r++
         Write-XlsxRow $sheet $r @(('※ 出力対象のログに、ファイル名に {0} を含むファイルはありませんでした。' -f $TraceFileWord)) @($S_NOTE)
     }
+    elseif ($traceXmlFiles.Length -gt 0) {
+        $r++
+        $txNoteStyle = $S_NOTE
+        if ($script:TraceXmlFlagErr -gt 0) { $txNoteStyle = $S_ALERT_NOTE }
+        Write-XlsxRow $sheet $r @(('※ アプリケーションログの tracelog 内の XML は「{0}」シートに出力しています ({1:N0} 行 / <ErrorFlag> 異常 {2:N0} 件 / 出力形式: {3})。' -f $TraceXmlSheetName, $script:TraceXmlTotal, $script:TraceXmlFlagErr, $traceXmlModeText)) @($txNoteStyle)
+    }
 
     if ($hasSearch) {
         $r += 2
@@ -8861,9 +9813,18 @@ function Write-LogWorkbook {
         $sheetGuide += , @($TaskSheetHourly, ('タスク負荷: サービスごと・{0}ごとのタスク別のリクエスト数 (件数が多いほど濃い色)、合計 (1 タスクに集中した場合)、偏り' -f $taskHourText))
         $sheetGuide += , @($TaskSheetEcs, 'タスク負荷: ECS メトリクス (Container Insights の CPU・メモリ) と突き合わせるための、確認すべきタスクID と時間帯 (ログの時刻・UTC)・リクエスト数、ピーク時刻のタスク別の件数、ECS タスクID と IP アドレスの対応、1 タスクに集中した場合の CPU の試算、CloudWatch での確認方法')
     }
+    if ($taskAccessFiles.Length -gt 0) {
+        $sheetGuide += , @($MwAccessSheetSummary, 'MW アクセスログ (access_log): JMeter / ヘルスチェック / 通常リクエスト の区分別サマリーと、区分ごとのステータスコード別集計')
+        $sheetGuide += , @($MwAccessSheetIp, 'MW アクセスログ: 区分 × コンテナ × サービス × 送信元IPアドレス別の集計 (オートフィルターで JMeter / ヘルスチェック / 通常リクエスト を絞り込み可能)')
+        $sheetGuide += , @($MwAccessSheetHourly, 'MW アクセスログ: 区分 × 時間帯 (1 時間ごと) × コンテナ × サービス別の集計 (ステータスコード別件数付き)')
+        $sheetGuide += , @($MwAccessSheetDetail, 'MW アクセスログ: 区分 × 時間帯 × コンテナ × サービス × ECS タスクID × 送信元IP × ステータスコード の詳細集計 (任意の組み合わせで絞り込み可能)')
+    }
     $sheetGuide += , @('SQL一覧 / SQL集計', 'ログに出力された SQL クエリの一覧 (パラメーター ? を実値に置き換えた、そのまま実行できる形式。出力時刻・ファイル・行番号) と、同一 SQL ごとの集計')
     $sheetGuide += , @($TraceSheetName, ('ファイル名に {0} を含むログから抽出した、{1} を含み、かつ {2} を含む行の一覧 (出力日時・ファイル・行番号)' -f $TraceFileWord, $TraceRequired, ($TraceKeywords -join ' / ')))
-    $sheetGuide += , @($AccessSheetName, ('ファイル名に {0} を含むアプリケーションログの XML を、要素・属性ごとの列に展開した一覧 (出力日時・ファイル・行番号。1 件 1 行)' -f $AccessFileWord))
+    if ($traceXmlFiles.Length -gt 0) {
+        $sheetGuide += , @($TraceXmlSheetName, ('アプリケーションログの {0} に含まれる XML (CA Dump!! 等) の一覧 ({1}。XML 内の <ErrorFlag> を専用列に強調表示)' -f $TraceFileWord, $traceXmlModeText))
+    }
+    $sheetGuide += , @($AccessSheetName, ('ファイル名に {0} を含むアプリケーションログの XML 一覧 ({1}。1 件 1 行)' -f $AccessFileWord, $accessXmlModeText))
     if ($hasSearch) {
         $sheetGuide += , @('検索結果', '-SearchText で指定した文字列を含む行の一覧 (時刻・ファイル・行番号)')
     }
@@ -8902,9 +9863,17 @@ function Write-LogWorkbook {
         $r++
         Write-XlsxRow $sheet $r @(('※ 注意: tracelog 抽出は {0:N0} 行のうち {1:N0} 行のみ {2}シートに出力しています (抽出行数は全件を反映)。' -f $script:TraceTotal, $MaxTraceRows, $TraceSheetName)) @($S_ALERT_NOTE)
     }
+    if ($script:TraceXmlTotal -gt $MaxTraceXmlRows) {
+        $r++
+        Write-XlsxRow $sheet $r @(('※ 注意: tracelog XML は {0:N0} 件のうち {1:N0} 件のみ {2}シートに出力しています。' -f $script:TraceXmlTotal, $MaxTraceXmlRows, $TraceXmlSheetName)) @($S_ALERT_NOTE)
+    }
     if ($script:AccessTotal -gt $MaxAccessRows) {
         $r++
         Write-XlsxRow $sheet $r @(('※ 注意: accesslog は {0:N0} 行のうち {1:N0} 行のみ {2}シートに出力しています。' -f $script:AccessTotal, $MaxAccessRows, $AccessSheetName)) @($S_ALERT_NOTE)
+    }
+    if ($script:MwAccessDetailTruncated) {
+        $r++
+        Write-XlsxRow $sheet $r @(('※ 注意: {0} は {1:N0} 行のうち {2:N0} 行のみ出力しています (集計・IP別・時間帯別は全件を反映)。' -f $MwAccessSheetDetail, $script:MwAccessDetailTotalRows, $MaxMwAccessRows)) @($S_ALERT_NOTE)
     }
     if ($script:SearchTotal -gt $MaxSearchRows) {
         $r++
@@ -9631,6 +10600,9 @@ function Write-LogWorkbook {
     # ===== タスク負荷分散 (tracelog / access_log がある場合) =====
     if ($taskGroups.Length -gt 0) { Write-TaskSheets $xlsx }
 
+    # ===== MW アクセスログ集計 (access_log がある場合) =====
+    if ($taskAccessFiles.Length -gt 0) { Write-MwAccessSheets $xlsx }
+
     # ===== SQL一覧 =====
     $items = Get-TimeSortedRows $script:SqlRows
     $cols = @(
@@ -9699,19 +10671,112 @@ function Write-LogWorkbook {
     }
     Write-TableSheet -Zip $xlsx -Name $TraceSheetName -Title ('tracelog 抽出結果 ({0})' -f $TraceRequired) -Note $note -NoteIsAlert $noteAlert -Columns $cols -Rows $items
 
+    # ===== tracelog_XML一覧 (アプリケーションログの tracelog がある場合) =====
+    if ($traceXmlFiles.Length -gt 0) {
+        $items = Get-TimeSortedRows $script:TraceXmlRows
+        $nTx = $script:TraceXmlColNames.Count
+        $txBase = 13                                     # 0..12: メタデータ + ErrorFlag + ErrorFlagスタイル
+        # 展開列の中で要素名が ErrorFlag の列 (例: InfraHeader/ErrorFlag) もセルごとに強調表示する
+        $txFlagColIdx = New-Object System.Collections.Generic.List[int]
+        $txFlagStyleSlot = @{}
+        $txFlagSuffix = '/' + $TraceXmlFlagTag
+        for ($k = 0; $k -lt $nTx; $k++) {
+            $nm = $script:TraceXmlColNames[$k]
+            if ($nm -ieq $TraceXmlFlagTag -or $nm.EndsWith($txFlagSuffix, $TraceCmp)) {
+                $txFlagStyleSlot[$k] = $txBase + $nTx + $txFlagColIdx.Count
+                $txFlagColIdx.Add($k)
+            }
+        }
+        $txRowLen = $txBase + $nTx + $txFlagColIdx.Count
+        for ($ri = 0; $ri -lt $items.Length; $ri++) {
+            $src = $items[$ri]
+            $row = New-Object object[] $txRowLen
+            [Array]::Copy($src, $row, $txBase)
+            $ix = $src[13]
+            $vs = $src[14]
+            $nu = $src[15]
+            for ($k = 0; $k -lt $nu; $k++) { $row[$txBase + $ix[$k]] = $vs[$k] }
+            for ($fi = 0; $fi -lt $txFlagColIdx.Count; $fi++) {
+                $fk = $txFlagColIdx[$fi]
+                $fv = [string]$row[$txBase + $fk]
+                if (Test-IsFlagError $fv) { $row[$txBase + $nTx + $fi] = $S_FLAG_ALERT }
+                else { $row[$txBase + $nTx + $fi] = $S_FLAG_NORM }
+            }
+            $items[$ri] = $row
+        }
+        $script:TraceXmlRows.Clear()
+        $cols = New-Object System.Collections.Generic.List[object]
+        $cols.Add(@{ H = 'No'; W = 8; S = $S_INT; I = -1 })
+        $cols.Add(@{ H = ('出力日時' + "`n" + '(時刻のない行は直前のログの時刻)'); W = 26; S = $S_DT; I = 0 })
+        $cols.Add(@{ H = 'コンテナ'; W = 9; S = $S_CENTER; I = 1 })
+        $cols.Add(@{ H = 'ECS サービス'; W = 13; S = $S_TEXT; I = 2 })
+        $cols.Add(@{ H = 'IP アドレス'; W = 16; S = $S_TEXT; I = 3 })
+        $cols.Add(@{ H = 'ログファイル'; W = 38; S = $S_TEXT; I = 4 })
+        $cols.Add(@{ H = '行番号'; W = 9; S = $S_INT; I = 5 })
+        # <ErrorFlag> は常に先頭付近へ配置し、見出し (バーガンディ背景)・異常値 (赤背景・濃赤太字)・通常値 (淡黄背景) で目立たせる
+        $cols.Add(@{ H = ('ErrorFlag' + "`n" + '(★重要)'); W = 14; S = $S_FLAG_NORM; HS = $S_HDR_FLAG; I = 11; SI = 12 })
+        if ($script:TraceXmlExpand) {
+            $cols.Add(@{ H = ('XML の' + "`n" + 'ルート要素'); W = 16; S = $S_TEXT; I = 6 })
+            for ($k = 0; $k -lt $nTx; $k++) {
+                $txName = $script:TraceXmlColNames[$k]
+                $wTx = [int](($txName.Length + [System.Text.Encoding]::UTF8.GetByteCount($txName)) / 2)
+                if ($script:TraceXmlColWidth[$k] -gt $wTx) { $wTx = $script:TraceXmlColWidth[$k] }
+                $wTx = [Math]::Min(60, [Math]::Max(10, $wTx + 3))
+                if ($txFlagStyleSlot.ContainsKey($k)) {
+                    $cols.Add(@{ H = $txName; W = $wTx; S = $S_FLAG_NORM; HS = $S_HDR_FLAG; I = ($txBase + $k); SI = $txFlagStyleSlot[$k] })
+                }
+                else {
+                    $cols.Add(@{ H = $txName; W = $wTx; S = $S_WRAP; I = ($txBase + $k) })
+                }
+            }
+            if ($script:TraceXmlHasOver) { $cols.Add(@{ H = ('その他の項目' + "`n" + '(項目名=値)'); W = 50; S = $S_WRAP; I = 10 }) }
+        }
+        $cols.Add(@{ H = ('XML 以外の出力内容' + "`n" + '(Bean・クラス・メッセージ等)'); W = 48; S = $S_TEXT; I = 7 })
+        if ($script:TraceXmlHasNote) { $cols.Add(@{ H = '備考'; W = 50; S = $S_ALERT_B; I = 9 }) }
+        $cols.Add(@{ H = ('XML 全文' + "`n" + '※全文はセルを選択して確認'); W = 80; S = $S_TEXT; I = 8 })
+        $noteAlert = ($script:TraceXmlFlagErr -gt 0)
+        if ($script:TraceXmlTotal -gt $items.Length) {
+            $note = ('{0} ／ 注意: {1:N0} 行のうち {2:N0} 行のみ出力 (上限 -MaxTraceXmlRows) ／ ErrorFlag 異常 (0 以外): {3:N0} 件 ／ 出力形式: {4}' -f $scopeNote, $script:TraceXmlTotal, $items.Length, $script:TraceXmlFlagErr, $traceXmlModeText)
+            $noteAlert = $true
+        }
+        else {
+            $note = ('{0} ／ 対象 {1:N0} ファイル ／ {2:N0} 行 ／ ErrorFlag 異常 (0 以外): {3:N0} 件 ／ 出力形式: {4}' -f $scopeNote, $traceXmlFiles.Length, $script:TraceXmlTotal, $script:TraceXmlFlagErr, $traceXmlModeText)
+        }
+        $note2 = '※ XML 内の <ErrorFlag> は専用列に抽出し、0 / false 以外の異常値を赤背景・太字で強調表示しています (オートフィルターで異常行のみ絞り込み可能)。'
+        Write-TableSheet -Zip $xlsx -Name $TraceXmlSheetName -Title 'tracelog XML 一覧 (CA Dump 等 / ErrorFlag 強調)' -Note $note -NoteIsAlert $noteAlert -Columns $cols.ToArray() -Rows $items -Note2 $note2
+    }
+
     # ===== accesslog一覧 =====
-    # XML の項目 (要素・属性) を出現順に列として並べ、1 件を 1 行で出力する
+    # CA_ERRORFLG は設定にかかわらず必ず列に展開し、他の XML 項目は -AccessXmlMode (Expand / Raw) に応じて展開または文字列のまま出力する
     $items = Get-TimeSortedRows $script:AccessRows
     $nAx = $script:AccessColNames.Count
-    $axBase = 10                                         # 行データ内で XML の項目が始まる位置
+    $axBase = 12                                         # 0..11: メタデータ + CA_ERRORFLG + CA_ERRORFLGスタイル
+    $axFlagColIdx = New-Object System.Collections.Generic.List[int]
+    $axFlagStyleSlot = @{}
+    $axFlagSuffix = '/' + $AccessFlagTag
+    for ($k = 0; $k -lt $nAx; $k++) {
+        $nm = $script:AccessColNames[$k]
+        if ($nm -ieq $AccessFlagTag -or $nm.EndsWith($axFlagSuffix, $TraceCmp)) {
+            $axFlagStyleSlot[$k] = $axBase + $nAx + $axFlagColIdx.Count
+            $axFlagColIdx.Add($k)
+        }
+    }
+    $axRowLen = $axBase + $nAx + $axFlagColIdx.Count
     for ($ri = 0; $ri -lt $items.Length; $ri++) {
         $src = $items[$ri]
-        $row = New-Object object[] ($axBase + $nAx)
+        $row = New-Object object[] $axRowLen
         [Array]::Copy($src, $row, $axBase)
-        $ix = $src[10]
-        $vs = $src[11]
-        $nu = $src[12]
+        $ix = $src[12]
+        $vs = $src[13]
+        $nu = $src[14]
         for ($k = 0; $k -lt $nu; $k++) { $row[$axBase + $ix[$k]] = $vs[$k] }
+        for ($fi = 0; $fi -lt $axFlagColIdx.Count; $fi++) {
+            $fk = $axFlagColIdx[$fi]
+            $fv = [string]$row[$axBase + $fk]
+            if (Test-IsFlagError $fv) { $row[$axBase + $nAx + $fi] = $S_FLAG_ALERT }
+            elseif ($fv.Length -gt 0) { $row[$axBase + $nAx + $fi] = $S_FLAG_NORM }
+            else { $row[$axBase + $nAx + $fi] = $S_CENTER }
+        }
         $items[$ri] = $row
     }
     $script:AccessRows.Clear()
@@ -9722,29 +10787,38 @@ function Write-LogWorkbook {
     $cols.Add(@{ H = 'ECS サービス'; W = 13; S = $S_TEXT; I = 2 })
     $cols.Add(@{ H = 'ログファイル'; W = 34; S = $S_TEXT; I = 3 })
     $cols.Add(@{ H = '行番号'; W = 9; S = $S_INT; I = 4 })
-    $cols.Add(@{ H = ('XML の' + "`n" + 'ルート要素'); W = 18; S = $S_TEXT; I = 5 })
-    for ($k = 0; $k -lt $nAx; $k++) {
-        $axName = $script:AccessColNames[$k]
-        $wAx = [int](($axName.Length + [System.Text.Encoding]::UTF8.GetByteCount($axName)) / 2)
-        if ($script:AccessColWidth[$k] -gt $wAx) { $wAx = $script:AccessColWidth[$k] }
-        $wAx = [Math]::Min(60, [Math]::Max(10, $wAx + 3))
-        $cols.Add(@{ H = $axName; W = $wAx; S = $S_WRAP; I = ($axBase + $k) })
+    # <CA_ERRORFLG> は XML 展開設定にかかわらず必ず Excel 表の列に展開する
+    $cols.Add(@{ H = 'CA_ERRORFLG'; W = 15; S = $S_CENTER; HS = $S_HDR_FLAG; I = 10; SI = 11 })
+    if ($script:AccessXmlExpand) {
+        $cols.Add(@{ H = ('XML の' + "`n" + 'ルート要素'); W = 18; S = $S_TEXT; I = 5 })
+        for ($k = 0; $k -lt $nAx; $k++) {
+            $axName = $script:AccessColNames[$k]
+            $wAx = [int](($axName.Length + [System.Text.Encoding]::UTF8.GetByteCount($axName)) / 2)
+            if ($script:AccessColWidth[$k] -gt $wAx) { $wAx = $script:AccessColWidth[$k] }
+            $wAx = [Math]::Min(60, [Math]::Max(10, $wAx + 3))
+            if ($axFlagStyleSlot.ContainsKey($k)) {
+                $cols.Add(@{ H = $axName; W = $wAx; S = $S_CENTER; HS = $S_HDR_FLAG; I = ($axBase + $k); SI = $axFlagStyleSlot[$k] })
+            }
+            else {
+                $cols.Add(@{ H = $axName; W = $wAx; S = $S_WRAP; I = ($axBase + $k) })
+            }
+        }
+        if ($script:AccessHasOver) { $cols.Add(@{ H = ('その他の項目' + "`n" + '(項目名=値)'); W = 50; S = $S_WRAP; I = 9 }) }
     }
-    if ($script:AccessHasOver) { $cols.Add(@{ H = ('その他の項目' + "`n" + '(項目名=値)'); W = 50; S = $S_WRAP; I = 9 }) }
     $cols.Add(@{ H = ('XML 以外の出力内容' + "`n" + '(レベル・スレッドなど)'); W = 40; S = $S_TEXT; I = 6 })
     if ($script:AccessHasNote) { $cols.Add(@{ H = '備考'; W = 50; S = $S_ALERT_B; I = 8 }) }
     # XML 全文は折り返さず 1 行表示 (全文はセル選択で確認)
     $cols.Add(@{ H = ('XML 全文' + "`n" + '※全文はセルを選択して確認'); W = 80; S = $S_TEXT; I = 7 })
-    $noteAlert = $false
+    $noteAlert = ($script:AccessFlagErr -gt 0)
     if ($script:AccessTotal -gt $items.Length) {
-        $note = ('{0} ／ 注意: {1:N0} 行のうち {2:N0} 行のみ出力 (上限 -MaxAccessRows)' -f $scopeNote, $script:AccessTotal, $items.Length)
+        $note = ('{0} ／ 注意: {1:N0} 行のうち {2:N0} 行のみ出力 (上限 -MaxAccessRows) ／ CA_ERRORFLG 異常: {3:N0} 件 ／ 出力形式: {4}' -f $scopeNote, $script:AccessTotal, $items.Length, $script:AccessFlagErr, $accessXmlModeText)
         $noteAlert = $true
     }
     elseif ($accessFiles.Length -eq 0) {
         $note = ('{0} ／ 出力対象のアプリケーションログに、ファイル名に {1} を含むファイルはありませんでした。' -f $scopeNote, $AccessFileWord)
     }
     else {
-        $note = ('{0} ／ ファイル名に {1} を含むアプリケーションログ ({2:N0} ファイル) ／ {3:N0} 行 ／ 出力日時順 ／ 列見出しは XML の要素名 (階層は / 区切り、属性は @属性名)' -f $scopeNote, $AccessFileWord, $accessFiles.Length, $script:AccessTotal)
+        $note = ('{0} ／ ファイル名に {1} を含むアプリケーションログ ({2:N0} ファイル) ／ {3:N0} 行 ／ CA_ERRORFLG 異常: {4:N0} 件 ／ 出力形式: {5}' -f $scopeNote, $AccessFileWord, $accessFiles.Length, $script:AccessTotal, $script:AccessFlagErr, $accessXmlModeText)
     }
     Write-TableSheet -Zip $xlsx -Name $AccessSheetName -Title 'accesslog 一覧 (XML の内容)' -Note $note -NoteIsAlert $noteAlert -Columns $cols.ToArray() -Rows $items
 
@@ -10074,7 +11148,13 @@ Write-Host ('SQL クエリ      : {0:N0} 件 ({1:N0} 種類) ／ パラメータ
 $traceParts = New-Object System.Collections.Generic.List[string]
 for ($i = 0; $i -lt $TraceKeywords.Length; $i++) { $traceParts.Add(('{0} {1:N0} 行' -f $TraceKeywords[$i], $script:TraceCounts[$i])) }
 Write-Host ('tracelog 抽出   : {0:N0} 行 ({1}) ／ 対象 {2:N0} ファイル' -f $script:TraceTotal, ($traceParts.ToArray() -join ' / '), $traceFiles.Length)
-Write-Host ('accesslog 一覧  : {0:N0} 行 (XML の項目 {1:N0} 列) ／ 対象 {2:N0} ファイル' -f $script:AccessTotal, $script:AccessColNames.Count, $accessFiles.Length)
+if ($traceXmlFiles.Length -gt 0) {
+    Write-Host ('tracelog XML    : {0:N0} 行 (ErrorFlag 異常 {1:N0} 件 / 項目 {2:N0} 列 / 形式 {3}) ／ 対象 {4:N0} ファイル' -f $script:TraceXmlTotal, $script:TraceXmlFlagErr, $script:TraceXmlColNames.Count, $TraceXmlMode, $traceXmlFiles.Length)
+}
+Write-Host ('accesslog 一覧  : {0:N0} 行 (CA_ERRORFLG 異常 {1:N0} 件 / XML の項目 {2:N0} 列 / 形式 {3}) ／ 対象 {4:N0} ファイル' -f $script:AccessTotal, $script:AccessFlagErr, $script:AccessColNames.Count, $AccessXmlMode, $accessFiles.Length)
+if ($taskAccessFiles.Length -gt 0) {
+    Write-Host ('MW アクセス集計 : 合計 {0:N0} 件 (JMeter {1:N0} / ヘルスチェック {2:N0} / 通常リクエスト {3:N0}) ／ 対象 {4:N0} ファイル' -f $script:MwAccessTotal, $script:MwAccessCatTotals[0], $script:MwAccessCatTotals[1], $script:MwAccessCatTotals[2], $taskAccessFiles.Length)
+}
 if (($taskAccessFiles.Length + $taskTraceFiles.Length) -gt 0) {
     $taskWarn = @($taskGroups | Where-Object { $_.JudgeLevel -ge 2 }).Length
     $taskNote = @($taskGroups | Where-Object { $_.JudgeLevel -eq 1 }).Length

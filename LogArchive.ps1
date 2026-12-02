@@ -35,6 +35,8 @@ function Get-LogArchiveEntry {
         ZipPath = $path; Name = $leaf; RelPath = $rest; Container = $container; Service = $service
         Task = $task; Kind = $kind; Size = $Entry.Length; Excluded = $excluded
         Gc = ($kind -eq 'MW' -and $leaf.StartsWith('gc.log', [StringComparison]::OrdinalIgnoreCase))
+        TraceXml = ($kind -eq 'AP' -and $leaf.IndexOf('tracelog', [StringComparison]::OrdinalIgnoreCase) -ge 0)
+        AccessXml = ($kind -eq 'AP' -and $leaf.IndexOf('accesslog', [StringComparison]::OrdinalIgnoreCase) -ge 0)
     }
 }
 
@@ -53,10 +55,17 @@ function Get-ZipLogInventory {
             if ($logEntry.Kind -eq 'OT') { continue }
             $c = $logEntry.Container
             $s = $logEntry.Service
-            if (-not $byService.ContainsKey($s)) { $byService[$s] = @{ Name = $s; front = 0; back = 0; gc_front = 0; gc_back = 0 } }
+            if (-not $byService.ContainsKey($s)) {
+                $byService[$s] = @{
+                    Name = $s; front = 0; back = 0; gc_front = 0; gc_back = 0
+                    trace_front = 0; trace_back = 0; access_front = 0; access_back = 0
+                }
+            }
             $byService[$s][$c] += 1
             $perContainer[$c] += 1
             if ($logEntry.Gc) { $byService[$s]['gc_' + $c] += 1 }
+            if ($logEntry.TraceXml) { $byService[$s]['trace_' + $c] += 1 }
+            if ($logEntry.AccessXml) { $byService[$s]['access_' + $c] += 1 }
         }
     }
     finally {
