@@ -963,8 +963,9 @@ continuation NEEDLE
     Assert-Fails { & $analyzer -ZipPath $secZip -OutputPath $report -Section '' } '-Section には'
     Assert-Fails { & $analyzer -ZipPath $secZip -OutputPath $report -Section gc -GcLog:$false } '出力するカテゴリが 1 つも選択されていません'
 
-    # 8) GUI のカテゴリ選択・説明表示・XML 形式連動・Get-RunRequest の動作検証
-    Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+    # 8) GUI のカテゴリ選択・説明表示・XML 形式連動・Get-RunRequest の動作検証 (Windows Forms がある Windows のみ)
+    $canTestGui = ($PSVersionTable.PSEdition -eq 'Desktop') -or $IsWindows
+    if ($canTestGui) { Add-Type -AssemblyName System.Windows.Forms, System.Drawing }
     $guiSrc = [IO.File]::ReadAllText((Join-Path $toolRoot 'Invoke-LogAnalysisGui.ps1'), [Text.Encoding]::UTF8)
     $guiBootIdx = $guiSrc.IndexOf('#region ---------- 起動 ----------')
     $guiDefs = [regex]::Replace($guiSrc.Substring(0, $guiBootIdx), '(?s)^.*?Add-Type -AssemblyName System\.IO\.Compression\.FileSystem', '')
@@ -1014,7 +1015,8 @@ continuation NEEDLE
             }
         }
     }
-    & $guiTestScript $guiDefs $toolRoot $secZip $caseDir
+    if ($canTestGui) { & $guiTestScript $guiDefs $toolRoot $secZip $caseDir }
+    else { Write-Host 'GUI の検証は Windows 以外のため省略しました (Windows Forms がありません)。' }
 
     # 配置スクリプトの構文・PowerShell 5.1 互換性・文字コード (UTF-8 BOM / bat の ASCII+CRLF) を検証する
     $ps7AstTypes = @('TernaryExpressionAst', 'PipelineChainAst')
