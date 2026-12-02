@@ -3,17 +3,17 @@
     ログ調査ツール (Invoke-LogAnalysis.ps1) を画面から実行します。
 
 .DESCRIPTION
-    解析する zip ファイル、出力対象のコンテナと ECS サービス、出力先フォルダーを画面で選んで
+    解析する zip ファイル、出力対象のコンテナと ECS サービス、出力する Excel ブックの内容 (シート構成)、出力先フォルダーを画面で選んで
     Invoke-LogAnalysis.ps1 を実行します。通常は、同じフォルダーの Invoke-LogAnalysis.bat をダブルクリックして起動します。
 
       - zip ファイルの [参照...] は、このスクリプトと同じフォルダーの input フォルダーを開きます。
         input フォルダーに zip ファイルが 1 つだけある場合は、その zip ファイルを選んだ状態で起動します。
       - zip ファイルを選ぶと、zip 内のログ (<front|back>/logs/<ECSサービス>/...) のファイル数を
         コンテナ・ECS サービスごとに表示します。出力対象とするコンテナと ECS サービスはチェックで選びます。
-      - GC ログ (mid 配下の gc.log で始まるファイル) を解析して GC の分析・グラフのシートを出力するかをチェックで選びます
-        (Invoke-LogAnalysis.ps1 の -GcLog。既定はチェックあり)。
-      - アプリケーションログの tracelog (CA Dump!! 等) と accesslog に含まれる XML について、Excel 表に列展開して出力するか、
-        XML 部分を文字列のまま出力するかをそれぞれラジオボタンで選びます (Invoke-LogAnalysis.ps1 の -TraceXmlMode / -AccessXmlMode)。
+      - 「出力する Excel ブックの内容」では、出力するシート群 (機能カテゴリ 7 種類) を説明と対象ファイル数を見ながらチェックで選びます
+        (Invoke-LogAnalysis.ps1 の -Section。既定はすべてチェックあり。未選択のカテゴリは解析処理も省略して処理時間を短縮します)。
+      - tracelog 抽出・XML と accesslog 一覧を選択している場合は、XML を Excel 表に列展開して出力するか、
+        文字列のまま出力するかをそれぞれラジオボタンで選べます (Invoke-LogAnalysis.ps1 の -TraceXmlMode / -AccessXmlMode)。
         いずれを選んでも、tracelog の <ErrorFlag> と accesslog の <CA_ERRORFLG> は専用列に展開・強調表示します。
       - 出力先フォルダーの既定値は、このスクリプトと同じフォルダーの output フォルダーです。
         出力ファイル名は LogReport_<ECSサービス名>_<コンテナ名>_yyyyMMdd_HHmmss.xlsx が自動で付きます。
@@ -58,6 +58,8 @@ $ColorAccent = [System.Drawing.ColorTranslator]::FromHtml('#1A2B4C')
 $ColorAlert = [System.Drawing.ColorTranslator]::FromHtml('#800020')
 $ColorMuted = [System.Drawing.ColorTranslator]::FromHtml('#767676')
 $ColorLine = [System.Drawing.ColorTranslator]::FromHtml('#D0D0D0')
+$ColorCardLine = [System.Drawing.ColorTranslator]::FromHtml('#E6E6E6')
+$ColorSheetLabel = [System.Drawing.ColorTranslator]::FromHtml('#4A5568')
 
 $script:Ui = @{}               # 画面の部品
 $script:State = @{
@@ -74,7 +76,7 @@ $script:State = @{
 #region ---------- zip ファイル内のログの確認 ----------
 
 function Get-TargetFileCount {
-    # 選んだコンテナ × ECS サービスのログのファイル数 (Prefix に 'gc_' を指定すると GC ログのファイル数)
+    # 選んだコンテナ × ECS サービスのログのファイル数 (Prefix で gc_ / trace_ / trace_any_ / access_ / mwaccess_ などを指定)
     param($Inventory, [string[]]$Containers, [string[]]$Services, [string]$Prefix = '')
     $n = 0
     foreach ($svc in $Inventory.Services) {
@@ -82,6 +84,26 @@ function Get-TargetFileCount {
         foreach ($c in $Containers) { $n += $svc[$Prefix + $c] }
     }
     return $n
+}
+
+function Get-SectionFileCount {
+    # 出力カテゴリごとに該当するログのファイル数を返す
+    param($Inventory, [string[]]$Containers, [string[]]$Services, [string]$SectionId)
+    if ($null -eq $Inventory -or $Containers.Length -eq 0 -or $Services.Length -eq 0) { return 0 }
+    if ($SectionId -eq 'core') { return (Get-TargetFileCount $Inventory $Containers $Services) }
+    if ($SectionId -eq 'gc') { return (Get-TargetFileCount $Inventory $Containers $Services 'gc_') }
+    if ($SectionId -eq 'task') {
+        return (Get-TargetFileCount $Inventory $Containers $Services 'trace_any_') + (Get-TargetFileCount $Inventory $Containers $Services 'mwaccess_')
+    }
+    if ($SectionId -eq 'mwaccess') { return (Get-TargetFileCount $Inventory $Containers $Services 'mwaccess_') }
+    if ($SectionId -eq 'sql') {
+        $allN = Get-TargetFileCount $Inventory $Containers $Services
+        $mwN = Get-TargetFileCount $Inventory $Containers $Services 'mwaccess_'
+        return [Math]::Max(0, $allN - $mwN)
+    }
+    if ($SectionId -eq 'trace') { return (Get-TargetFileCount $Inventory $Containers $Services 'trace_any_') }
+    if ($SectionId -eq 'access') { return (Get-TargetFileCount $Inventory $Containers $Services 'access_') }
+    return 0
 }
 
 #endregion
@@ -224,6 +246,42 @@ function Add-GridRow {
     if ($Span) { $Grid.SetColumnSpan($Cells[0], $Grid.ColumnCount) }
 }
 
+function New-XmlModeRow {
+    param([string]$Prefix, [string]$NoteText, [System.Drawing.Font]$SmallFont, [int]$Indent, [int]$Gap)
+    $flow = New-Object System.Windows.Forms.FlowLayoutPanel
+    $script:Ui[$Prefix + 'Panel'] = $flow
+    $flow.Name = $Prefix + 'ModePanel'
+    $flow.AutoSize = $true
+    $flow.WrapContents = $false
+    $flow.Margin = New-Object System.Windows.Forms.Padding($Indent, 1, 0, 1)
+    $cap = New-Label 'XML 形式:' $SmallFont $ColorText
+    $cap.Anchor = [System.Windows.Forms.AnchorStyles]::Left
+    $cap.Margin = New-Object System.Windows.Forms.Padding(0, 2, $Gap, 0)
+    $expand = New-Object System.Windows.Forms.RadioButton
+    $script:Ui[$Prefix + 'Expand'] = $expand
+    $expand.Name = $Prefix + 'ExpandRadio'
+    $expand.Text = 'Excel 表に展開'
+    $expand.Font = $SmallFont
+    $expand.AutoSize = $true
+    $expand.Checked = $true
+    $expand.Margin = New-Object System.Windows.Forms.Padding(0, 0, $Gap, 0)
+    $raw = New-Object System.Windows.Forms.RadioButton
+    $script:Ui[$Prefix + 'Raw'] = $raw
+    $raw.Name = $Prefix + 'RawRadio'
+    $raw.Text = '文字列のまま (高速)'
+    $raw.Font = $SmallFont
+    $raw.AutoSize = $true
+    $raw.Margin = New-Object System.Windows.Forms.Padding(0, 0, $Gap, 0)
+    $note = New-Label $NoteText $SmallFont $ColorMuted
+    $note.Anchor = [System.Windows.Forms.AnchorStyles]::Left
+    $note.Margin = New-Object System.Windows.Forms.Padding(0, 2, 0, 0)
+    $flow.Controls.Add($cap)
+    $flow.Controls.Add($expand)
+    $flow.Controls.Add($raw)
+    $flow.Controls.Add($note)
+    return $flow
+}
+
 function Register-DropTarget {
     # ファイル・フォルダーを画面にドラッグ＆ドロップして選べるようにする (ファイルは zip ファイル、フォルダーは出力先フォルダー)
     param($Control)
@@ -258,14 +316,21 @@ function New-MainForm {
     }
     $ownedFonts.Add($font)
     $em = $font.Height                                   # 寸法の基準 (文字の高さ。画面の拡大率に合わせて大きくなる)
-    $gap = [int][Math]::Ceiling($em * 0.4)
-    $contentWidth = $em * 38
+    $gap = [int][Math]::Ceiling($em * 0.35)
     $buttonWidth = $em * 6
+    $colGap = [int][Math]::Ceiling($em * 1.2)
+    $workArea = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea
+    $maxBodyWidth = [Math]::Max($em * 50, $workArea.Width - $em * 5)
+    $leftWidth = [Math]::Min($em * 28, [int][Math]::Floor(($maxBodyWidth - $colGap) * 0.40))
+    $rightWidth = [Math]::Min($em * 43, $maxBodyWidth - $colGap - $leftWidth)
+    $totalWidth = $leftWidth + $colGap + $rightWidth
     $ui.Em = $em
-    $ui.ButtonHeight = [int][Math]::Ceiling($em * 1.8)
+    $ui.ButtonHeight = [int][Math]::Ceiling($em * 1.75)
     $fontBold = New-Object System.Drawing.Font($font, [System.Drawing.FontStyle]::Bold)
     $ownedFonts.Add($fontBold)
-    $fontTitle = New-Object System.Drawing.Font($font.FontFamily, [single]($font.SizeInPoints * 1.4), [System.Drawing.FontStyle]::Bold, [System.Drawing.GraphicsUnit]::Point)
+    $fontSmall = New-Object System.Drawing.Font($font.FontFamily, [single]([Math]::Max(7.5, $font.SizeInPoints - 0.75)), [System.Drawing.FontStyle]::Regular, [System.Drawing.GraphicsUnit]::Point)
+    $ownedFonts.Add($fontSmall)
+    $fontTitle = New-Object System.Drawing.Font($font.FontFamily, [single]($font.SizeInPoints * 1.35), [System.Drawing.FontStyle]::Bold, [System.Drawing.GraphicsUnit]::Point)
     $ownedFonts.Add($fontTitle)
     $ui.OwnedFonts = $ownedFonts
 
@@ -281,19 +346,27 @@ function New-MainForm {
     $form.AutoScaleMode = [System.Windows.Forms.AutoScaleMode]::None
     $form.AutoSize = $true
     $form.AutoSizeMode = [System.Windows.Forms.AutoSizeMode]::GrowAndShrink
-    $form.Padding = New-Object System.Windows.Forms.Padding($em, $gap, $em, $em)
+    $form.Padding = New-Object System.Windows.Forms.Padding($em, $gap, $em, $gap)
     $ui.Form = $form
 
-    $root = New-Grid @(($contentWidth - $buttonWidth), $buttonWidth) 'RootPanel'
+    $root = New-Grid @($totalWidth) 'RootPanel'
     $root.Dock = [System.Windows.Forms.DockStyle]::Fill
     $form.Controls.Add($root)
 
     # ----- 見出し -----
-    Add-GridRow $root @((New-Label $AppTitle $fontTitle $ColorAccent)) -Span
-    Add-GridRow $root @((New-Label 'zip ファイル内のアプリケーションログ・ミドルウェアログを解析し、エラー・警告などのレポートを Excel (xlsx) に出力します。' $null $ColorMuted $gap $contentWidth)) -Span
+    Add-GridRow $root @((New-Label $AppTitle $fontTitle $ColorAccent))
+    Add-GridRow $root @((New-Label 'zip ファイル内のアプリケーションログ・ミドルウェアログを解析し、選択した内容のレポートを Excel (xlsx) に出力します。' $null $ColorMuted $gap $totalWidth))
+
+    # ----- メイン 2 カラム (左: 入力・対象・出力先 / 右: 出力する Excel ブックの内容) -----
+    $body = New-Grid @($leftWidth, $colGap, $rightWidth) 'BodyPanel'
+    $body.Margin = New-Object System.Windows.Forms.Padding(0, $gap, 0, 0)
+
+    # ===== 左カラム =====
+    $leftCol = New-Grid @(($leftWidth - $buttonWidth), $buttonWidth) 'LeftPanel'
+    $leftCol.Anchor = [System.Windows.Forms.AnchorStyles]'Top, Left, Right'
 
     # ----- 1. 解析する zip ファイル -----
-    Add-GridRow $root @((New-Label '1. 解析する zip ファイル' $fontBold $ColorAccent $em)) -Span
+    Add-GridRow $leftCol @((New-Label '1. 解析する zip ファイル' $fontBold $ColorAccent $gap)) -Span
     $zipBox = New-Object System.Windows.Forms.TextBox
     $ui.ZipBox = $zipBox
     $zipBox.Name = 'ZipPathBox'
@@ -302,24 +375,24 @@ function New-MainForm {
     $zipBrowse = New-Button '参照...' 'ZipBrowseButton' $buttonWidth
     $zipBrowse.Anchor = [System.Windows.Forms.AnchorStyles]'Left, Right'
     $zipBrowse.Margin = New-Object System.Windows.Forms.Padding(0, $gap, 0, 0)
-    Add-GridRow $root @($zipBox, $zipBrowse)
-    $zipInfo = New-Label '' $null $ColorMuted $gap $contentWidth
+    Add-GridRow $leftCol @($zipBox, $zipBrowse)
+    $zipInfo = New-Label '' $fontSmall $ColorMuted $gap $leftWidth
     $ui.ZipInfo = $zipInfo
     $zipInfo.Name = 'ZipInfoLabel'
-    Add-GridRow $root @($zipInfo) -Span
+    Add-GridRow $leftCol @($zipInfo) -Span
 
-    # ----- 2. 出力対象 (コンテナ・ECS サービス) -----
-    Add-GridRow $root @((New-Label '2. 分析して出力する対象' $fontBold $ColorAccent $em)) -Span
+    # ----- 2. 分析するログの対象 (コンテナ・ECS サービス) -----
+    Add-GridRow $leftCol @((New-Label '2. 分析するログの対象 (コンテナ・ECS サービス)' $fontBold $ColorAccent $em)) -Span
     $targets = New-Grid @('Auto', '100%') 'TargetPanel'
     $targets.Dock = [System.Windows.Forms.DockStyle]::Fill
     $targets.Margin = New-Object System.Windows.Forms.Padding(0, $gap, 0, 0)
 
     $contLabel = New-Label 'コンテナ'
     $contLabel.Anchor = [System.Windows.Forms.AnchorStyles]::Left
-    $contLabel.Margin = New-Object System.Windows.Forms.Padding(0, 0, $em, 0)
+    $contLabel.Margin = New-Object System.Windows.Forms.Padding(0, 0, $gap, 0)
     $contFlow = New-Object System.Windows.Forms.FlowLayoutPanel
     $contFlow.AutoSize = $true
-    $contFlow.WrapContents = $false
+    $contFlow.WrapContents = $true
     $contFlow.Margin = New-Object System.Windows.Forms.Padding(0)
     $ui.ContainerChecks = @{}
     foreach ($c in $KnownContainers) {
@@ -330,7 +403,7 @@ function New-MainForm {
         $cb.AutoSize = $true
         $cb.Checked = $true
         $cb.Margin = New-Object System.Windows.Forms.Padding(0, 0, $em, 0)
-        $cb.Add_CheckedChanged({ Update-TargetCount })
+        $cb.Add_CheckedChanged({ if (-not ($script:State.Populating -or $script:State.Loading)) { Update-TargetCount } })
         $contFlow.Controls.Add($cb)
         $ui.ContainerChecks[$c] = $cb
     }
@@ -338,7 +411,7 @@ function New-MainForm {
 
     $svcLabel = New-Label 'ECS サービス' $null $null $gap
     $svcLabel.Anchor = [System.Windows.Forms.AnchorStyles]'Left, Top'
-    $svcLabel.Margin = New-Object System.Windows.Forms.Padding(0, $gap, $em, 0)
+    $svcLabel.Margin = New-Object System.Windows.Forms.Padding(0, $gap, $gap, 0)
     $list = New-Object System.Windows.Forms.ListView
     $ui.ServiceList = $list
     $list.Name = 'ServiceList'
@@ -349,11 +422,11 @@ function New-MainForm {
     $list.HideSelection = $true
     $list.HeaderStyle = [System.Windows.Forms.ColumnHeaderStyle]::Nonclickable
     $list.Dock = [System.Windows.Forms.DockStyle]::Fill
-    $list.Height = $em * 6
+    $list.Height = $em * 10
     $list.Margin = New-Object System.Windows.Forms.Padding(0, $gap, 0, 0)
-    [void]$list.Columns.Add('サービス名', $em * 12)
-    [void]$list.Columns.Add('front', $em * 5, [System.Windows.Forms.HorizontalAlignment]::Right)
-    [void]$list.Columns.Add('back', $em * 5, [System.Windows.Forms.HorizontalAlignment]::Right)
+    [void]$list.Columns.Add('サービス名', $em * 10)
+    [void]$list.Columns.Add('front', $em * 4, [System.Windows.Forms.HorizontalAlignment]::Right)
+    [void]$list.Columns.Add('back', $em * 4, [System.Windows.Forms.HorizontalAlignment]::Right)
     $list.Add_ItemChecked({ if (-not ($script:State.Populating -or $script:State.Loading)) { Update-TargetCount } })
     $list.Add_ClientSizeChanged({ Update-ServiceColumns })
     Add-GridRow $targets @($svcLabel, $list)
@@ -366,109 +439,24 @@ function New-MainForm {
     $checkAll.Margin = New-Object System.Windows.Forms.Padding(0, 0, $gap, 0)
     $checkAll.Add_Click({ Set-AllServiceChecks $true })
     $checkNone = New-Button 'すべて解除' 'CheckNoneButton' ($em * 5)
-    $checkNone.Margin = New-Object System.Windows.Forms.Padding(0, 0, $em, 0)
+    $checkNone.Margin = New-Object System.Windows.Forms.Padding(0, 0, $gap, 0)
     $checkNone.Add_Click({ Set-AllServiceChecks $false })
-    $listNote = New-Label 'front / back の数字は zip ファイル内のログのファイル数' $null $ColorMuted
+    $listNote = New-Label '数字は zip 内のファイル数' $fontSmall $ColorMuted
     $listNote.Anchor = [System.Windows.Forms.AnchorStyles]::Left
     $svcFlow.Controls.Add($checkAll)
     $svcFlow.Controls.Add($checkNone)
     $svcFlow.Controls.Add($listNote)
     Add-GridRow $targets @($null, $svcFlow)
 
-    # GC ログ (mid 配下の gc.log*) を解析して出力するか
-    $gcLabel = New-Label 'GC ログ'
-    $gcLabel.Anchor = [System.Windows.Forms.AnchorStyles]::Left
-    $gcLabel.Margin = New-Object System.Windows.Forms.Padding(0, $gap, $em, 0)
-    $gcCheck = New-Object System.Windows.Forms.CheckBox
-    $ui.GcCheck = $gcCheck
-    $gcCheck.Name = 'GcLogCheck'
-    $gcCheck.Text = 'GC ログ (gc.log*) を解析して、GC の分析・グラフを出力する'
-    $gcCheck.AutoSize = $true
-    $gcCheck.Checked = $true
-    $gcCheck.Margin = New-Object System.Windows.Forms.Padding(0, $gap, 0, 0)
-    $gcCheck.Add_CheckedChanged({ Update-TargetCount })
-    Add-GridRow $targets @($gcLabel, $gcCheck)
-    $gcInfo = New-Label '' $null $ColorMuted 0 ($contentWidth - $em * 6)
-    $ui.GcInfo = $gcInfo
-    $gcInfo.Name = 'GcInfoLabel'
-    $gcInfo.Margin = New-Object System.Windows.Forms.Padding(0, 2, 0, 0)
-    Add-GridRow $targets @($null, $gcInfo)
+    Add-GridRow $leftCol @($targets) -Span
 
-    # tracelog XML の出力形式 (表に展開 / 文字列のまま)
-    $txLabel = New-Label 'tracelog XML'
-    $txLabel.Anchor = [System.Windows.Forms.AnchorStyles]::Left
-    $txLabel.Margin = New-Object System.Windows.Forms.Padding(0, $gap, $em, 0)
-    $txFlow = New-Object System.Windows.Forms.FlowLayoutPanel
-    $txFlow.Name = 'TraceXmlModePanel'
-    $txFlow.AutoSize = $true
-    $txFlow.WrapContents = $false
-    $txFlow.Margin = New-Object System.Windows.Forms.Padding(0, $gap, 0, 0)
-    $txExpand = New-Object System.Windows.Forms.RadioButton
-    $ui.TraceXmlExpand = $txExpand
-    $txExpand.Name = 'TraceXmlExpandRadio'
-    $txExpand.Text = 'Excel 表に展開'
-    $txExpand.AutoSize = $true
-    $txExpand.Checked = $true
-    $txExpand.Margin = New-Object System.Windows.Forms.Padding(0, 0, $em, 0)
-    $txExpand.Add_CheckedChanged({ Update-TargetCount })
-    $txRaw = New-Object System.Windows.Forms.RadioButton
-    $ui.TraceXmlRaw = $txRaw
-    $txRaw.Name = 'TraceXmlRawRadio'
-    $txRaw.Text = '文字列のまま'
-    $txRaw.AutoSize = $true
-    $txRaw.Margin = New-Object System.Windows.Forms.Padding(0)
-    $txRaw.Add_CheckedChanged({ Update-TargetCount })
-    $txFlow.Controls.Add($txExpand)
-    $txFlow.Controls.Add($txRaw)
-    Add-GridRow $targets @($txLabel, $txFlow)
-    $txInfo = New-Label '' $null $ColorMuted 0 ($contentWidth - $em * 7)
-    $ui.TraceXmlInfo = $txInfo
-    $txInfo.Name = 'TraceXmlInfoLabel'
-    $txInfo.Margin = New-Object System.Windows.Forms.Padding(0, 2, 0, 0)
-    Add-GridRow $targets @($null, $txInfo)
-
-    # accesslog XML の出力形式 (表に展開 / 文字列のまま。CA_ERRORFLG は常に列展開)
-    $axLabel = New-Label 'accesslog XML'
-    $axLabel.Anchor = [System.Windows.Forms.AnchorStyles]::Left
-    $axLabel.Margin = New-Object System.Windows.Forms.Padding(0, $gap, $em, 0)
-    $axFlow = New-Object System.Windows.Forms.FlowLayoutPanel
-    $axFlow.Name = 'AccessXmlModePanel'
-    $axFlow.AutoSize = $true
-    $axFlow.WrapContents = $false
-    $axFlow.Margin = New-Object System.Windows.Forms.Padding(0, $gap, 0, 0)
-    $axExpand = New-Object System.Windows.Forms.RadioButton
-    $ui.AccessXmlExpand = $axExpand
-    $axExpand.Name = 'AccessXmlExpandRadio'
-    $axExpand.Text = 'Excel 表に展開'
-    $axExpand.AutoSize = $true
-    $axExpand.Checked = $true
-    $axExpand.Margin = New-Object System.Windows.Forms.Padding(0, 0, $em, 0)
-    $axExpand.Add_CheckedChanged({ Update-TargetCount })
-    $axRaw = New-Object System.Windows.Forms.RadioButton
-    $ui.AccessXmlRaw = $axRaw
-    $axRaw.Name = 'AccessXmlRawRadio'
-    $axRaw.Text = '文字列のまま'
-    $axRaw.AutoSize = $true
-    $axRaw.Margin = New-Object System.Windows.Forms.Padding(0)
-    $axRaw.Add_CheckedChanged({ Update-TargetCount })
-    $axFlow.Controls.Add($axExpand)
-    $axFlow.Controls.Add($axRaw)
-    Add-GridRow $targets @($axLabel, $axFlow)
-    $axInfo = New-Label '' $null $ColorMuted 0 ($contentWidth - $em * 7)
-    $ui.AccessXmlInfo = $axInfo
-    $axInfo.Name = 'AccessXmlInfoLabel'
-    $axInfo.Margin = New-Object System.Windows.Forms.Padding(0, 2, 0, 0)
-    Add-GridRow $targets @($null, $axInfo)
-
-    Add-GridRow $root @($targets) -Span
-
-    $targetInfo = New-Label '' $null $ColorMuted $gap $contentWidth
+    $targetInfo = New-Label '' $null $ColorMuted $gap $leftWidth
     $ui.TargetInfo = $targetInfo
     $targetInfo.Name = 'TargetInfoLabel'
-    Add-GridRow $root @($targetInfo) -Span
+    Add-GridRow $leftCol @($targetInfo) -Span
 
     # ----- 3. 出力先フォルダー -----
-    Add-GridRow $root @((New-Label '3. 出力先フォルダー' $fontBold $ColorAccent $em)) -Span
+    Add-GridRow $leftCol @((New-Label '3. 出力先フォルダー' $fontBold $ColorAccent $em)) -Span
     $outBox = New-Object System.Windows.Forms.TextBox
     $ui.OutBox = $outBox
     $outBox.Name = 'OutputFolderBox'
@@ -477,8 +465,117 @@ function New-MainForm {
     $outBrowse = New-Button '参照...' 'OutputBrowseButton' $buttonWidth
     $outBrowse.Anchor = [System.Windows.Forms.AnchorStyles]'Left, Right'
     $outBrowse.Margin = New-Object System.Windows.Forms.Padding(0, $gap, 0, 0)
-    Add-GridRow $root @($outBox, $outBrowse)
-    Add-GridRow $root @((New-Label 'ファイル名は LogReport_<ECSサービス名>_<コンテナ名>_<実行日時>.xlsx が自動で付きます。' $null $ColorMuted $gap $contentWidth)) -Span
+    Add-GridRow $leftCol @($outBox, $outBrowse)
+    Add-GridRow $leftCol @((New-Label 'ファイル名は LogReport_<ECSサービス名>_<コンテナ名>_<実行日時>.xlsx が自動で付きます。' $fontSmall $ColorMuted $gap $leftWidth)) -Span
+
+    # ===== 右カラム: 4. 出力する Excel ブックの内容 (シート構成の選択) =====
+    $rightCol = New-Grid @($rightWidth) 'RightPanel'
+    $rightCol.Anchor = [System.Windows.Forms.AnchorStyles]'Top, Left, Right'
+
+    Add-GridRow $rightCol @((New-Label '4. 出力する Excel ブックの内容 (シート構成の選択)' $fontBold $ColorAccent $gap))
+
+    $secActionFlow = New-Object System.Windows.Forms.FlowLayoutPanel
+    $secActionFlow.AutoSize = $true
+    $secActionFlow.WrapContents = $false
+    $secActionFlow.Margin = New-Object System.Windows.Forms.Padding(0, $gap, 0, 0)
+    $secAllBtn = New-Button 'すべて選択' 'CheckAllSectionsButton' ($em * 5)
+    $secAllBtn.Margin = New-Object System.Windows.Forms.Padding(0, 0, $gap, 0)
+    $secAllBtn.Add_Click({ Set-AllSectionChecks $true })
+    $secNoneBtn = New-Button 'すべて解除' 'CheckNoneSectionsButton' ($em * 5)
+    $secNoneBtn.Margin = New-Object System.Windows.Forms.Padding(0, 0, $em, 0)
+    $secNoneBtn.Add_Click({ Set-AllSectionChecks $false })
+    $secSummary = New-Label '' $fontBold $ColorAccent
+    $ui.SectionSummary = $secSummary
+    $secSummary.Name = 'SectionSummaryLabel'
+    $secSummary.Anchor = [System.Windows.Forms.AnchorStyles]::Left
+    $secActionFlow.Controls.Add($secAllBtn)
+    $secActionFlow.Controls.Add($secNoneBtn)
+    $secActionFlow.Controls.Add($secSummary)
+    Add-GridRow $rightCol @($secActionFlow)
+
+    Add-GridRow $rightCol @((New-Label 'チェックした項目のシートを 1 つの Excel ブックに出力します。未選択の項目は解析も省略され、処理時間を短縮できます。' $fontSmall $ColorMuted 3 $rightWidth))
+
+    $secScroll = New-Object System.Windows.Forms.Panel
+    $ui.SectionScroll = $secScroll
+    $secScroll.Name = 'SectionScrollPanel'
+    $secScroll.BorderStyle = [System.Windows.Forms.BorderStyle]::FixedSingle
+    $secScroll.BackColor = [System.Drawing.Color]::White
+    $secScroll.AutoScroll = $true
+    $secScroll.Width = $rightWidth
+    $secScroll.Margin = New-Object System.Windows.Forms.Padding(0, $gap, 0, 0)
+
+    $cardWidth = $rightWidth - [System.Windows.Forms.SystemInformation]::VerticalScrollBarWidth - 18
+    $indent = [int][Math]::Ceiling($em * 1.25)
+    $descWidth = $cardWidth - $indent - 6
+    $secList = New-Grid @($cardWidth) 'SectionListPanel'
+    $secList.Padding = New-Object System.Windows.Forms.Padding(6, 2, 4, 3)
+
+    $ui.SectionChecks = @{}
+    $ui.SectionCounts = @{}
+    $secIdx = 0
+    foreach ($sec in $OutputSections) {
+        if ($secIdx -gt 0) {
+            $sep = New-Object System.Windows.Forms.Label
+            $sep.AutoSize = $false
+            $sep.Height = 1
+            $sep.BackColor = $ColorCardLine
+            $sep.Dock = [System.Windows.Forms.DockStyle]::Fill
+            $sep.Margin = New-Object System.Windows.Forms.Padding(2, 2, 2, 2)
+            Add-GridRow $secList @($sep)
+        }
+        $secIdx++
+
+        $hdr = New-Grid @('100%', 'Auto') ('SectionHeader_' + $sec.Id)
+        $hdr.Dock = [System.Windows.Forms.DockStyle]::Fill
+        $hdr.Margin = New-Object System.Windows.Forms.Padding(0)
+
+        $cb = New-Object System.Windows.Forms.CheckBox
+        $cb.Name = 'Section_' + $sec.Id
+        $cb.Text = $sec.Label
+        $cb.Font = $fontBold
+        $cb.ForeColor = $ColorAccent
+        $cb.Tag = $sec.Id
+        $cb.AutoSize = $true
+        $cb.Checked = [bool]$sec.DefaultGui
+        $cb.Margin = New-Object System.Windows.Forms.Padding(0)
+        $cb.Add_CheckedChanged({ if (-not ($script:State.Populating -or $script:State.Loading)) { Update-TargetCount } })
+        $ui.SectionChecks[$sec.Id] = $cb
+
+        $cntLbl = New-Label '' $fontSmall $ColorMuted
+        $cntLbl.Name = 'SectionCount_' + $sec.Id
+        $cntLbl.Anchor = [System.Windows.Forms.AnchorStyles]::Right
+        $cntLbl.Margin = New-Object System.Windows.Forms.Padding($gap, 2, 2, 0)
+        $ui.SectionCounts[$sec.Id] = $cntLbl
+
+        Add-GridRow $hdr @($cb, $cntLbl)
+        Add-GridRow $secList @($hdr)
+
+        $sheetsLbl = New-Label ('出力シート: ' + $sec.Sheets) $fontSmall $ColorSheetLabel 0 $descWidth
+        $sheetsLbl.Name = 'SectionSheets_' + $sec.Id
+        $sheetsLbl.Margin = New-Object System.Windows.Forms.Padding($indent, 0, 0, 0)
+        Add-GridRow $secList @($sheetsLbl)
+
+        $descLbl = New-Label $sec.Description $fontSmall $ColorMuted 0 $descWidth
+        $descLbl.Name = 'SectionDesc_' + $sec.Id
+        $descLbl.Margin = New-Object System.Windows.Forms.Padding($indent, 1, 0, 0)
+        Add-GridRow $secList @($descLbl)
+
+        if ($sec.Id -eq 'trace') {
+            Add-GridRow $secList @((New-XmlModeRow 'TraceXml' '※<ErrorFlag> は常に専用列に強調' $fontSmall $indent $gap))
+        }
+        elseif ($sec.Id -eq 'access') {
+            Add-GridRow $secList @((New-XmlModeRow 'AccessXml' '※<CA_ERRORFLG> は常に列展開' $fontSmall $indent $gap))
+        }
+    }
+
+    $secScroll.Controls.Add($secList)
+    $prefH = $secList.GetPreferredSize((New-Object System.Drawing.Size($cardWidth, 0))).Height + 8
+    $maxPanelH = [Math]::Max($em * 14, $workArea.Height - $em * 17)
+    $secScroll.Height = [Math]::Min($prefH, $maxPanelH)
+    Add-GridRow $rightCol @($secScroll)
+
+    Add-GridRow $body @($leftCol, $null, $rightCol)
+    Add-GridRow $root @($body)
 
     # ----- 実行結果・ボタン -----
     $line = New-Object System.Windows.Forms.Label
@@ -486,16 +583,16 @@ function New-MainForm {
     $line.Height = 1
     $line.BackColor = $ColorLine
     $line.Dock = [System.Windows.Forms.DockStyle]::Fill
-    $line.Margin = New-Object System.Windows.Forms.Padding(0, $em, 0, $gap)
-    Add-GridRow $root @($line) -Span
-    $status = New-Label '' $null $ColorMuted 0 $contentWidth
+    $line.Margin = New-Object System.Windows.Forms.Padding(0, $gap, 0, $gap)
+    Add-GridRow $root @($line)
+    $status = New-Label '' $null $ColorMuted 0 $totalWidth
     $ui.Status = $status
     $status.Name = 'StatusLabel'
-    Add-GridRow $root @($status) -Span
+    Add-GridRow $root @($status)
 
     $buttons = New-Grid @('Auto', 'Auto', '100%', 'Auto', 'Auto') 'ButtonPanel'
     $buttons.Dock = [System.Windows.Forms.DockStyle]::Fill
-    $buttons.Margin = New-Object System.Windows.Forms.Padding(0, $em, 0, 0)
+    $buttons.Margin = New-Object System.Windows.Forms.Padding(0, $gap, 0, 0)
     $openReport = New-Button 'レポートを開く' 'OpenReportButton' $buttonWidth
     $ui.OpenReportButton = $openReport
     $openReport.Margin = New-Object System.Windows.Forms.Padding(0, 0, $gap, 0)
@@ -511,7 +608,7 @@ function New-MainForm {
     $close.Margin = New-Object System.Windows.Forms.Padding(0)
     $close.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
     Add-GridRow $buttons @($openReport, $openFolder, $null, $run, $close)
-    Add-GridRow $root @($buttons) -Span
+    Add-GridRow $root @($buttons)
     $form.CancelButton = $close
 
     # ----- 初期値・イベント -----
@@ -643,6 +740,20 @@ function Set-AllServiceChecks {
     Update-TargetCount
 }
 
+function Set-AllSectionChecks {
+    param([bool]$Checked)
+    $script:State.Populating = $true
+    try {
+        foreach ($sec in $OutputSections) {
+            $script:Ui.SectionChecks[$sec.Id].Checked = $Checked
+        }
+    }
+    finally {
+        $script:State.Populating = $false
+    }
+    Update-TargetCount
+}
+
 function Get-CheckedContainers {
     foreach ($c in $KnownContainers) {
         if ($script:Ui.ContainerChecks[$c].Checked) { $c }
@@ -655,12 +766,19 @@ function Get-CheckedServices {
     }
 }
 
+function Get-CheckedSections {
+    foreach ($sec in $OutputSections) {
+        if ($script:Ui.SectionChecks[$sec.Id].Checked) { $sec.Id }
+    }
+}
+
 function Update-TargetCount {
-    # 選んだ出力対象に該当するログのファイル数を表示する
+    # 選んだ出力対象・出力カテゴリに該当するログのファイル数と状態を更新する
     $ui = $script:Ui
     $inv = $script:State.Inventory
     $conts = @(Get-CheckedContainers)
     $svcs = @(Get-CheckedServices)
+    $secs = @(Get-CheckedSections)
     $color = $ColorAlert
     if ($conts.Length -eq 0) {
         $text = 'コンテナを 1 つ以上選んでください。'
@@ -686,44 +804,53 @@ function Update-TargetCount {
     $ui.TargetInfo.Text = $text
     $ui.TargetInfo.ForeColor = $color
 
-    # GC ログ: 選んだ出力対象の gc.log* のファイル数
-    $gcText = ''
-    if ($null -eq $inv) {
-        $gcText = '対象の gc.log* のファイル数は、zip ファイルを選ぶと表示します。'
+    # 出力カテゴリごとのチェック状態・対象ファイル数・連動コントロールを更新する
+    if ($secs.Length -eq 0) {
+        $ui.SectionSummary.Text = '出力する内容を 1 つ以上選んでください。'
+        $ui.SectionSummary.ForeColor = $ColorAlert
     }
-    elseif ($conts.Length -gt 0 -and $svcs.Length -gt 0) {
-        $gn = Get-TargetFileCount $inv $conts $svcs 'gc_'
-        if ($gn -eq 0) { $gcText = '選んだ出力対象に gc.log* のファイルはありません (GC のシートは出力されません)。' }
-        elseif ($ui.GcCheck.Checked) { $gcText = ('対象の gc.log*: {0:N0} ファイル (GC分析・GC所見・GCグラフ など 7 シートを追加。ファイルが多いと解析に時間がかかります)' -f $gn) }
-        else { $gcText = ('対象の gc.log*: {0:N0} ファイル (チェックすると GC の分析・グラフを出力します)' -f $gn) }
+    else {
+        $ui.SectionSummary.Text = ('選択中: {0} / {1} カテゴリ' -f $secs.Length, $OutputSections.Length)
+        $ui.SectionSummary.ForeColor = $ColorAccent
     }
-    $ui.GcInfo.Text = $gcText
+    $ui.TraceXmlPanel.Enabled = [bool]$ui.SectionChecks['trace'].Checked
+    $ui.AccessXmlPanel.Enabled = [bool]$ui.SectionChecks['access'].Checked
 
-    # tracelog XML: 選んだ出力対象の AP tracelog ファイル数と設定の説明
-    $txText = ''
-    if ($null -eq $inv) {
-        $txText = '対象の tracelog 数は zip 選択後に表示 (<ErrorFlag> は常に専用列に強調表示)。'
+    foreach ($sec in $OutputSections) {
+        $cb = $ui.SectionChecks[$sec.Id]
+        $cntLbl = $ui.SectionCounts[$sec.Id]
+        if ($cb.Checked) { $cb.ForeColor = $ColorAccent } else { $cb.ForeColor = $ColorMuted }
+        if ($null -eq $inv) {
+            $cntLbl.Text = 'zip 選択後に件数表示'
+            $cntLbl.ForeColor = $ColorMuted
+        }
+        elseif ($conts.Length -eq 0 -or $svcs.Length -eq 0) {
+            $cntLbl.Text = '-'
+            $cntLbl.ForeColor = $ColorMuted
+        }
+        else {
+            $cn = Get-SectionFileCount $inv $conts $svcs $sec.Id
+            if ($cn -eq 0) {
+                $cntLbl.Text = '対象ファイルなし'
+                $cntLbl.ForeColor = $ColorMuted
+            }
+            elseif ($sec.Id -eq 'task') {
+                $tn = Get-TargetFileCount $inv $conts $svcs 'trace_any_'
+                $mn = Get-TargetFileCount $inv $conts $svcs 'mwaccess_'
+                $cntLbl.Text = ('対象: {0:N0} ファイル (trace {1:N0} / access_log {2:N0})' -f $cn, $tn, $mn)
+                if ($cb.Checked) { $cntLbl.ForeColor = $ColorAccent } else { $cntLbl.ForeColor = $ColorMuted }
+            }
+            elseif ($sec.Id -eq 'trace') {
+                $txn = Get-TargetFileCount $inv $conts $svcs 'trace_'
+                $cntLbl.Text = ('対象: {0:N0} ファイル (XML 対象 {1:N0})' -f $cn, $txn)
+                if ($cb.Checked) { $cntLbl.ForeColor = $ColorAccent } else { $cntLbl.ForeColor = $ColorMuted }
+            }
+            else {
+                $cntLbl.Text = ('対象: {0:N0} ファイル' -f $cn)
+                if ($cb.Checked) { $cntLbl.ForeColor = $ColorAccent } else { $cntLbl.ForeColor = $ColorMuted }
+            }
+        }
     }
-    elseif ($conts.Length -gt 0 -and $svcs.Length -gt 0) {
-        $tn = Get-TargetFileCount $inv $conts $svcs 'trace_'
-        if ($tn -eq 0) { $txText = '対象の tracelog ファイルはありません。' }
-        elseif ($ui.TraceXmlExpand.Checked) { $txText = ('対象: {0:N0} ファイル (列展開 + <ErrorFlag> 強調。時間短縮時は「文字列のまま」)' -f $tn) }
-        else { $txText = ('対象: {0:N0} ファイル (XML は文字列のまま。<ErrorFlag> のみ専用列に強調表示)' -f $tn) }
-    }
-    $ui.TraceXmlInfo.Text = $txText
-
-    # accesslog XML: 選んだ出力対象の AP accesslog ファイル数と設定の説明
-    $axText = ''
-    if ($null -eq $inv) {
-        $axText = '対象の accesslog 数は zip 選択後に表示 (<CA_ERRORFLG> は常に列展開)。'
-    }
-    elseif ($conts.Length -gt 0 -and $svcs.Length -gt 0) {
-        $an = Get-TargetFileCount $inv $conts $svcs 'access_'
-        if ($an -eq 0) { $axText = '対象の accesslog ファイルはありません。' }
-        elseif ($ui.AccessXmlExpand.Checked) { $axText = ('対象: {0:N0} ファイル (全項目を列展開。<CA_ERRORFLG> 専用列。時間短縮時は「文字列のまま」)' -f $an) }
-        else { $axText = ('対象: {0:N0} ファイル (<CA_ERRORFLG> のみ列展開し、他は文字列のまま出力)' -f $an) }
-    }
-    $ui.AccessXmlInfo.Text = $axText
 }
 
 function Update-StatusArea {
@@ -867,12 +994,23 @@ function Get-RunRequest {
     # ----- 出力対象 -----
     $conts = @(Get-CheckedContainers)
     $svcs = @(Get-CheckedServices)
+    $secs = @(Get-CheckedSections)
     if ($conts.Length -eq 0) { Show-Message 'コンテナを 1 つ以上選んでください。'; return $null }
     if ($svcs.Length -eq 0) { Show-Message 'ECS サービスを 1 つ以上選んでください。'; return $null }
+    if ($secs.Length -eq 0) { Show-Message '出力する Excel ブックの内容を 1 つ以上選んでください。'; return $null }
     $count = Get-TargetFileCount $inv $conts $svcs
     if ($count -eq 0) {
         Show-Message "選んだコンテナと ECS サービスの組み合わせに該当するログがありません。`nECS サービスの一覧の front / back のファイル数を確認してください。"
         return $null
+    }
+    $selectedHasFiles = $false
+    foreach ($sid in $secs) {
+        if ((Get-SectionFileCount $inv $conts $svcs $sid) -gt 0) { $selectedHasFiles = $true; break }
+    }
+    if (-not $selectedHasFiles) {
+        if (-not (Confirm-Message "選択した出力内容に該当するログファイルがありません (空のシートが出力されます)。`nこのまま実行しますか？" ([System.Windows.Forms.MessageBoxIcon]::Warning))) {
+            return $null
+        }
     }
 
     # ----- 出力先フォルダー (ない場合は作成する) -----
@@ -913,11 +1051,16 @@ function Get-RunRequest {
         $svcParam = @('all')
         $svcText = 'すべて (' + $svcText + ')'
     }
-    # GC ログを解析して出力するか
-    $gcLog = [bool]$ui.GcCheck.Checked
-    $gcCount = Get-TargetFileCount $inv $conts $svcs 'gc_'
-    $gcText = '出力しない'
-    if ($gcLog) { $gcText = ('出力する (gc.log* {0:N0} ファイル)' -f $gcCount) }
+    # 出力する Excel ブックの内容 (シート構成のカテゴリ)
+    $secParam = $secs
+    $secLabels = @($secs | ForEach-Object { $SectionById[$_].Label })
+    $secText = $secLabels -join ', '
+    if ($secs.Length -eq $OutputSections.Length) {
+        $secParam = @('all')
+        $secText = ('すべて ({0} カテゴリ)' -f $OutputSections.Length)
+    }
+    $traceSelected = ($secs -contains 'trace')
+    $accessSelected = ($secs -contains 'access')
     # tracelog / accesslog の XML 出力形式
     $traceXmlMode = 'Raw'
     $traceXmlText = '文字列のまま出力 (<ErrorFlag> のみ専用列に強調表示)'
@@ -934,7 +1077,8 @@ function Get-RunRequest {
     return [pscustomobject]@{
         ZipPath = $zip; Containers = $contParam; Services = $svcParam; OutputDir = $out
         ContainerText = $contText; ServiceText = $svcText; FileCount = $count
-        GcLog = $gcLog; GcText = $gcText
+        Sections = $secParam; SectionText = $secText
+        TraceSelected = $traceSelected; AccessSelected = $accessSelected
         TraceXmlMode = $traceXmlMode; TraceXmlText = $traceXmlText
         AccessXmlMode = $accessXmlMode; AccessXmlText = $accessXmlText
     }
@@ -993,23 +1137,23 @@ function Invoke-AnalysisRun {
     Write-Host ('  zip ファイル     : {0}' -f $Request.ZipPath)
     Write-Host ('  コンテナ         : {0}' -f $Request.ContainerText)
     Write-Host ('  ECS サービス     : {0}' -f $Request.ServiceText)
-    Write-Host ('  GC ログ          : {0}' -f $Request.GcText)
-    Write-Host ('  tracelog XML     : {0}' -f $Request.TraceXmlText)
-    Write-Host ('  accesslog XML    : {0}' -f $Request.AccessXmlText)
+    Write-Host ('  出力内容         : {0}' -f $Request.SectionText)
+    if ($Request.TraceSelected) { Write-Host ('  tracelog XML     : {0}' -f $Request.TraceXmlText) }
+    if ($Request.AccessSelected) { Write-Host ('  accesslog XML    : {0}' -f $Request.AccessXmlText) }
     Write-Host ('  出力先フォルダー : {0}' -f $Request.OutputDir)
     Write-Host $line -ForegroundColor DarkCyan
     Set-ConsoleTitle ('{0} - 解析中: {1}' -f $AppTitle, [System.IO.Path]::GetFileName($Request.ZipPath))
 
     $params = @{
-        ZipPath       = $Request.ZipPath
-        Container     = $Request.Containers
-        Service       = $Request.Services
-        OutputPath    = $Request.OutputDir
-        GcLog         = [bool]$Request.GcLog
-        TraceXmlMode  = $Request.TraceXmlMode
-        AccessXmlMode = $Request.AccessXmlMode
-        PassThru      = $true
+        ZipPath    = $Request.ZipPath
+        Container  = $Request.Containers
+        Service    = $Request.Services
+        Section    = $Request.Sections
+        OutputPath = $Request.OutputDir
+        PassThru   = $true
     }
+    if ($Request.TraceSelected) { $params['TraceXmlMode'] = $Request.TraceXmlMode }
+    if ($Request.AccessSelected) { $params['AccessXmlMode'] = $Request.AccessXmlMode }
     $result = [pscustomobject]@{ Success = $false; Report = $null; Elapsed = [TimeSpan]::Zero; WarningCount = 0; Message = '' }
     $runWarnings = $null
     $watch = [System.Diagnostics.Stopwatch]::StartNew()

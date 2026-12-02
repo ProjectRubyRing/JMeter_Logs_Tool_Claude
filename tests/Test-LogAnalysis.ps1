@@ -139,6 +139,62 @@ function Assert-Equal($Expected, $Actual, [string]$Label) {
     if ($Expected -cne $Actual) { throw "$Label (期待値 [$Expected], 実際 [$Actual])" }
 }
 
+function Test-WorkbookStructure([string]$Path) {
+    # OOXML ブックの構造整合性 (シート数 >= 1、tabSelected="1" がちょうど 1 枚、空の definedNames なし、描画・グラフ参照の整合) を検証する
+    $zip = [IO.Compression.ZipFile]::OpenRead($Path)
+    try {
+        $entryNames = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        $parts = @{}
+        foreach ($entry in $zip.Entries) {
+            [void]$entryNames.Add($entry.FullName)
+            $stream = $entry.Open()
+            try {
+                $xml = [xml]::new()
+                $xml.Load($stream)
+                $parts[$entry.FullName] = $xml
+            }
+            finally { $stream.Dispose() }
+        }
+        $wb = $parts['xl/workbook.xml'].workbook
+        $sheetNodes = @($wb.sheets.sheet)
+        Assert-Equal $true ($sheetNodes.Count -ge 1) 'ブックのシート数が 1 以上'
+        $selectedCount = 0
+        foreach ($sn in $sheetNodes) {
+            $id = $sn.GetAttribute('sheetId')
+            $wsPath = "xl/worksheets/sheet$id.xml"
+            Assert-Equal $true $parts.ContainsKey($wsPath) "ワークシート存在 ($wsPath)"
+            $sv = $parts[$wsPath].worksheet.sheetViews.sheetView
+            if ($null -ne $sv -and $sv.GetAttribute('tabSelected') -eq '1') { $selectedCount++ }
+        }
+        Assert-Equal 1 $selectedCount 'tabSelected="1" のシートがちょうど 1 枚'
+        if ($null -ne $wb.SelectSingleNode('*[local-name()="definedNames"]')) {
+            $dnCount = @($wb.SelectNodes('*[local-name()="definedNames"]/*[local-name()="definedName"]')).Count
+            Assert-Equal $true ($dnCount -ge 1) 'definedNames 要素が空でない'
+        }
+        $ctParts = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        foreach ($ov in @($parts['[Content_Types].xml'].Types.Override)) {
+            [void]$ctParts.Add($ov.GetAttribute('PartName').TrimStart('/'))
+        }
+        foreach ($k in $parts.Keys) {
+            if ($k -match '^xl/worksheets/_rels/sheet(\d+)\.xml\.rels$') {
+                foreach ($rel in @($parts[$k].Relationships.Relationship)) {
+                    $target = 'xl/' + $rel.GetAttribute('Target').TrimStart('./')
+                    Assert-Equal $true $entryNames.Contains($target) "シート描画ターゲット存在 ($target)"
+                    Assert-Equal $true $ctParts.Contains($target) "Content_Types に描画登録 ($target)"
+                }
+            }
+            elseif ($k -match '^xl/drawings/_rels/drawing(\d+)\.xml\.rels$') {
+                foreach ($rel in @($parts[$k].Relationships.Relationship)) {
+                    $target = 'xl/' + $rel.GetAttribute('Target').TrimStart('./')
+                    Assert-Equal $true $entryNames.Contains($target) "グラフターゲット存在 ($target)"
+                    Assert-Equal $true $ctParts.Contains($target) "Content_Types にグラフ登録 ($target)"
+                }
+            }
+        }
+    }
+    finally { $zip.Dispose() }
+}
+
 $tempRoot = [IO.Path]::GetTempPath()
 $caseDir = Join-Path $tempRoot ('LogAnalysis-Test-' + [guid]::NewGuid().ToString('N'))
 [void][IO.Directory]::CreateDirectory($caseDir)
@@ -740,6 +796,215 @@ continuation NEEDLE
     $expSummaryText = $expSheets['サマリー'].InnerText
     Assert-Equal $true ($expSummaryText.Contains('<ErrorFlag>') -and $expSummaryText.Contains('<CA_ERRORFLG>')) 'サマリー総合評価に ErrorFlag / CA_ERRORFLG 異常を表示'
     Assert-Equal $true ($expSummaryText.Contains('ミドルウェア access_log リクエスト区分別件数')) 'サマリーに MW アクセス区分別サマリーを表示'
+
+    # ------------------------------------------------------------------
+    # 出力カテゴリ選択 (-Section) および GUI 選択・説明表示の検証
+    # ------------------------------------------------------------------
+    Assert-Equal 7 $OutputSections.Length '出力カテゴリ定義は 7 種類'
+    foreach ($sec in $OutputSections) {
+        Assert-Equal $true ($sec.Label.Length -gt 0 -and $sec.Sheets.Length -gt 0 -and $sec.Description.Length -gt 0) "カテゴリ $($sec.Id) に名称・シート・説明がある"
+    }
+    Assert-Equal 1 $esysInv.trace_any_front 'GUI インベントリ: tracelog 全体ファイル数'
+    Assert-Equal 2 $esysInv.mwaccess_front 'GUI インベントリ: MW access_log ファイル数'
+
+    $secZip = Join-Path $caseDir 'sections.zip'
+    $secWork = Join-Path $caseDir 'sec-work'
+    New-LogZip $secZip ([ordered]@{
+        'front/logs/esys/app.log' = @'
+2026-12-02 10:00:00,100 ERROR [app] (t) app boom
+2026-12-02 10:00:01,100 INFO [app] (t) SQL: select id from users where id = ?, 42
+'@
+        'front/logs/esys/tracelog-10.3.193.122' = @'
+2026-12-02 10:00:02,000 INFO [http-1] c.e.ApiAuthInterceptor - RequestHeaders: {host=esys}
+2026-12-02 10:00:02,500 INFO [http-1] c.e.Other - non-request line
+2026-12-02 10:00:03,000,No MainBean,,c.e.I,CA Dump!!,<CA><InfraHeader><ErrorFlag>1</ErrorFlag></InfraHeader></CA>
+'@
+        'front/logs/esys/accesslog-10.3.193.122' = '2026-12-02 10:00:04.000,<log><USER>u01</USER><CA_ERRORFLG>1</CA_ERRORFLG><status>500</status></log>'
+        "front/logs/esys/mid/$taskId1/server.log" = '2026-12-02 10:00:05,000 ERROR [stderr] (t) java.lang.RuntimeException: mw boom'
+        "front/logs/esys/mid/$taskId1/gc.log" = @'
+[2026-12-02T10:00:00.000+0900][0.000s][info][gc] Using G1
+[2026-12-02T10:00:06.000+0900][6.000s][info][gc] GC(0) Pause Young (Normal) (G1 Evacuation Pause) 50M->20M(100M) 8.0ms
+'@
+        "front/logs/esys/mid/$taskId1/access_log.log" = @'
+10.16.100.183 - - [02/Dec/2026:10:00:07 +0900] "POST /api HTTP/1.1" 200 100 "-" "Apache-HttpClient/4.5.14 (Java/21.0.4)"
+10.19.128.123 - - [02/Dec/2026:10:00:08 +0900] "GET /healthcheck HTTP/1.1" 200 10 "-" "ELB-HealthChecker/2.0"
+'@
+    })
+
+    # 1) core のみ: エラー・警告・グラフ・対象ファイルのみ出力、未選択カテゴリは解析省略・サマリーに明示
+    [void](& $analyzer -ZipPath $secZip -OutputPath $report -WorkPath $secWork -Section core -KeepWork)
+    Test-WorkbookStructure $report
+    $sCore = Read-Report $report
+    Assert-Equal $true ($sCore.ContainsKey('サマリー') -and $sCore.ContainsKey('グラフ') -and $sCore.ContainsKey('AP_エラー一覧') -and $sCore.ContainsKey('対象ファイル')) 'core のみ: 基本シートを出力'
+    foreach ($absent in 'GC分析', 'タスク負荷分散', 'MWアクセス集計', 'SQL一覧', 'SQL集計', 'tracelog抽出', 'tracelog_XML一覧', 'accesslog一覧') {
+        Assert-Equal $false $sCore.ContainsKey($absent) "core のみ: 未選択シート ($absent) を出力しない"
+    }
+    Assert-Equal '-' ($sCore['サマリー'].row | Where-Object { $_.FirstChild.InnerText -eq '合計' }).c[6].InnerText 'core のみ: SQL 未選択時は合計欄を - 表示'
+    Assert-Equal $true $sCore['サマリー'].InnerText.Contains('出力対象外') 'core のみ: サマリーに未選択カテゴリの旨を表示'
+    $coreFileRows = Get-TableRows $sCore['対象ファイル']
+    $mwAccFileRow = @($coreFileRows | Where-Object { $_['zip 内のパス'] -like '*access_log.log' })[0]
+    Assert-Equal 'スキップ' $mwAccFileRow['処理区分'] 'core のみ: MW access_log は読み込みスキップ'
+
+    # 同一 -Section でチェックポイントを再利用し、-Section 変更時は自動再解析されること
+    $secCkpts = @(Get-ChildItem -LiteralPath $secWork -Filter '*.ckpt' | Where-Object { $_.Name -match '^[0-9]' })
+    $secStamp = $secCkpts[0].LastWriteTimeUtc
+    [void](& $analyzer -ZipPath $secZip -OutputPath $report -WorkPath $secWork -Section core -KeepWork)
+    Assert-Equal $secStamp ([IO.File]::GetLastWriteTimeUtc($secCkpts[0].FullName)) '同一 -Section でチェックポイント再利用'
+    [void](& $analyzer -ZipPath $secZip -OutputPath $report -WorkPath $secWork -Section core, sql)
+    Test-WorkbookStructure $report
+    $sCoreSql = Read-Report $report
+    Assert-Equal $true ($sCoreSql.ContainsKey('SQL一覧') -and $sCoreSql.ContainsKey('SQL集計')) '-Section 変更で SQL シートを出力'
+    Assert-Equal '置換済' (Get-TableRow $sCoreSql['SQL一覧'])['パラメーター(?) の置換'] '-Section 変更で再解析された SQL が反映'
+
+    # 2) gc のみ (単独でも有効な OOXML・GCグラフ描画あり・tabSelected=1)
+    [void](& $analyzer -ZipPath $secZip -OutputPath $report -Section gc)
+    Test-WorkbookStructure $report
+    $sGc = Read-Report $report
+    Assert-Equal $false $sGc.ContainsKey('サマリー') 'gc のみ: サマリーなし'
+    foreach ($gn in 'GC分析', 'GC所見', 'GCグラフ', 'GC時系列', 'GC一覧', 'GC原因別', 'GC解説') {
+        Assert-Equal $true $sGc.ContainsKey($gn) "gc のみ: $gn を出力"
+    }
+    Assert-Equal '1' (Get-TableRow $sGc['GC分析'])['GC 回数(停止)'] 'gc のみ: GC 回数を集計'
+
+    # 3) task のみ (trace / mwaccess なしでも tracelog の RequestHeaders 行と access_log を正しく計数)
+    [void](& $analyzer -ZipPath $secZip -OutputPath $report -Section task)
+    Test-WorkbookStructure $report
+    $sTask = Read-Report $report
+    Assert-Equal $false ($sTask.ContainsKey('サマリー') -or $sTask.ContainsKey('tracelog抽出') -or $sTask.ContainsKey('MWアクセス集計')) 'task のみ: 他カテゴリなし'
+    foreach ($tn in 'タスク負荷分散', 'タスク負荷グラフ', 'タスク負荷時間帯', 'ECS突合せ', 'タスク負荷データ') {
+        Assert-Equal $true $sTask.ContainsKey($tn) "task のみ: $tn を出力"
+    }
+    $taskRows = @((Get-SheetRows $sTask['タスク負荷分散']).ToArray())
+    $trTaskRow = @($taskRows | Where-Object { $_['D'] -eq 'esys' -and $_['E'] -like 'tracelog*' })[0]
+    $acTaskRow = @($taskRows | Where-Object { $_['D'] -eq 'esys' -and $_['E'] -like 'access_log*' })[0]
+    Assert-Equal '1' $trTaskRow['H'] 'task のみ: tracelog は RequestHeaders の 1 件のみ計数 (他行を含めない)'
+    Assert-Equal '1' $acTaskRow['H'] 'task のみ: access_log はヘルスチェック除外の 1 件を計数'
+
+    # 4) mwaccess のみ (task なしでも MW アクセス集計 4 シートが正しく出力され、複数 ECS タスクID も保持・分離されること)
+    [void](& $analyzer -ZipPath $secZip -OutputPath $report -Section mwaccess)
+    Test-WorkbookStructure $report
+    $sMw = Read-Report $report
+    Assert-Equal $false ($sMw.ContainsKey('サマリー') -or $sMw.ContainsKey('タスク負荷分散')) 'mwaccess のみ: 他カテゴリなし'
+    foreach ($mn in 'MWアクセス集計', 'MWアクセス_IP別', 'MWアクセス_時間帯別', 'MWアクセス_詳細集計') {
+        Assert-Equal $true $sMw.ContainsKey($mn) "mwaccess のみ: $mn を出力"
+    }
+    $mwOnlyRows = @((Get-SheetRows $sMw['MWアクセス集計']).ToArray())
+    Assert-Equal '1' (@($mwOnlyRows | Where-Object { $_['A'] -eq 'JMeter' })[0]['B']) 'mwaccess のみ: JMeter 件数'
+    Assert-Equal '1' (@($mwOnlyRows | Where-Object { $_['A'] -eq 'ヘルスチェック' })[0]['B']) 'mwaccess のみ: ヘルスチェック件数'
+    Assert-Equal $taskId1 (Get-TableRow $sMw['MWアクセス_詳細集計'])['ECS タスクID'] 'mwaccess のみ: task 未選択でも ECS タスクID を保持'
+    [void](& $analyzer -ZipPath $featZip -OutputPath $report -Section mwaccess)
+    $sMwFeatDet = Get-TableRows (Read-Report $report)['MWアクセス_詳細集計']
+    $mwTaskIds = @($sMwFeatDet | ForEach-Object { $_['ECS タスクID'] } | Sort-Object -Unique)
+    Assert-Equal ($taskId1 + ',' + $taskId2) ($mwTaskIds -join ',') 'mwaccess のみ: 複数 ECS タスクID を統合せず分離保持'
+
+    # 5) sql のみ / trace のみ / access のみ / core+mwaccess+access (task なし) / all / all -GcLog:$false
+    [void](& $analyzer -ZipPath $secZip -OutputPath $report -Section sql)
+    Test-WorkbookStructure $report
+    $sSql = Read-Report $report
+    Assert-Equal 2 $sSql.Count 'sql のみ: 2 シートのみ'
+    Assert-Equal '置換済' (Get-TableRow $sSql['SQL一覧'])['パラメーター(?) の置換'] 'sql のみ: SQL 抽出'
+
+    [void](& $analyzer -ZipPath $secZip -OutputPath $report -Section trace)
+    Test-WorkbookStructure $report
+    $sTrace = Read-Report $report
+    Assert-Equal 2 $sTrace.Count 'trace のみ: tracelog抽出 + tracelog_XML一覧'
+    $trOnlyXmlRow = Get-TableRow $sTrace['tracelog_XML一覧']
+    Assert-Equal '1' $trOnlyXmlRow['ErrorFlag(★重要)'] 'trace のみ: ErrorFlag 抽出'
+    Assert-Equal '10.3.193.122' $trOnlyXmlRow['IP アドレス'] 'trace のみ: task 未選択でもファイル名から IP アドレスを保持'
+
+    [void](& $analyzer -ZipPath $secZip -OutputPath $report -Section access)
+    Test-WorkbookStructure $report
+    $sAccess = Read-Report $report
+    Assert-Equal 1 $sAccess.Count 'access のみ: accesslog一覧のみ'
+    Assert-Equal '1' (Get-TableRow $sAccess['accesslog一覧'])['CA_ERRORFLG'] 'access のみ: CA_ERRORFLG 抽出'
+
+    [void](& $analyzer -ZipPath $secZip -OutputPath $report -Section core, mwaccess, access)
+    Test-WorkbookStructure $report
+    $sNoTask = Read-Report $report
+    $noTaskFileRows = Get-TableRows $sNoTask['対象ファイル']
+    $noTaskAccRow = @($noTaskFileRows | Where-Object { $_['zip 内のパス'] -like '*access_log.log' })[0]
+    Assert-Equal $true ($noTaskAccRow['ログ形式'].StartsWith('アクセスログ')) 'task 未選択・mwaccess 選択時も対象ファイルに access_log 形式を表示'
+    Assert-Equal '' $noTaskAccRow['エラー件数'] 'エラー解析対象外の access_log はエラー件数を空欄にする'
+    $nextRowText = ($sNoTask['サマリー'].row | Where-Object { $_.FirstChild.InnerText -eq '次に確認すること' }).c[1].InnerText
+    Assert-Equal $false ($nextRowText.Contains('ECS突合せ')) 'task 未選択時は未出力のタスク負荷分散・ECS突合せへ誘導しない'
+    Assert-Equal $true ($nextRowText.Contains('accesslog一覧')) 'task 未選択時の 4xx/5xx 誘導先は accesslog一覧'
+
+    [void](& $analyzer -ZipPath $secZip -OutputPath $report -Section all)
+    Test-WorkbookStructure $report
+    $sAll = Read-Report $report
+    Assert-Equal $true ($sAll.ContainsKey('サマリー') -and $sAll.ContainsKey('GC分析') -and $sAll.ContainsKey('タスク負荷分散') -and $sAll.ContainsKey('MWアクセス集計') -and $sAll.ContainsKey('SQL一覧') -and $sAll.ContainsKey('tracelog_XML一覧') -and $sAll.ContainsKey('accesslog一覧')) '-Section all は全 7 カテゴリ (GC 含む) を出力'
+
+    [void](& $analyzer -ZipPath $secZip -OutputPath $report -Section all -GcLog:$false)
+    $sAllNoGc = Read-Report $report
+    Assert-Equal $true ($sAllNoGc.ContainsKey('サマリー') -and -not $sAllNoGc.ContainsKey('GC分析') -and $sAllNoGc.ContainsKey('MWアクセス集計')) '-Section all -GcLog:$false は GC 以外の 6 カテゴリを出力'
+
+    # 6) 境界ケース: 対象ファイルが 0 件のカテゴリを単独選択しても 0 シートの壊れた xlsx にならないこと
+    $emptyCatZip = Join-Path $caseDir 'empty-cat.zip'
+    New-LogZip $emptyCatZip @{ 'front/logs/api/app.log' = '2026-12-02 10:00:00,000 INFO [app] (t) ok' }
+    [void](& $analyzer -ZipPath $emptyCatZip -OutputPath $report -Section mwaccess)
+    Test-WorkbookStructure $report
+    Assert-Equal $true (Read-Report $report).ContainsKey('MWアクセス集計') 'access_log 0 件での mwaccess 単独選択も有効なブックを出力'
+    [void](& $analyzer -ZipPath $emptyCatZip -OutputPath $report -Section task)
+    Test-WorkbookStructure $report
+    Assert-Equal $true (Read-Report $report).ContainsKey('タスク負荷分散') 'tracelog/access_log 0 件での task 単独選択も有効なブックを出力'
+
+    # 7) 異常系: 不正な -Section 値・空指定・0 カテゴリになる組み合わせはエラー
+    Assert-Fails { & $analyzer -ZipPath $secZip -OutputPath $report -Section unknown } '-Section には'
+    Assert-Fails { & $analyzer -ZipPath $secZip -OutputPath $report -Section '' } '-Section には'
+    Assert-Fails { & $analyzer -ZipPath $secZip -OutputPath $report -Section gc -GcLog:$false } '出力するカテゴリが 1 つも選択されていません'
+
+    # 8) GUI のカテゴリ選択・説明表示・XML 形式連動・Get-RunRequest の動作検証
+    Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+    $guiSrc = [IO.File]::ReadAllText((Join-Path $toolRoot 'Invoke-LogAnalysisGui.ps1'), [Text.Encoding]::UTF8)
+    $guiBootIdx = $guiSrc.IndexOf('#region ---------- 起動 ----------')
+    $guiDefs = [regex]::Replace($guiSrc.Substring(0, $guiBootIdx), '(?s)^.*?Add-Type -AssemblyName System\.IO\.Compression\.FileSystem', '')
+    $guiDefs = $guiDefs.Replace('$PSScriptRoot', ("'" + $toolRoot.Replace("'", "''") + "'"))
+    $guiTestScript = {
+        param($Defs, $RootDir, $ZipFile, $OutDir)
+        . (Join-Path $RootDir 'LogArchive.ps1')
+        Invoke-Expression $Defs
+        $form = New-MainForm $ZipFile
+        try {
+            $script:Ui.OutBox.Text = $OutDir
+            $form.CreateControl()
+            $form.PerformLayout()
+            $wa = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea
+            if ($form.Width -gt $wa.Width -or $form.Height -gt $wa.Height) {
+                throw "GUI が作業領域に収まりません ($($form.Width)x$($form.Height) > $($wa.Width)x$($wa.Height))"
+            }
+            if ($script:Ui.SectionChecks.Count -ne 7) { throw "GUI カテゴリチェック数が 7 ではありません ($($script:Ui.SectionChecks.Count))" }
+            foreach ($sec in $OutputSections) {
+                $descCtrl = @($form.Controls.Find(('SectionDesc_' + $sec.Id), $true))
+                if ($descCtrl.Count -ne 1 -or [string]::IsNullOrWhiteSpace($descCtrl[0].Text)) { throw "GUI 説明ラベル不足 ($($sec.Id))" }
+                $cntText = $script:Ui.SectionCounts[$sec.Id].Text
+                if (-not $cntText.Contains('対象:')) { throw "GUI ファイル件数未反映 ($($sec.Id): $cntText)" }
+            }
+            $reqAll = Get-RunRequest
+            if (($reqAll.Sections -join ',') -ne 'all') { throw "全選択時の Sections が all ではありません ($($reqAll.Sections -join ','))" }
+
+            Set-AllSectionChecks $false
+            if ($script:Ui.TraceXmlPanel.Enabled -or $script:Ui.AccessXmlPanel.Enabled) { throw '未選択時に XML 形式パネルが無効化されていません' }
+            $script:Ui.SectionChecks['core'].Checked = $true
+            $script:Ui.SectionChecks['mwaccess'].Checked = $true
+            Update-TargetCount
+            $reqSub = Get-RunRequest
+            if (($reqSub.Sections -join ',') -ne 'core,mwaccess') { throw "部分選択時の Sections 不一致 ($($reqSub.Sections -join ','))" }
+            if ($reqSub.TraceSelected -or $reqSub.AccessSelected) { throw '未選択の XML カテゴリが有効になっています' }
+            $script:Ui.TraceXmlRaw.Checked = $true
+            $script:Ui.SectionChecks['trace'].Checked = $true
+            Update-TargetCount
+            if (-not $script:Ui.TraceXmlPanel.Enabled) { throw 'trace 再選択時に XML 形式パネルが有効化されていません' }
+            $reqTrace = Get-RunRequest
+            if ($reqTrace.TraceXmlMode -ne 'Raw') { throw "TraceXmlMode 不一致 ($($reqTrace.TraceXmlMode))" }
+        }
+        finally {
+            $form.Dispose()
+            if ($script:Ui.ContainsKey('OwnedFonts')) {
+                foreach ($f in $script:Ui.OwnedFonts) { if ($null -ne $f) { $f.Dispose() } }
+            }
+        }
+    }
+    & $guiTestScript $guiDefs $toolRoot $secZip $caseDir
 
     # 配置スクリプトの構文・PowerShell 5.1 互換性・文字コード (UTF-8 BOM / bat の ASCII+CRLF) を検証する
     $ps7AstTypes = @('TernaryExpressionAst', 'PipelineChainAst')
