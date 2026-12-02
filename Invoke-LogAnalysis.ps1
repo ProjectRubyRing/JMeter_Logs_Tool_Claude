@@ -8132,12 +8132,14 @@ try {
         ))
     [void][IO.Directory]::CreateDirectory($workDir)
     $lockPath = Join-Path $workDir '.loganalysis.lock'
+    # 排他は共有モード (FileShare.None) で行う。ファイルの有無では判定しないため、PC の再起動・電源断などで
+    # 削除されずに残ったロックファイルは、使用中でなければ次の実行がそのまま引き継ぐ (再開を妨げない)
     try {
-        $workLock = [IO.FileStream]::new($lockPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write,
+        $workLock = [IO.FileStream]::new($lockPath, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::Write,
             [IO.FileShare]::None, 1, [IO.FileOptions]::DeleteOnClose)
     }
-    catch [IO.IOException] {
-        throw "作業フォルダーを確保できません: $workDir。同じフォルダーで別の解析が実行中か、ロックファイルが既に存在します。$($_.Exception.GetBaseException().Message)"
+    catch [IO.IOException], [UnauthorizedAccessException] {
+        throw "作業フォルダーを確保できません: $workDir。同じフォルダーで別の解析が実行中です (ロックファイル: $lockPath)。$($_.Exception.GetBaseException().Message)"
     }
     $sigFile = Join-Path $workDir 'signature.txt'
     $prevSig = $null

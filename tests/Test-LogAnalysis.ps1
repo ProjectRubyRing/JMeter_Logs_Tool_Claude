@@ -309,6 +309,10 @@ continuation NEEDLE
     $lock = [IO.File]::Open($lockPath, 'CreateNew', 'Write', 'None')
     try { Assert-Fails { & $analyzer @params } '作業フォルダーを確保できません' }
     finally { $lock.Dispose(); [IO.File]::Delete($lockPath) }
+    # 異常終了 (PC の再起動・電源断など) で残った、どのプロセスも開いていないロックファイルは引き継いで実行できる
+    [IO.File]::WriteAllText($lockPath, '')
+    [void](& $analyzer @params)
+    Assert-Equal $false ([IO.File]::Exists($lockPath)) '残ったロックファイルを引き継いで実行し、終了時に削除'
     $reportHash = (Get-FileHash -LiteralPath $report).Hash
     $lockedReport = [IO.File]::Open($report, 'Open', 'Read', 'Read')
     $params.KeepWork = $false
