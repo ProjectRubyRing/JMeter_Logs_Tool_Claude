@@ -103,7 +103,7 @@ powershell -ExecutionPolicy Bypass -File .\Invoke-LogAnalysis.ps1 -Container fro
 | `-SearchText` | (なし) | 検索する文字列 (複数指定可)。いずれかを含む行を「検索結果」シートに出力 |
 | `-SearchCaseSensitive` | (オフ) | 検索で大文字・小文字を区別する |
 | `-SearchTargetOnly` | (オフ) | 検索対象を `-Container` / `-Service` で指定した出力対象のログに限定する |
-| `-OutputPath` | zip と同じフォルダーの `LogReport_<ECSサービス名>_<コンテナ名>_yyyyMMdd_HHmmss.xlsx` | 出力する xlsx のパス。既存のフォルダーを指定すると、そのフォルダーに既定の規則のファイル名で出力 |
+| `-OutputPath` | zip と同じフォルダーの `LogReport_<ECSサービス名>_<コンテナ名>_yyyyMMdd_HHmmss.xlsx` | 出力する xlsx のパス。既存のフォルダー、または末尾が `\` (`/`) のパス (例: `D:\reports\`。ない場合は作成) を指定すると、そのフォルダーに既定の規則のファイル名で出力 |
 | `-BucketHours` | `6` | 時間帯別グラフの初期表示の集計単位 (時間)。`1` / `3` / `6` のいずれか。出力後もグラフシートのプルダウンで 1 時間 / 3 時間 / 6 時間 を切り替えられます |
 | `-BucketMinutes` | (なし) | 1 時間 / 3 時間 / 6 時間 以外の集計単位 (分、1～1440) を使う場合に指定。指定した単位を切り替えの選択肢に加え、初期表示にします (`-BucketHours` より優先) |
 | `-PeriodDays` | `0` (すべて) | グラフの初期表示の表示期間 (日)。`3` / `7` / `14` で直近の日数 (ログの最終日を含む日数)、`0` ですべて。出力後もグラフシートのプルダウンで切り替えられます |
@@ -130,7 +130,7 @@ powershell -ExecutionPolicy Bypass -File .\Invoke-LogAnalysis.ps1 -Container fro
 
 ### 出力ファイル名
 
-`-OutputPath` を省略した場合 (または既存のフォルダーを指定した場合)、出力対象とした ECS サービス名とコンテナ名を含むファイル名で出力します。
+`-OutputPath` を省略した場合 (または既存のフォルダーか、末尾が `\` のフォルダーのパスを指定した場合)、出力対象とした ECS サービス名とコンテナ名を含むファイル名で出力します。
 
 ```
 LogReport_<ECSサービス名>_<コンテナ名>_<実行日時 yyyyMMdd_HHmmss>.xlsx

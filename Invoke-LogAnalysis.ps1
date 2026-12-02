@@ -7901,7 +7901,9 @@ $startedAt = Get-Date
 $outFull = $null
 if ($OutputPath) {
     $outFull = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputPath)
-    if (Test-Path -LiteralPath $outFull -PathType Container) {
+    # 末尾が \ または / のパスはフォルダーの指定とみなす (まだないフォルダーも作成して出力する。ファイル名 ".xlsx" にしない)
+    $outIsDir = $OutputPath.EndsWith('\', [StringComparison]::Ordinal) -or $OutputPath.EndsWith('/', [StringComparison]::Ordinal)
+    if ($outIsDir -or (Test-Path -LiteralPath $outFull -PathType Container)) {
         $outDir = $outFull
         $outFull = $null
     }

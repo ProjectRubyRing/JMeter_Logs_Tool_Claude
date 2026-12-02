@@ -948,6 +948,12 @@ continuation NEEDLE
     Test-WorkbookStructure $report
     Assert-Equal $true (Read-Report $report).ContainsKey('タスク負荷分散') 'tracelog/access_log 0 件での task 単独選択も有効なブックを出力'
 
+    # 末尾が区切り文字の -OutputPath は、まだないフォルダーでもフォルダーの指定とみなす (".xlsx" という名前のファイルにしない)
+    $slashDir = Join-Path $caseDir 'new-out'
+    $slashReport = @(& $analyzer -ZipPath $emptyCatZip -OutputPath ($slashDir + [IO.Path]::DirectorySeparatorChar) -Section core -PassThru) | Select-Object -Last 1
+    Assert-Equal $slashDir $slashReport.DirectoryName '末尾が区切り文字の -OutputPath は出力先フォルダー'
+    Assert-Equal $true ($slashReport.Name -like 'LogReport_api_front_*.xlsx') '末尾が区切り文字の -OutputPath は自動のファイル名'
+
     # 7) 異常系: 不正な -Section 値・空指定・0 カテゴリになる組み合わせはエラー
     Assert-Fails { & $analyzer -ZipPath $secZip -OutputPath $report -Section unknown } '-Section には'
     Assert-Fails { & $analyzer -ZipPath $secZip -OutputPath $report -Section '' } '-Section には'
