@@ -8139,7 +8139,7 @@ try {
             [IO.FileShare]::None, 1, [IO.FileOptions]::DeleteOnClose)
     }
     catch [IO.IOException], [UnauthorizedAccessException] {
-        throw "作業フォルダーを確保できません: $workDir。同じフォルダーで別の解析が実行中です (ロックファイル: $lockPath)。$($_.Exception.GetBaseException().Message)"
+        throw "作業フォルダーを確保できません: $workDir。ロックファイルを開けませんでした (ロックファイル: $lockPath)。同じフォルダーで別の解析が実行中でないか、このフォルダーとロックファイルへの書き込み・削除の権限があるかを確認してください。$($_.Exception.GetBaseException().Message)"
     }
     $sigFile = Join-Path $workDir 'signature.txt'
     $prevSig = $null
