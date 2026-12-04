@@ -101,8 +101,37 @@ function Get-TableRows($Sheet) {
     return , $list.ToArray()
 }
 
+function Get-DefinedNames([string]$Path) {
+    # workbook.xml の名前の定義 (名前 -> 数式)
+    $zip = [IO.Compression.ZipFile]::OpenRead($Path)
+    try {
+        $stream = $zip.GetEntry('xl/workbook.xml').Open()
+        try { $xml = [xml]::new(); $xml.Load($stream) } finally { $stream.Dispose() }
+        $names = @{}
+        foreach ($dn in @($xml.workbook.definedNames.definedName)) { if ($null -ne $dn) { $names[$dn.GetAttribute('name')] = $dn.InnerText } }
+        return $names
+    }
+    finally { $zip.Dispose() }
+}
+
+function Get-CellText($Sheet, [string]$Ref) {
+    # セル (例: C3) の文字列。セルがない場合は $null
+    $rowNo = [int]($Ref -replace '^[A-Z]+')
+    $row = $Sheet.row | Where-Object r -eq ([string]$rowNo)
+    if ($null -eq $row) { return $null }
+    $cell = @($row.c) | Where-Object { $_.r -eq $Ref }
+    if ($null -eq $cell) { return $null }
+    return $cell.InnerText
+}
+
+function Get-OverviewText($Summary, [string]$Label) {
+    # サマリーの総合評価の欄 (A 列 = Label) の文章
+    $row = @($Summary.row | Where-Object { $_.FirstChild.InnerText -eq $Label })[0]
+    return $row.c[1].InnerText
+}
+
 function Test-HttpSummary($Summary) {
-    $section = $Summary.row | Where-Object { $_.FirstChild.InnerText -eq '■ accesslog の HTTP 応答状況' }
+    $section = $Summary.row | Where-Object { $_.FirstChild.InnerText -eq '■ アプリケーションの accesslog (XML) の HTTP 応答状況' }
     $row = $section.NextSibling.NextSibling
     $seen = @{}
     while ($row.FirstChild.InnerText -ne 'HTTP 合計') {
@@ -593,8 +622,11 @@ continuation NEEDLE
     }
     [void](& $analyzer -ZipPath $taskEdgeZip -OutputPath $report -TaskBucketMinutes 7)
     $taskEdge = Read-Report $report
+    # 時系列はグラフと同じくログの日の 0:00 から区切る (7 分: 00:00 ～ 10:25 を含む区間 = 90 区間。見出しなど 10 行 + 90 行)
     $taskDataRows = @($taskEdge['タスク負荷データ'].row).Count
-    Assert-Equal $true ($taskDataRows -lt 25) "非約数 TaskBucketMinutes=7 で過剰な先頭空区間を作らない (実際: $taskDataRows 行)"
+    Assert-Equal 98 $taskDataRows "非約数 TaskBucketMinutes=7 でも 0:00 起点・最終時刻を含む区間まで (実際: $taskDataRows 行)"
+    Assert-Equal ([datetime]'2026-11-11 00:00').ToOADate() ([double](Get-CellText $taskEdge['タスク負荷データ'] 'A11')) 'TaskBucketMinutes=7: 先頭の区間は 0:00'
+    Assert-Equal ([datetime]'2026-11-11 10:23').ToOADate() ([double](Get-CellText $taskEdge['タスク負荷データ'] 'A100')) 'TaskBucketMinutes=7: 最後の区間は最終時刻 10:25 を含む 10:23'
 
     $longTaskZip = Join-Path $caseDir 'long-task.zip'
     New-LogZip $longTaskZip @{
@@ -621,10 +653,64 @@ continuation NEEDLE
     $timeRangeNote = ($caseSheets['サマリー'].row | Where-Object { $_.FirstChild.InnerText -eq '時刻の範囲' }).c[1].InnerText
     Assert-Equal $true ($timeRangeNote.Contains('4 / 4 です')) '時刻の範囲に検索専用ファイルを混ぜない'
     $graphSvcRow = ($caseSheets['グラフデータ'].row | Where-Object r -eq 6).c
-    Assert-Equal '2' $graphSvcRow[1].InnerText 'サービス名大小文字の統合 (グラフデータ 直近 3 日間)'
+    Assert-Equal '2' $graphSvcRow[1].InnerText 'サービス名大小文字の統合 (グラフデータ すべて)'
     $taskCaseRow = @((Get-SheetRows $caseSheets['タスク負荷分散']).ToArray() | Where-Object { $_['E'] -like 'access_log*' })[0]
     Assert-Equal '1' $taskCaseRow['F'] 'サービス名大小文字の統合 (同一タスクの統合)'
     Assert-Equal '2' $taskCaseRow['H'] 'サービス名大小文字の統合 (リクエスト数合計)'
+
+    # グラフ・グラフデータ・タスク負荷データの時間軸: 集計単位 1 時間 / 30 分 / 10 分 (既定 1 時間)、表示期間の既定はすべて、
+    # 開始はログの最初の日の 0:00 (最終日はログの最終日の 0:00)、終了はログの最終時刻を含む区間
+    $periodZip = Join-Path $caseDir 'graph-period.zip'
+    $periodAcc = [Text.StringBuilder]::new()
+    foreach ($ts in '02/Dec/2026:09:40:00', '02/Dec/2026:18:05:00', '03/Dec/2026:14:20:00') {
+        [void]$periodAcc.AppendLine(('10.16.100.183 - - [{0} +0900] "POST /api HTTP/1.1" 200 10 "-" "Apache-HttpClient/4.5.14 (Java/21)"' -f $ts))
+    }
+    New-LogZip $periodZip ([ordered]@{
+        'front/logs/api/app.log' = "2026-12-02 09:41:00,000 ERROR [app] (t) e1`n2026-12-03 14:17:00,000 ERROR [app] (t) e2`n"
+        'front/logs/api/mid/0123456789abcdef0123456789abcdef/access_log.log' = $periodAcc.ToString()
+    })
+    [void](& $analyzer -ZipPath $periodZip -OutputPath $report)
+    Test-WorkbookStructure $report
+    $pSheets = Read-Report $report
+    $pNames = Get-DefinedNames $report
+    Assert-Equal '1 時間' (Get-CellText $pSheets['グラフ'] 'C3') 'グラフ: 集計単位の初期表示は 1 時間'
+    Assert-Equal 'すべて' (Get-CellText $pSheets['グラフ'] 'F3') 'グラフ: 表示期間の初期表示はすべて'
+    Assert-Equal $true $pNames['GraphUnitNo'].Contains('{"1 時間","30 分","10 分"}') "グラフ: 集計単位の選択肢 (実際: $($pNames['GraphUnitNo']))"
+    Assert-Equal $true $pNames['GraphPeriodNo'].Contains('{"すべて","最終日","直近 3 日間","直近 7 日間","直近 14 日間"},0),1)') "グラフ: 表示期間の選択肢と既定 (実際: $($pNames['GraphPeriodNo']))"
+    # 最終日 (12/03 0:00) の開始行: 1 時間 = 25 行目、30 分 = 49 行目、10 分 = 145 行目 (いずれも表の中での位置)
+    Assert-Equal 'CHOOSE(GraphPeriodNo,1,25,1,1,1)' $pNames['GraphStart1'] 'グラフ: 最終日は最終日の 0:00 から (1 時間)'
+    Assert-Equal 'CHOOSE(GraphPeriodNo,1,49,1,1,1)' $pNames['GraphStart2'] 'グラフ: 最終日は最終日の 0:00 から (30 分)'
+    Assert-Equal 'CHOOSE(GraphPeriodNo,1,145,1,1,1)' $pNames['GraphStart3'] 'グラフ: 最終日は最終日の 0:00 から (10 分)'
+    $gd = $pSheets['グラフデータ']
+    Assert-Equal '■ ECS サービス別 発生件数 (すべて: 2026/12/02 00:00 ～)' (Get-CellText $gd 'A4') 'グラフデータ: すべての開始はログの最初の日の 0:00'
+    Assert-Equal '■ ECS サービス別 発生件数 (最終日: 2026/12/03 00:00 ～)' (Get-CellText $gd 'G4') 'グラフデータ: 最終日の開始は最終日の 0:00'
+    Assert-Equal '■ ECS サービス別 発生件数 (直近 3 日間: 2026/12/02 00:00 ～)' (Get-CellText $gd 'M4') 'グラフデータ: 直近 N 日間はログの最初の日より前にしない'
+    # 時間帯別の表 (見出し 10 行目、1 行目 = 11 行目): 1 時間 = A 列 39 区間、30 分 = G 列 77 区間、10 分 = M 列 231 区間
+    Assert-Equal '12/02 00:00' (Get-CellText $gd 'A11') 'グラフデータ: 1 時間の先頭は 0:00'
+    Assert-Equal '12/03 14:00' (Get-CellText $gd 'A49') 'グラフデータ: 1 時間の最後は最終時刻 14:20 を含む区間'
+    Assert-Equal $null (Get-CellText $gd 'A50') 'グラフデータ: 1 時間は最終時刻を含む区間で終わる'
+    Assert-Equal '12/02 00:00' (Get-CellText $gd 'G11') 'グラフデータ: 30 分の先頭は 0:00'
+    Assert-Equal '12/03 14:00' (Get-CellText $gd 'G87') 'グラフデータ: 30 分の最後'
+    Assert-Equal '12/02 00:00' (Get-CellText $gd 'M11') 'グラフデータ: 10 分の先頭は 0:00'
+    Assert-Equal '12/03 14:20' (Get-CellText $gd 'M241') 'グラフデータ: 10 分の最後'
+    Assert-Equal '1' (Get-CellText $gd 'B20') 'グラフデータ: 09:41 のエラーは 09:00 の区間'
+    $td = $pSheets['タスク負荷データ']
+    Assert-Equal $true (Get-CellText $td 'A2').Contains('時系列は 1 時間ごとに集計 (ログの最初の日の 0:00 から') 'タスク負荷データ: グラフと同じ 1 時間・0:00 起点'
+    Assert-Equal ([datetime]'2026-12-02 00:00').ToOADate() ([double](Get-CellText $td 'A11')) 'タスク負荷データ: 先頭はグラフと同じ 12/02 0:00'
+    Assert-Equal ([datetime]'2026-12-03 14:00').ToOADate() ([double](Get-CellText $td 'A49')) 'タスク負荷データ: 最後はグラフと同じ 12/03 14:00 の区間'
+    Assert-Equal $null (Get-CellText $td 'A50') 'タスク負荷データ: グラフと同じ区間数'
+    Assert-Equal '1' (Get-CellText $td 'B20') 'タスク負荷データ: 09:40 のリクエストは 09:00 の区間'
+    # 初期表示の変更: -BucketMinutes 10 -PeriodDays 1 (タスク負荷データも 10 分)
+    [void](& $analyzer -ZipPath $periodZip -OutputPath $report -BucketMinutes 10 -PeriodDays 1)
+    $pSheets = Read-Report $report
+    Assert-Equal '10 分' (Get-CellText $pSheets['グラフ'] 'C3') 'グラフ: -BucketMinutes 10 で初期表示 10 分'
+    Assert-Equal '最終日' (Get-CellText $pSheets['グラフ'] 'F3') 'グラフ: -PeriodDays 1 で初期表示 最終日'
+    Assert-Equal ([datetime]'2026-12-02 00:00').ToOADate() ([double](Get-CellText $pSheets['タスク負荷データ'] 'A11')) 'タスク負荷データ (10 分): 先頭は 0:00'
+    Assert-Equal ([datetime]'2026-12-03 14:20').ToOADate() ([double](Get-CellText $pSheets['タスク負荷データ'] 'A241')) 'タスク負荷データ (10 分): 最後は 14:20 の区間'
+    # 互換: -BucketHours 6 は選択肢に加えて初期表示にする
+    [void](& $analyzer -ZipPath $periodZip -OutputPath $report -BucketHours 6)
+    Assert-Equal '6 時間' (Get-CellText (Read-Report $report)['グラフ'] 'C3') 'グラフ: -BucketHours 6 (互換) で初期表示 6 時間'
+    Assert-Equal $true (Get-DefinedNames $report)['GraphUnitNo'].Contains('{"6 時間","1 時間","30 分","10 分"}') 'グラフ: -BucketHours 6 は選択肢に追加'
 
     # ------------------------------------------------------------------
     # 新機能テスト:
@@ -709,6 +795,18 @@ continuation NEEDLE
     Assert-Equal $true ($axRow1Raw['XML 全文※全文はセルを選択して確認'].Contains('<IPADDRESS>10.16.100.183</IPADDRESS>')) 'accesslog Raw XML 全文保持'
     $httpRowRaw = ($rawSheets['サマリー'].row | Where-Object { $_.FirstChild.InnerText -eq 'HTTP 合計' })
     Assert-Equal '3,1,0,1,2,100' (($httpRowRaw.c[2..7] | ForEach-Object InnerText) -join ',') 'Raw モードでも HTTP ステータス集計を維持'
+    # サマリーの「HTTP 応答」欄はミドルウェアの access_log で判断する (JMeter 3 件: 200 / 500 / 200、ヘルスチェック 3 件: 200 / 503 / 200、通常 2 件: 200 / 400)
+    $httpOv = Get-OverviewText $rawSheets['サマリー'] 'HTTP 応答'
+    foreach ($part in @(
+            'ミドルウェアの access_log (',
+            '合計 8 リクエスト) の HTTP ステータスで判断しています。',
+            'JMeter (負荷試験) のリクエスト 3 件: 2xx (成功) 2 件 (66.67%)、3xx (リダイレクト) 0 件、4xx (クライアントエラー) 0 件 (0.00%)、5xx (サーバーエラー) 1 件 (33.33%)。',
+            'エラー率 (4xx + 5xx) は 33.33% です',
+            'ヘルスチェック 3 件 (うち 4xx / 5xx 1 件)', '通常リクエスト 2 件 (うち 4xx / 5xx 1 件)',
+            '5xx はサーバー側', 'ELB がタスクを異常と判定した可能性', '「MWアクセス集計」シート',
+            'アプリケーションの accesslog (XML) では、判定できた 1 件のうち 4xx が 0 件、5xx が 1 件')) {
+        Assert-Equal $true $httpOv.Contains($part) "サマリーの HTTP 応答: [$part] を含む (実際: $httpOv)"
+    }
 
     # 2) 同じ WorkPath のまま Expand モードへ切替 -> チェックポイントを再解析して全 XML 項目を展開
     [void](& $analyzer -ZipPath $featZip -OutputPath $report -WorkPath $featWork -TraceXmlMode Expand -AccessXmlMode Expand)
@@ -841,6 +939,8 @@ continuation NEEDLE
     }
     Assert-Equal '-' ($sCore['サマリー'].row | Where-Object { $_.FirstChild.InnerText -eq '合計' }).c[6].InnerText 'core のみ: SQL 未選択時は合計欄を - 表示'
     Assert-Equal $true $sCore['サマリー'].InnerText.Contains('出力対象外') 'core のみ: サマリーに未選択カテゴリの旨を表示'
+    $httpCore = Get-OverviewText $sCore['サマリー'] 'HTTP 応答'
+    Assert-Equal $true $httpCore.StartsWith('MW アクセス集計を出力対象に選んでいないため') "core のみ: HTTP 応答に MW アクセス集計が未選択の旨 (実際: $httpCore)"
     $coreFileRows = Get-TableRows $sCore['対象ファイル']
     $mwAccFileRow = @($coreFileRows | Where-Object { $_['zip 内のパス'] -like '*access_log.log' })[0]
     Assert-Equal 'スキップ' $mwAccFileRow['処理区分'] 'core のみ: MW access_log は読み込みスキップ'
@@ -947,6 +1047,9 @@ continuation NEEDLE
     [void](& $analyzer -ZipPath $emptyCatZip -OutputPath $report -Section task)
     Test-WorkbookStructure $report
     Assert-Equal $true (Read-Report $report).ContainsKey('タスク負荷分散') 'tracelog/access_log 0 件での task 単独選択も有効なブックを出力'
+    [void](& $analyzer -ZipPath $emptyCatZip -OutputPath $report -Section core, mwaccess)
+    $httpNoMw = Get-OverviewText (Read-Report $report)['サマリー'] 'HTTP 応答'
+    Assert-Equal $true $httpNoMw.StartsWith('出力対象にミドルウェアの access_log (mid/<ECSタスクID>/access_log*) がないため') "access_log がない場合の HTTP 応答 (実際: $httpNoMw)"
 
     # 7) 異常系: 不正な -Section 値・空指定・0 カテゴリになる組み合わせはエラー
     Assert-Fails { & $analyzer -ZipPath $secZip -OutputPath $report -Section unknown } '-Section には'

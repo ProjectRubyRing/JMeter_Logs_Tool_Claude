@@ -104,18 +104,21 @@
     既存のフォルダーを指定した場合は、そのフォルダーに同じ規則のファイル名で作成します。
 
 .PARAMETER BucketHours
-    グラフ (時間帯別の推移) の集計単位(時間)。1 / 3 / 6 のいずれか (既定値 6)。
-    出力した Excel の「グラフ」シートでは、プルダウンで 1 時間 / 3 時間 / 6 時間 を切り替えられます。
-    指定した単位が、グラフの初期表示と、分析シートの「最多発生時間帯」の単位になります。
+    グラフ (時間帯別の推移) の初期表示の集計単位(時間)。1 / 3 / 6 のいずれか (既定値 1)。
+    出力した Excel の「グラフ」シートでは、プルダウンで 1 時間 / 30 分 / 10 分 を切り替えられます。
+    3 / 6 を指定した場合は、その単位を切り替えの選択肢に加えます (以前の版との互換のため)。
+    初期表示の単位が、分析シートの「最多発生時間帯」と、タスク負荷グラフ・タスク負荷データシートの集計単位
+    (-TaskBucketMinutes を省略した場合) になります。
 
 .PARAMETER BucketMinutes
-    1 時間 / 3 時間 / 6 時間 以外の集計単位(分)を使う場合に指定します (1～1440)。
-    指定した単位をグラフの切り替えの選択肢に加え、初期表示の単位にします (-BucketHours より優先)。
+    グラフの初期表示の集計単位(分)。10 / 30 / 60 は標準の選択肢です。それ以外 (1～1440) を指定した場合は、
+    その単位を切り替えの選択肢に加えます (-BucketHours より優先)。0 (既定値) の場合は -BucketHours の値です。
 
 .PARAMETER PeriodDays
-    グラフの表示期間(日)。3 / 7 / 14 で直近の日数 (ログの最終日を含む日数)、0 (既定値) ですべての期間。
-    出力した Excel の「グラフ」シートでは、プルダウンで 直近 3 日間 / 直近 7 日間 / 直近 14 日間 / すべて を切り替えられます。
-    指定した期間がグラフの初期表示になります。
+    グラフの初期表示の表示期間(日)。0 (既定値) ですべて、1 で最終日、3 / 7 / 14 で直近 N 日間。
+    出力した Excel の「グラフ」シートでは、プルダウンで すべて / 最終日 / 直近 3 日間 / 直近 7 日間 / 直近 14 日間 を切り替えられます。
+    どの期間も、開始は日付の 0:00 です (すべて = ログの最初の日の 0:00 ～、最終日 = ログの最終日の 0:00 ～、
+    直近 N 日間 = 最終日の N-1 日前の 0:00 ～ (ログの最初の日より前にはしない))。終了はログの最終時刻を含む区間です。
 
 .PARAMETER MaxDetailRows
     エラー一覧／警告一覧の各シートに出力する最大行数 (既定値 50000)。
@@ -162,8 +165,9 @@
     GC一覧シートに出力する最大行数 (既定値 100000)。分析・時系列・グラフには全件が反映されます。
 
 .PARAMETER TaskBucketMinutes
-    タスク負荷グラフ・タスク負荷データシートの時系列の集計単位 (分)。0 (既定値) の場合は、ログの期間から自動で決めます
-    (1 / 2 / 5 / 10 / 15 / 30 / 60 / 120 / 180 / 360 / 720 / 1440 分のうち、1 サービスあたりの区間数が 180 以下になる最小の単位。1 日分のログは 10 分)。
+    タスク負荷グラフ・タスク負荷データシートの時系列の集計単位 (分)。0 (既定値) の場合は、グラフの初期表示の
+    集計単位 (既定 1 時間。-BucketHours / -BucketMinutes で変更) と同じです。10 / 30 / 60 分を想定しています (1～1440 を指定可能)。
+    時系列の期間はグラフの「すべて」と同じで、ログの最初の日の 0:00 から、ログの最終時刻を含む区間までです。
     ピーク 1 分・ピーク 1 時間の集計と、タスク負荷時間帯シート (1 時間ごと) には影響しません。
 
 .PARAMETER LogEncoding
@@ -197,16 +201,16 @@
     フロントコンテナの inter-api と intra-api のみを対象にします。
 
 .EXAMPLE
-    .\Invoke-LogAnalysis.ps1 -Container back -Service sf-api -BucketHours 1 -OutputPath .\sf-api_back.xlsx
-    バックコンテナの sf-api を、グラフの初期表示を 1 時間単位にして出力します。
+    .\Invoke-LogAnalysis.ps1 -Container back -Service sf-api -OutputPath .\sf-api_back.xlsx
+    バックコンテナの sf-api を、グラフの初期表示を 1 時間単位・すべての期間にして出力します。
 
 .EXAMPLE
     .\Invoke-LogAnalysis.ps1 -Container back -Service sf-api -BucketMinutes 10
-    グラフの集計単位の選択肢に 10 分を加え、初期表示を 10 分単位にして出力します。
+    グラフ・タスク負荷グラフの初期表示を 10 分単位にして出力します。
 
 .EXAMPLE
-    .\Invoke-LogAnalysis.ps1 -BucketHours 1 -PeriodDays 3
-    グラフの初期表示を、直近 3 日間・1 時間単位にして出力します。
+    .\Invoke-LogAnalysis.ps1 -BucketMinutes 30 -PeriodDays 1
+    グラフの初期表示を、最終日 (0:00 から)・30 分単位にして出力します。
 
 .EXAMPLE
     .\Invoke-LogAnalysis.ps1 -Container front -Service inter-api -GcLog
@@ -236,12 +240,12 @@ param(
     [string]$OutputPath,
 
     [ValidateSet('1', '3', '6')]
-    [int]$BucketHours = 6,
+    [int]$BucketHours = 1,
 
     [ValidateRange(0, 1440)]
     [int]$BucketMinutes = 0,
 
-    [ValidateSet('0', '3', '7', '14')]
+    [ValidateSet('0', '1', '3', '7', '14')]
     [int]$PeriodDays = 0,
 
     [ValidateRange(1, 1000000)]
@@ -323,9 +327,9 @@ $MonthMap = @{ jan = 1; feb = 2; mar = 3; apr = 4; may = 5; jun = 6; jul = 7; au
 
 $MinuteTicks = [long]600000000
 $HourTicks   = [long]36000000000
-$GraphUnitMinutes = @(60, 180, 360)   # グラフ (時間帯別の推移) で切り替えられる集計単位 (分): 1 時間 / 3 時間 / 6 時間
+$GraphUnitMinutes = @(60, 30, 10)    # グラフ (時間帯別の推移) で切り替えられる集計単位 (分): 1 時間 / 30 分 / 10 分 (この順にプルダウンに並べる)
 $MaxGraphBuckets = 5000      # グラフ 1 つあたりの最大区間数 (超える集計単位は選択肢から除外する)
-$GraphPeriodDays = @(3, 7, 14, 0)     # グラフで切り替えられる表示期間 (日): 直近 3 日間 / 7 日間 / 14 日間 (ログの最終日を含む日数) / すべて (0)
+$GraphPeriodDays = @(0, 1, 3, 7, 14)  # グラフで切り替えられる表示期間 (日): すべて (0) / 最終日 (1) / 直近 3 日間 / 7 日間 / 14 日間 (ログの最終日を含む日数)。開始はいずれも日付の 0:00
 $MaxContLinesEvent = 20      # エラー/警告 1 件あたり保持する継続行(スタックトレース)数
 $MaxContLinesSql = 200       # 複数行 SQL の最大行数
 $MaxCellChars = 32000
@@ -419,8 +423,6 @@ $TaskSheetChart = 'タスク負荷グラフ'
 $TaskSheetHourly = 'タスク負荷時間帯'
 $TaskSheetEcs = 'ECS突合せ'
 $TaskSheetData = 'タスク負荷データ'
-$TaskUnitCandidates = @(1, 2, 5, 10, 15, 30, 60, 120, 180, 360, 720, 1440)   # 時系列グラフの集計単位 (分) の候補
-$TaskMaxBuckets = 180          # 時系列グラフ: 1 サービスあたりの区間数の目安 (集計単位を自動で決める場合。1 日分のログは 10 分ごと)
 $TaskMaxSeries = 8             # グラフにタスクごとの系列として表示する最大数 (超える場合は件数の少ないタスクを「その他」にまとめる)
 $TaskMaxHourlyCols = 24        # タスク負荷時間帯シートにタスクごとの列として表示する最大数 (同上)
 $TaskBalanceNote = 1.10        # 偏り: 平均との比 (リクエスト数 ÷ 均等に分散した場合の件数) の最大がこの値以上 (最小が 2 - この値以下) で「やや偏り」
@@ -6142,6 +6144,7 @@ function New-TaskGroup {
         Tasks = $liveTasks; N = $n; Basis = $basis; BasisText = $basisText
         Total = $gTotal; C4xx = $g4; C5xx = $g5; Health = $gh; Unparsed = $unparsed; NoStatus = $noStatus
         ReqFirst = $reqFirst; ReqLast = $reqLast; WinFirst = $winF; WinLast = $winL; WinMinutes = $winMin
+        DispFirst = $winF; DispLast = $winL
         Concurrent = $maxAct; EligibleCount = $el.Count; MeanCount = $meanCount
         RatioMax = $ratioMax; RatioMin = $ratioMin; RatioMaxTask = $maxTask; RatioMinTask = $minTask; Cv = $cv
         MaxShare = $maxShare; MinShare = $minShare; EvenShare = (100.0 / [Math]::Max(1, $maxAct)); TopTask = $topTask
@@ -6466,13 +6469,14 @@ function Get-TaskGroups {
 
 function Get-TaskBuckets {
     # 時系列 (Unit ごと): 系列 (Shown のタスク + Others をまとめた「その他」) ごとの件数・全タスクの合計・最大のタスク・稼働タスク数・1 タスク平均
-    #   Align: 最初の区間の開始時刻をそろえる単位 (グラフの項目軸のラベルをきりのよい時刻にするため。0 は Unit)
+    #   区間は表示の開始時刻 (DispFirst。グラフと同じ、ログの最初の日の 0:00) から Unit ごとに区切り、DispLast を含む区間までとする
+    #   Align: (互換のため残している引数。区間の開始は DispFirst にそろえる)
     #   値は double の配列で、タスクが稼働していない区間 (ログの期間外) は NaN (グラフでは線を描かず、表では空欄にする)
     param($G, [long]$Unit, [object[]]$Shown, [object[]]$Others, [long]$Align = 0)
-    if ($Align -le 0) { $Align = $Unit }
-    $first = $G.WinFirst - ($G.WinFirst % $Align)
-    $last = $G.WinLast - ($G.WinLast % $Unit)
-    $count = [int](($last - $first) / $Unit) + 1
+    $first = $G.DispFirst
+    $span = $G.DispLast - $first
+    if ($span -lt 0) { $span = 0 }
+    $count = [int](($span - ($span % $Unit)) / $Unit) + 1
     $nS = $Shown.Length
     $cols = $nS
     if ($Others.Length -gt 0) { $cols++ }
@@ -6500,9 +6504,9 @@ function Get-TaskBuckets {
             $idx = [int](($off - ($off % $Unit)) / $Unit)
             if ($idx -ge 0 -and $idx -lt $count) { $own[$idx] += $v }
         }
-        $off = $t.LifeFirst - $first
+        $off = [Math]::Max([long]0, $t.LifeFirst - $first)
         $lb = [int](($off - ($off % $Unit)) / $Unit)
-        $off = $t.LifeLast - $first
+        $off = [Math]::Max([long]0, $t.LifeLast - $first)
         $le = [int](($off - ($off % $Unit)) / $Unit)
         for ($k = 0; $k -lt $count; $k++) {
             $v = $own[$k]
@@ -6533,7 +6537,7 @@ function Get-TaskTickInfo {
     param($G, [long]$Unit)
     $minT = $script:MinuteTicks
     $unitMin = [long]($Unit / $minT)
-    $spanMin = [long](($G.WinLast - $G.WinFirst) / $minT) + $unitMin
+    $spanMin = [long](($G.DispLast - $G.DispFirst) / $minT) + $unitMin
     $skip = 1
     $align = $Unit
     $found = $false
@@ -6551,7 +6555,7 @@ function Get-TaskTickInfo {
     }
     $fmt = 'm/d h:mm'
     if ($unitMin -ge 1440) { $fmt = 'yyyy/m/d' }
-    elseif ((New-Object datetime($G.WinFirst)).Date -eq (New-Object datetime($G.WinLast)).Date) { $fmt = 'h:mm' }
+    elseif ((New-Object datetime($G.DispFirst)).Date -eq (New-Object datetime($G.DispLast)).Date) { $fmt = 'h:mm' }
     return @{ Skip = $skip; Align = $align; Format = $fmt }
 }
 
@@ -6793,7 +6797,7 @@ function Write-TaskChartSheet {
     $cs = "'" + $script:TaskSheetChart + "'"
     $unitText = $script:taskUnitText
     Write-XlsxRow $sheet 1 @('タスク負荷グラフ (タスクごとのリクエスト数と、1 タスクに集中した場合の負荷)') @($script:S_TITLE) 27
-    Write-XlsxRow $sheet 2 @(('{0} ／ 時系列は {1}ごとに集計 ／ 元データは「{2}」シート、1 時間ごとの表は「{3}」シート' -f $script:scopeNote, $unitText, $script:TaskSheetData, $script:TaskSheetHourly)) @($script:S_NOTE)
+    Write-XlsxRow $sheet 2 @(('{0} ／ 時系列は {1}ごとに集計 (ログの最初の日の 0:00 から。グラフシートの「すべて」と同じ時間帯) ／ 元データは「{2}」シート、1 時間ごとの表は「{3}」シート' -f $script:scopeNote, $unitText, $script:TaskSheetData, $script:TaskSheetHourly)) @($script:S_NOTE)
     Write-XlsxRow $sheet 3 @('1 タスクに集中した場合 = 同時刻の全タスクの合計 (すべてのリクエストが 1 つのタスクに届いた場合の負荷) ／ 均等に分散した場合 = 各時刻の全タスクの合計を、その時刻に稼働していたタスクで均等に分けた件数 (タスクの入れ替わりと時間帯による増減を考慮) ／ access_log と tracelog で対応付けたタスクは同じ色') @($script:S_NOTE)
 
     # ----- 全サービスの比較 -----
@@ -7353,7 +7357,7 @@ function Write-TaskDataSheet {
     $sheet = Open-XlsxSheet -Zip $Xlsx -Name $script:TaskSheetData -ColWidths $widths
     $sheet.Def.TitleRow = 0
     Write-XlsxRow $sheet 1 @('タスク負荷データ (タスク負荷グラフの元データ)') @($script:S_TITLE) 27
-    Write-XlsxRow $sheet 2 @(('{0} ／ 時系列は {1}ごとに集計 (区間の開始時刻は単位の倍数)' -f $script:scopeNote, $script:taskUnitText)) @($script:S_NOTE)
+    Write-XlsxRow $sheet 2 @(('{0} ／ 時系列は {1}ごとに集計 (ログの最初の日の 0:00 から、ログの最終時刻を含む区間まで。グラフシートの「すべて」と同じ時間帯)' -f $script:scopeNote, $script:taskUnitText)) @($script:S_NOTE)
     Write-XlsxRow $sheet 3 @(('※「{0}」シートのグラフがこの表を行・列の位置で参照しています。行・列の挿入・削除・並べ替えはしないでください (絞り込みは可能)。' -f $script:TaskSheetChart)) @($script:S_NOTE)
     Write-TaskSection $sheet 4 '■ 全サービスの比較 (ピーク 1 分・タスクごとの割合)' 7
     $hdr = $script:S_HEADER
@@ -9165,25 +9169,38 @@ if ($null -eq $periodFirst) {
     $periodFirst = $files[0].BaseDate; $periodLast = $periodFirst
 }
 $lastDayText = '不明'
-if ($hasLogPeriod) { $lastDayText = $periodLast.ToString('yyyy/MM/dd') }
+$firstDayText = '不明'
+if ($hasLogPeriod) { $lastDayText = $periodLast.ToString('yyyy/MM/dd'); $firstDayText = $periodFirst.ToString('yyyy/MM/dd') }
+# 表示期間の決め方 (グラフ・グラフデータ・分析シートの注記で共通)
+$periodRuleText = ('すべて = ログの最初の日 ({0}) の 0:00 から、最終日 = ログの最終日 ({1}) の 0:00 から、直近 N 日間 = 最終日を含む N 日間 (0:00 から)。終了はいずれもログの最終時刻を含む区間' -f $firstDayText, $lastDayText)
 
 # グラフ (時間帯別の推移) の集計単位
-#   1 時間 / 3 時間 / 6 時間 (-BucketMinutes を指定した場合はその単位も) ごとに集計して「グラフデータ」シートに表を出力し、
+#   1 時間 / 30 分 / 10 分 (-BucketMinutes などで標準以外の単位を指定した場合はその単位も) ごとに集計して「グラフデータ」シートに表を出力し、
 #   「グラフ」シートのプルダウンで、グラフに表示する集計単位を切り替えられるようにする
+#   時間軸 (グラフ・グラフデータ・タスク負荷グラフ・タスク負荷データで共通):
+#     開始 = ログの最初の日の 0:00 ($graphDayFirst)。終了 = ログの最終時刻を含む区間
+#     (表示期間を絞った場合も、開始は日付の 0:00。最終日 = ログの最終日の 0:00 から)
 $firstMinute = $periodFirst.Ticks - ($periodFirst.Ticks % $MinuteTicks)
 $lastMinute = $periodLast.Ticks - ($periodLast.Ticks % $MinuteTicks)
-$spanMinutes = [long](($lastMinute - $firstMinute) / $MinuteTicks) + 1
+$graphDayFirst = $periodFirst.Date.Ticks
+$spanMinutes = [long](($lastMinute - $graphDayFirst) / $MinuteTicks) + 1
 $sameDay = ($periodFirst.Date -eq $periodLast.Date)
 
+function Get-UnitText {
+    # 集計単位 (分) の表示 (例: 1 時間 / 30 分 / 1 日)
+    param([long]$Minutes)
+    if (($Minutes % 1440) -eq 0) { return ('{0} 日' -f ($Minutes / 1440)) }
+    if (($Minutes % 60) -eq 0) { return ('{0} 時間' -f ($Minutes / 60)) }
+    return ('{0} 分' -f $Minutes)
+}
+
 function New-GraphUnit {
-    # 集計単位 (分) の区間の定義。区間の開始時刻は単位の倍数にそろえる (1 / 3 / 6 時間は 0 時起点)
+    # 集計単位 (分) の区間の定義。区間はログの最初の日の 0:00 から単位ごとに区切る
     param([int]$Minutes)
     $ticks = [long]$Minutes * $script:MinuteTicks
-    $first = $script:firstMinute - ($script:firstMinute % $ticks)
-    $buckets = [long]((($script:lastMinute - ($script:lastMinute % $ticks)) - $first) / $ticks) + 1
-    if (($Minutes % 1440) -eq 0) { $text = ('{0} 日' -f ($Minutes / 1440)) }
-    elseif (($Minutes % 60) -eq 0) { $text = ('{0} 時間' -f ($Minutes / 60)) }
-    else { $text = ('{0} 分' -f $Minutes) }
+    $first = $script:graphDayFirst
+    $buckets = [long][Math]::Floor(($script:lastMinute - $first) / [double]$ticks) + 1
+    $text = Get-UnitText $Minutes
     if ($Minutes -ge 1440) { $fmt = 'yyyy/MM/dd' }
     elseif ($script:sameDay) { $fmt = 'HH:mm' }
     else { $fmt = 'MM/dd HH:mm' }
@@ -9198,8 +9215,9 @@ $graphPeriods = New-Object System.Collections.Generic.List[object]
 $graphInit = 0
 $unitTexts = @()
 $graphSwitchable = $false
-$bucket = $BucketHours * 60
-if ($BucketMinutes -gt 0) { $bucket = $BucketMinutes }
+$graphRequest = $BucketHours * 60
+if ($BucketMinutes -gt 0) { $graphRequest = $BucketMinutes }
+$bucket = $graphRequest
 $bucketTicks = [long]$bucket * $MinuteTicks
 $bucketText = ''
 $periodInit = 0
@@ -9207,8 +9225,9 @@ $periodTexts = @()
 
 if ($script:optCore) {
 $graphCandidates = @($GraphUnitMinutes)
-if ($BucketMinutes -gt 0 -and $graphCandidates -notcontains $BucketMinutes) {
-    $graphCandidates = @(@($graphCandidates) + $BucketMinutes | Sort-Object)
+if ($graphCandidates -notcontains $graphRequest) {
+    # 標準以外の単位を指定した場合は選択肢に加える (選択肢は長い単位から順に並べる)
+    $graphCandidates = @(@($graphCandidates) + $graphRequest | Sort-Object -Descending)
 }
 foreach ($m in $graphCandidates) {
     $u = New-GraphUnit $m
@@ -9218,13 +9237,16 @@ if ($graphUnits.Count -eq 0) {
     # 極端に離れた日付のログが混在している場合の保護 (区間数が 2,000 程度に収まる日数単位で集計し、切り替えはできない)
     $graphUnits.Add((New-GraphUnit (1440 * [int][Math]::Ceiling($spanMinutes / 1440.0 / 2000))))
 }
-# 初期表示の集計単位: 指定した単位 (区間数が多すぎて使用できない場合は、それより大きい単位のうち最小のもの)
-$graphRequest = $BucketHours * 60
-if ($BucketMinutes -gt 0) { $graphRequest = $BucketMinutes }
-$graphInit = $graphUnits.Count - 1
+# 初期表示の集計単位: 指定した単位 (区間数が多すぎて使用できない場合は、それより大きい単位のうち最小のもの。なければ最大の単位)
+$graphInit = -1
+$bestMin = [long]0
+$largest = 0
 for ($i = 0; $i -lt $graphUnits.Count; $i++) {
-    if ($graphUnits[$i].Minutes -ge $graphRequest) { $graphInit = $i; break }
+    $um = [long]$graphUnits[$i].Minutes
+    if ($um -gt [long]$graphUnits[$largest].Minutes) { $largest = $i }
+    if ($um -ge $graphRequest -and ($graphInit -lt 0 -or $um -lt $bestMin)) { $graphInit = $i; $bestMin = $um }
 }
+if ($graphInit -lt 0) { $graphInit = $largest }
 $unitTexts = @($graphUnits | ForEach-Object { $_.Text })
 $graphSwitchable = ($graphUnits.Count -gt 1)
 if ($droppedUnits.Count -gt 0) {
@@ -9252,22 +9274,31 @@ foreach ($u in $graphUnits) {
         if ($null -eq $col) { continue }
         $arr = $unitData[$col]
         foreach ($mp in $pair.Value.GetEnumerator()) {
-            $idx = [int]((($mp.Key - ($mp.Key % $ut)) - $uf) / $ut)
-            if ($idx -ge 0 -and $idx -lt $un) { $arr[$idx] += $mp.Value }
+            $off = $mp.Key - $uf
+            if ($off -lt 0) { continue }
+            $idx = [int](($off - ($off % $ut)) / $ut)
+            if ($idx -lt $un) { $arr[$idx] += $mp.Value }
         }
     }
     $u.Data = $unitData
 }
 
-# グラフの表示期間: 直近 3 日間 / 7 日間 / 14 日間 (ログの最終日を含む日数) / すべて
-#   Start: 期間の開始時刻 (Ticks。最終日の N - 1 日前の 0 時。0 時起点のため 1 / 3 / 6 時間の区間の区切りと一致する)
+# グラフの表示期間: すべて (既定) / 最終日 / 直近 3 日間 / 7 日間 / 14 日間 (ログの最終日を含む日数)
+#   Start: 期間の開始時刻 (Ticks)。いずれも日付の 0:00 (すべて = ログの最初の日、最終日 = ログの最終日、
+#          直近 N 日間 = 最終日の N - 1 日前。ただしログの最初の日の 0:00 より前にはしない)。
+#          区間はログの最初の日の 0:00 から区切るため、期間の開始は 1 時間 / 30 分 / 10 分の区間の区切りと一致する
 #   Counts: [区分|コンテナ|サービス] = 期間内の件数
-foreach ($pd in $GraphPeriodDays) {
+$periodDayList = @($GraphPeriodDays)
+if ($periodDayList -notcontains $PeriodDays) { $periodDayList = @(@($periodDayList) + $PeriodDays) }
+foreach ($pd in $periodDayList) {
     if ($pd -gt 0) {
-        $graphPeriods.Add([pscustomobject]@{ Days = $pd; Text = ('直近 {0} 日間' -f $pd); Start = $periodLast.Date.AddDays(-($pd - 1)).Ticks; Counts = @{} })
+        $ps = [Math]::Max($periodLast.Date.AddDays(-($pd - 1)).Ticks, $graphDayFirst)
+        $pt = ('直近 {0} 日間' -f $pd)
+        if ($pd -eq 1) { $pt = '最終日' }
+        $graphPeriods.Add([pscustomobject]@{ Days = $pd; Text = $pt; Start = [long]$ps; Counts = @{} })
     }
     else {
-        $graphPeriods.Add([pscustomobject]@{ Days = 0; Text = 'すべて'; Start = [long]0; Counts = $script:Counts })
+        $graphPeriods.Add([pscustomobject]@{ Days = 0; Text = 'すべて'; Start = [long]$graphDayFirst; Counts = $script:Counts })
     }
 }
 foreach ($pair in $script:SeriesMap.GetEnumerator()) {
@@ -9278,7 +9309,7 @@ foreach ($pair in $script:SeriesMap.GetEnumerator()) {
         $gp.Counts[$pair.Key] = [int]$gp.Counts[$pair.Key] + $n
     }
 }
-$periodInit = $graphPeriods.Count - 1
+$periodInit = 0
 for ($i = 0; $i -lt $graphPeriods.Count; $i++) {
     if ($graphPeriods[$i].Days -eq $PeriodDays) { $periodInit = $i; break }
 }
@@ -9358,7 +9389,8 @@ if ($script:optGc -and $script:GcJvms.Count -gt 0) {
 }
 
 # ----- タスク負荷分散: 集計元 (access_log / tracelog)・コンテナ・サービスごとのタスク別のリクエスト数 -----
-#   時系列グラフの集計単位: -TaskBucketMinutes の指定値。0 (既定) の場合は、最も長いサービスの期間の区間数が $TaskMaxBuckets 以下になる最小の単位
+#   時系列グラフの集計単位: -TaskBucketMinutes の指定値。0 (既定) の場合は、グラフの初期表示の集計単位 (既定 1 時間)
+#   時系列の期間: グラフの「すべて」と同じ (ログの最初の日の 0:00 から、ログの最終時刻を含む区間まで)。全サービスで共通
 $taskGroups = @()
 $taskUnit = 0
 $taskUnitText = '-'
@@ -9378,17 +9410,20 @@ if ($taskGroups.Length -gt 0) {
     $longest = [long]0
     foreach ($g in $taskGroups) { if ($g.WinMinutes -gt $longest) { $longest = $g.WinMinutes } }
     $taskUnit = $TaskBucketMinutes
-    if ($taskUnit -le 0) {
-        foreach ($candidate in $TaskUnitCandidates) {
-            if ([Math]::Ceiling($longest / [double]$candidate) -le $TaskMaxBuckets) { $taskUnit = $candidate; break }
-        }
-        if ($taskUnit -le 0) { $taskUnit = 1440 * [int][Math]::Ceiling($longest / 1440.0 / $TaskMaxBuckets) }
+    if ($taskUnit -le 0) { $taskUnit = [int]$bucket }
+    $taskUnitText = Get-UnitText $taskUnit
+    # 時系列の期間 (全サービス共通): ログの最初の日の 0:00 ～ ログの最終時刻 (サービスの期間がはみ出す場合は広げる)
+    $taskDispFirst = $graphDayFirst
+    $taskDispLast = $periodLast.Ticks
+    foreach ($g in $taskGroups) {
+        $gd = (New-Object datetime($g.WinFirst)).Date.Ticks
+        if ($gd -lt $taskDispFirst) { $taskDispFirst = $gd }
+        if ($g.WinLast -gt $taskDispLast) { $taskDispLast = $g.WinLast }
     }
-    if (($taskUnit % 1440) -eq 0) { $taskUnitText = ('{0} 日' -f ($taskUnit / 1440)) }
-    elseif (($taskUnit % 60) -eq 0) { $taskUnitText = ('{0} 時間' -f ($taskUnit / 60)) }
-    else { $taskUnitText = ('{0} 分' -f $taskUnit) }
-    if ([Math]::Ceiling($longest / [double]$taskUnit) -gt 5000) {
-        Write-Warning ('タスク負荷分散: ログの期間に対して集計単位 ({0}) が小さく、1 サービスあたり最大 {1:N0} 区間になります。グラフの表示に時間がかかる場合は、-TaskBucketMinutes を大きくしてください。' -f $taskUnitText, [Math]::Ceiling($longest / [double]$taskUnit))
+    foreach ($g in $taskGroups) { $g.DispFirst = $taskDispFirst; $g.DispLast = $taskDispLast }
+    $taskSpanMin = [long](($taskDispLast - $taskDispFirst) / $MinuteTicks) + 1
+    if ([Math]::Ceiling($taskSpanMin / [double]$taskUnit) -gt 5000) {
+        Write-Warning ('タスク負荷分散: ログの期間に対して集計単位 ({0}) が小さく、1 サービスあたり最大 {1:N0} 区間になります。グラフの表示に時間がかかる場合は、-TaskBucketMinutes を大きくしてください。' -f $taskUnitText, [Math]::Ceiling($taskSpanMin / [double]$taskUnit))
     }
     if ($longest -gt 62 * 1440) {
         # 期間が 2 か月を超える場合は、時間帯別の表を 1 日ごとにする (行数を抑えるため)
@@ -9399,12 +9434,8 @@ if ($taskGroups.Length -gt 0) {
     $estRow = [long](6 + $taskGroups.Length + 2)
     $estMaxRow = [long]0
     foreach ($g in $taskGroups) {
-        $tk = Get-TaskTickInfo $g $taskUnitTicks
-        $al = $tk.Align
-        if ($al -le 0) { $al = $taskUnitTicks }
-        $tf = $g.WinFirst - ($g.WinFirst % $al)
-        $tl = $g.WinLast - ($g.WinLast % $taskUnitTicks)
-        $bc = [long](($tl - $tf) / $taskUnitTicks) + 1
+        $tspan = $g.DispLast - $g.DispFirst
+        $bc = [long](($tspan - ($tspan % $taskUnitTicks)) / $taskUnitTicks) + 1
         $estLast = $estRow + 1 + $bc
         if ($estLast -gt $estMaxRow) { $estMaxRow = $estLast }
         $estRow = $estRow + 2 + $bc + 2
@@ -9440,7 +9471,7 @@ $traceXmlCondText = ('ファイル名に {0} を含むアプリケーション�
 $accessCondText = ('ファイル名に {0} を含むアプリケーションログ ({1:N0} ファイル) ／ 出力形式: {2} ／ {3:N0} 行 (XML の項目 {4:N0} 列 / CA_ERRORFLG 異常 {5:N0} 件)' -f $AccessFileWord, $accessFiles.Length, $accessXmlModeText, $script:AccessTotal, $script:AccessColNames.Count, $script:AccessFlagErr)
 $traceCondText = ('ファイル名に {0} を含むログ ({1:N0} ファイル) のうち、{2} を含み、かつ {3} のいずれかを含む行' -f $TraceFileWord, $traceFiles.Length, $TraceRequired, ($TraceKeywords -join ' / '))
 $mwAccessCondText = ('mid/<ECSタスクID>/access_log* ({0:N0} ファイル) ／ 合計 {1:N0} 件 (JMeter {2:N0} / ヘルスチェック {3:N0} / 通常リクエスト {4:N0}) ／ IP別・時間帯別・ステータス別・詳細集計で出力' -f $mwAccessFiles.Length, $script:MwAccessTotal, $script:MwAccessCatTotals[0], $script:MwAccessCatTotals[1], $script:MwAccessCatTotals[2])
-$taskCondText = ('tracelog {0:N0} ファイル (ファイル名の IP アドレスをタスクとし、{1} と {2} を含む行を 1 リクエストとして数える。ない場合は {3}) ／ access_log {4:N0} ファイル (mid/<ECSタスクID>/ 配下のファイル名が {5} で始まるログの 1 行を 1 リクエストとして数える。{6}・{7} は除く) ／ 時系列グラフの集計単位: {8}' -f $taskTraceFiles.Length, $TraceRequired, $TraceKeywords[0], (($TraceKeywords | Select-Object -Skip 1) -join ' / '), $taskAccessFiles.Length, $TaskAccessPrefix, $TaskHealthWord, $MwAccessHealthPath, $taskUnitText)
+$taskCondText = ('tracelog {0:N0} ファイル (ファイル名の IP アドレスをタスクとし、{1} と {2} を含む行を 1 リクエストとして数える。ない場合は {3}) ／ access_log {4:N0} ファイル (mid/<ECSタスクID>/ 配下のファイル名が {5} で始まるログの 1 行を 1 リクエストとして数える。{6}・{7} は除く) ／ 時系列グラフの集計単位: {8} (-TaskBucketMinutes。省略時はグラフの初期表示の単位)・期間: ログの最初の日の 0:00 ～ ログの最終時刻 (グラフの「すべて」と同じ)' -f $taskTraceFiles.Length, $TraceRequired, $TraceKeywords[0], (($TraceKeywords | Select-Object -Skip 1) -join ' / '), $taskAccessFiles.Length, $TaskAccessPrefix, $TaskHealthWord, $MwAccessHealthPath, $taskUnitText)
 $script:TaskDrawing = $null
 
 function Get-NoteHeight {
@@ -9525,19 +9556,76 @@ function Get-LogReportNotes {
     }
     $overview.Add(@('GC', $gcText, ($gcCrit -gt 0 -or $gcWarn -gt 0)))
 
+    # HTTP 応答: ミドルウェアの access_log (mid/<ECSタスクID>/access_log*) の HTTP ステータスで判断する。
+    #   access_log がない (または MW アクセス集計を選んでいない) 場合は、アプリケーションの accesslog (XML) の判定結果を使う
+    $appHttpText = ''
+    $appHttpAlert = ($null -ne $http -and $http[3] -gt 0)
     if (-not $script:optAccess) {
-        $httpText = 'accesslog 一覧は出力対象外のため、HTTP の 4xx / 5xx は集計していません。'
+        $appHttpText = 'アプリケーションの accesslog (XML) は出力対象外のため集計していません。'
     }
     elseif ($null -eq $http) {
-        $httpText = 'ファイル名に accesslog を含むアプリケーションログがないため、HTTP の 4xx / 5xx は集計していません。'
+        $appHttpText = 'ファイル名に accesslog を含むアプリケーションログもありません。'
     }
     elseif ($null -eq $http[5]) {
-        $httpText = ('XML は {0:N0} 件ありますが、HTTP ステータスを判定できたものはありません。4xx と 5xx の割合は空欄です。' -f $http[0])
+        $appHttpText = ('アプリケーションの accesslog (XML) は {0:N0} 件ありますが、HTTP ステータスを判定できたものはありません。' -f $http[0])
     }
     else {
-        $httpText = ('判定できた HTTP 応答 {0:N0} 件のうち、4xx は {1:N0} 件、5xx は {2:N0} 件で、4xx と 5xx の合計は {3:N2}% です。分母は HTTP 判定数です。3xx はエラーに含めていません。判定できない XML {4:N0} 件はこの割合に入っていません。このツールに HTTP エラー率の合否基準は定義されていません。' -f $http[1], $http[2], $http[3], $http[5], $http[4])
+        $appHttpText = ('アプリケーションの accesslog (XML) では、判定できた {0:N0} 件のうち 4xx が {1:N0} 件、5xx が {2:N0} 件 (4xx と 5xx の合計 {3:N2}%。判定できない XML {4:N0} 件は分母に含めない) です。' -f $http[1], $http[2], $http[3], $http[5], $http[4])
     }
-    $overview.Add(@('HTTP 応答', $httpText, ($null -ne $http -and $http[3] -gt 0)))
+    $httpAlert = $appHttpAlert
+    $mwHttpSum = $null
+    if ($script:optMwAccess -and $mwAccessFiles.Length -gt 0 -and $script:MwAccessTotal -gt 0) { $mwHttpSum = Get-MwAccessCategorySummary }
+    if ($null -ne $mwHttpSum) {
+        $mc = $mwHttpSum.Cats
+        # 主に評価する区分: JMeter (負荷試験のリクエスト)。JMeter の行がない場合は通常リクエスト、どちらもない場合はヘルスチェック
+        $mi = 0
+        if ($mc[0].Total -le 0) { $mi = 2; if ($mc[2].Total -le 0) { $mi = 1 } }
+        $mb = $mc[$mi]
+        $mainLabel = @('JMeter (負荷試験) のリクエスト', 'ヘルスチェックのリクエスト', '通常リクエスト')[$mi]
+        $pct = { param([long]$V) if ($mb.Total -gt 0) { return (100.0 * $V / $mb.Total) } return 0.0 }
+        $parts = New-Object System.Collections.Generic.List[string]
+        $parts.Add(('ミドルウェアの access_log ({0:N0} ファイル、合計 {1:N0} リクエスト) の HTTP ステータスで判断しています。' -f $mwAccessFiles.Length, $mwHttpSum.All.Total))
+        $line = ('{0} {1:N0} 件: 2xx (成功) {2:N0} 件 ({3:N2}%)、3xx (リダイレクト) {4:N0} 件、4xx (クライアントエラー) {5:N0} 件 ({6:N2}%)、5xx (サーバーエラー) {7:N0} 件 ({8:N2}%)' -f $mainLabel, $mb.Total, $mb.B[0], (& $pct $mb.B[0]), $mb.B[1], $mb.B[2], (& $pct $mb.B[2]), $mb.B[3], (& $pct $mb.B[3]))
+        if ($mb.B[4] -gt 0) { $line += ('、その他・不明 {0:N0} 件' -f $mb.B[4]) }
+        $line += ('。エラー率 (4xx + 5xx) は {0:N2}% です (分母はリクエスト数。3xx はエラーに含めない)。' -f (& $pct ($mb.B[2] + $mb.B[3])))
+        $parts.Add($line)
+        $others = New-Object System.Collections.Generic.List[string]
+        for ($ci = 0; $ci -lt 3; $ci++) {
+            if ($ci -eq $mi -or $mc[$ci].Total -le 0) { continue }
+            $others.Add(('{0} {1:N0} 件 (うち 4xx / 5xx {2:N0} 件)' -f $script:MwAccessCatLabels[$ci], $mc[$ci].Total, ($mc[$ci].B[2] + $mc[$ci].B[3])))
+        }
+        if ($others.Count -gt 0) { $parts.Add(('そのほか、' + ($others.ToArray() -join '、') + 'です。')) }
+        if ($mb.B[3] -gt 0) {
+            $parts.Add('5xx はサーバー側 (ミドルウェア・アプリケーション) でリクエストを処理できなかった応答です。発生した時間帯は「MWアクセス_時間帯別」シート、エラー・警告のログはエラー一覧・グラフシートと突き合わせてください。')
+        }
+        elseif ($mb.B[2] -gt 0) {
+            $parts.Add('5xx はありません。4xx はリクエスト側の問題 (URL・パラメーター・認証など) を示すため、シナリオの設定を確認してください。')
+        }
+        else {
+            $parts.Add('4xx / 5xx はなく、すべて 2xx / 3xx で応答しています。')
+        }
+        if ($mc[1].B[2] + $mc[1].B[3] -gt 0) { $parts.Add('ヘルスチェックの 4xx / 5xx は、ELB がタスクを異常と判定した可能性があります。') }
+        $parts.Add(('区分別・ステータスコード別の内訳は「{0}」シートにあります。' -f $script:MwAccessSheetSummary))
+        if ($script:optAccess -and $null -ne $http -and $null -ne $http[5]) { $parts.Add($appHttpText) }
+        $parts.Add('このツールに HTTP エラー率の合否基準は定義されていません。')
+        $httpText = ($parts.ToArray() -join '')
+        $httpAlert = ($mb.B[2] + $mb.B[3] -gt 0) -or ($mc[1].B[2] + $mc[1].B[3] -gt 0) -or $appHttpAlert
+    }
+    else {
+        if (-not $script:optMwAccess) {
+            $httpText = 'MW アクセス集計を出力対象に選んでいないため、ミドルウェアの access_log の HTTP ステータスは集計していません (画面の「MW アクセス集計」、または -Section に mwaccess を指定すると集計します)。'
+        }
+        elseif ($mwAccessFiles.Length -eq 0) {
+            $httpText = '出力対象にミドルウェアの access_log (mid/<ECSタスクID>/access_log*) がないため、ミドルウェアでの HTTP ステータスは集計していません。'
+        }
+        else {
+            $httpText = ('ミドルウェアの access_log ({0:N0} ファイル) に、HTTP ステータスを読めるリクエストの行がありませんでした。' -f $mwAccessFiles.Length)
+        }
+        $httpText += $appHttpText
+        if ($script:optAccess -and $null -ne $http -and $null -ne $http[5]) { $httpText += '3xx はエラーに含めていません。' }
+        $httpText += 'このツールに HTTP エラー率の合否基準は定義されていません。'
+    }
+    $overview.Add(@('HTTP 応答', $httpText, $httpAlert))
 
     if (-not $script:optTask) {
         $taskText = 'タスク負荷分散は出力対象外のため、タスクへの負荷分散は評価していません。'
@@ -9694,7 +9782,7 @@ function Write-LogWorkbook {
     $graphUnitNote = $bucketText
     if ($graphSwitchable) { $graphUnitNote = ('{0} (「グラフ」シートのプルダウンで {1} に切り替えられます)' -f $bucketText, ($unitTexts -join ' / ')) }
     elseif ($droppedUnits.Count -gt 0) { $graphUnitNote = ('{0} (ログ期間が長いため、この単位のみで集計しています)' -f $bucketText) }
-    $graphPeriodNote = ('{0} (「グラフ」シートのプルダウンで {1} に切り替えられます。直近 N 日間は、ログの最終日 {2} を含む N 日間)' -f $periodTexts[$periodInit], ($periodTexts -join ' / '), $lastDayText)
+    $graphPeriodNote = ('{0} (「グラフ」シートのプルダウンで {1} に切り替えられます。{2})' -f $periodTexts[$periodInit], ($periodTexts -join ' / '), $periodRuleText)
     $sqlCondLine = '出力しない (SQL クエリは未選択のため解析していません)'
     if ($script:optSql) { $sqlCondLine = ('SQL 文のあとにカンマ区切りで出力されている実値を ? に埋め込み、そのまま実行できる SQL 文として SQL一覧シートに出力 (置換済 {0:N0} 件 / 未置換 {1:N0} 件)' -f $script:SqlBindCounts[1], $script:SqlBindCounts[2]) }
     $traceCondLine = '出力しない (tracelog 抽出・XML は未選択のため解析していません)'
@@ -9803,7 +9891,7 @@ function Write-LogWorkbook {
 
     if ($script:optAccess -and $accessFiles.Length -gt 0) {
         $r += 2
-        Write-XlsxRow $sheet $r @('■ accesslog の HTTP 応答状況', $null, $null, $null, $null, $null, $null, $null) @($S_SECTION, $S_SECTION, $S_SECTION, $S_SECTION, $S_SECTION, $S_SECTION, $S_SECTION, $S_SECTION) 22
+        Write-XlsxRow $sheet $r @('■ アプリケーションの accesslog (XML) の HTTP 応答状況', $null, $null, $null, $null, $null, $null, $null) @($S_SECTION, $S_SECTION, $S_SECTION, $S_SECTION, $S_SECTION, $S_SECTION, $S_SECTION, $S_SECTION) 22
         $r++
         Write-XlsxRow $sheet $r @('コンテナ', 'ECS サービス', 'XML 件数', 'HTTP 判定数', '4xx 件数', '5xx 件数', '判定不能', '4xx + 5xx (%)') @($S_HEADER, $S_HEADER, $S_HEADER, $S_HEADER, $S_HEADER, $S_HEADER, $S_HEADER, $S_HEADER) 24
         foreach ($group in ($accessFiles | Group-Object Container, Service)) {
@@ -9976,7 +10064,7 @@ function Write-LogWorkbook {
 
     $r += 2
     Write-XlsxRow $sheet $r @('■ シート構成', $null, $null, $null, $null, $null, $null, $null) @($S_SECTION, $S_SECTION, $S_SECTION, $S_SECTION, $S_SECTION, $S_SECTION, $S_SECTION, $S_SECTION) 22
-    $graphGuide = ('エラー／警告の発生件数グラフ (時間帯別・ECS サービス別)。表示期間 ({0}) をプルダウンで切り替えられます' -f ($periodTexts -join ' / '))
+    $graphGuide = ('エラー／警告の発生件数グラフ (時間帯別・ECS サービス別)。表示期間 ({0}。開始はいずれも日付の 0:00) をプルダウンで切り替えられます' -f ($periodTexts -join ' / '))
     if ($graphSwitchable) { $graphGuide += ('。時間帯別のグラフの集計単位 ({0}) も切り替えられます' -f ($unitTexts -join ' / ')) }
     $sheetGuide = @(
         @('グラフ', $graphGuide),
@@ -10157,7 +10245,7 @@ function Write-LogWorkbook {
     Write-XlsxRow $sheet 1 @('エラー・警告 発生件数グラフ') @($S_TITLE) 27
     Write-XlsxRow $sheet 2 @(('{0} ／ ログ期間: {1} (元データは「{2}」シート)' -f $scopeNote, $logPeriodText, $dataSheetName)) @($S_NOTE)
     # 3 行目: 集計単位 (C3。選択肢が 1 つの場合は表示のみ) と表示期間 (F3:G3 を結合) のプルダウン
-    $hint = ('← ▼ から選ぶとグラフが切り替わります。直近 N 日間は、ログの最終日 ({0}) を含む N 日間です' -f $lastDayText)
+    $hint = ('← ▼ から選ぶとグラフが切り替わります。{0}' -f $periodRuleText)
     $unitStyle = $S_UNIT_INPUT
     if (-not $graphSwitchable) {
         $unitStyle = $S_UNIT_LABEL
@@ -10169,7 +10257,7 @@ function Write-LogWorkbook {
     if ($graphSwitchable) {
         $validations.Add(($dvFormat -f '時間帯の集計単位', ('{0} から選ぶと、時間帯別のグラフの集計単位が切り替わります。' -f ($unitTexts -join ' / ')), 'C3', ($unitTexts -join ',')))
     }
-    $validations.Add(($dvFormat -f '表示期間', ('{0} から選ぶと、グラフに表示する期間が切り替わります。直近 N 日間は、ログの最終日 ({1}) を含む N 日間です。' -f ($periodTexts -join ' / '), $lastDayText), 'F3:G3', ($periodTexts -join ',')))
+    $validations.Add(($dvFormat -f '表示期間', ('{0} から選ぶと、グラフに表示する期間が切り替わります。開始はいずれも日付の 0:00 です (最終日 = {1} の 0:00 から)。' -f ($periodTexts -join ' / '), $lastDayText), 'F3:G3', ($periodTexts -join ',')))
     $validationXml = ('<dataValidations count="{0}">' -f $validations.Count) + ($validations.ToArray() -join '') + '</dataValidations>'
 
     # 選んだ表示期間・集計単位に連動する文字列の数式の部品
@@ -11003,7 +11091,7 @@ function Write-LogWorkbook {
     $sheet = Open-XlsxSheet -Zip $xlsx -Name $dataSheetName -ColWidths $widths
     Write-XlsxRow $sheet 1 @('グラフデータ') @($S_TITLE) 27
     Write-XlsxRow $sheet 2 @($scopeNote) @($S_NOTE)
-    Write-XlsxRow $sheet 3 @(('ECS サービス別の発生件数は表示期間 ({0}) ごと、時間帯別の発生件数は集計単位 ({1}) ごとの表を横に並べています。グラフには「グラフ」シートで選んだ表示期間・集計単位の部分を表示します (直近 N 日間は、ログの最終日 {2} を含む N 日間)。' -f ($periodTexts -join ' / '), ($unitTexts -join ' / '), $lastDayText)) @($S_NOTE)
+    Write-XlsxRow $sheet 3 @(('ECS サービス別の発生件数は表示期間 ({0}) ごと、時間帯別の発生件数は集計単位 ({1}) ごとの表を横に並べています。グラフには「グラフ」シートで選んだ表示期間・集計単位の部分を表示します。時間帯別の表は、ログの最初の日の 0:00 から、ログの最終時刻を含む区間までです ({2})。' -f ($periodTexts -join ' / '), ($unitTexts -join ' / '), $periodRuleText)) @($S_NOTE)
 
     # ECS サービス別 (表示期間ごと)
     $vals = New-Object object[] $nCols
@@ -11015,10 +11103,7 @@ function Write-LogWorkbook {
         $c0 = $p * $tableStride
         for ($m = 0; $m -le $nV; $m++) { $secStyles[$c0 + $m] = $S_SECTION; $hdrStyles[$c0 + $m] = $S_HEADER; $rowStyles[$c0 + $m] = $S_INT }
         $rowStyles[$c0] = $S_TEXT
-        $vals[$c0] = '■ ECS サービス別 発生件数 (すべて)'
-        if ($graphPeriods[$p].Days -gt 0) {
-            $vals[$c0] = ('■ ECS サービス別 発生件数 ({0}: {1} ～)' -f $graphPeriods[$p].Text, (New-Object datetime($graphPeriods[$p].Start)).ToString('yyyy/MM/dd HH:mm'))
-        }
+        $vals[$c0] = ('■ ECS サービス別 発生件数 ({0}: {1} ～)' -f $graphPeriods[$p].Text, (New-Object datetime($graphPeriods[$p].Start)).ToString('yyyy/MM/dd HH:mm'))
     }
     Write-XlsxRow $sheet ($svcHeaderRow - 1) $vals $secStyles 22
     for ($p = 0; $p -lt $graphPeriods.Count; $p++) {
