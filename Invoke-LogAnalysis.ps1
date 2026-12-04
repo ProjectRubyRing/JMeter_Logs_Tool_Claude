@@ -117,7 +117,9 @@
 .PARAMETER PeriodDays
     (互換のため受け付けますが、使用しません。) グラフ・グラフデータ・タスク負荷グラフ・タスク負荷データの時間軸は、
     ログの終了日 (最終時刻の日付) の 0:00 から、ログの最終時刻を含む区間までに固定です。
-    終了日より前のログはグラフの対象外です (件数はグラフシートとサマリーに注記します。分析・一覧シートには含みます)。
+    すべての分析・一覧シートとサマリーの件数も、同じ対象期間 (ログの終了日の 0:00 ～ 終了時刻) の記録だけを集計します。
+    終了時刻 = 読み込んだ出力対象のログ (検索のみのファイルは除く) のタイムスタンプの最大値。期間外として除いた件数は
+    サマリーの解析条件「対象期間外 (集計から除外)」と、対象ファイルシートの「対象期間外 (除外件数)」に出力します。
 
 .PARAMETER MaxDetailRows
     エラー一覧／警告一覧の各シートに出力する最大行数 (既定値 50000)。
@@ -2363,6 +2365,30 @@ function Open-CheckpointWriter {
     return $bw
 }
 
+function Get-CheckpointSpanPath {
+    # 再開用ファイル (000001.ckpt) のタイムスタンプの範囲を保存するファイル (000001.span)
+    param([string]$Path)
+    return ([IO.Path]::ChangeExtension($Path, '.span'))
+}
+
+function Write-CheckpointSpan {
+    # 再開用ファイルのタイムスタンプの最初・最後 (Ticks) を保存する (対象期間を集計の前に決めるため)
+    param([string]$Path, [long]$First, [long]$Last)
+    [IO.File]::WriteAllText((Get-CheckpointSpanPath $Path), ('{0} {1}' -f $First, $Last), $script:Utf8NoBom)
+}
+
+function Read-CheckpointSpan {
+    # 保存したタイムスタンプの範囲 @(最初, 最後) (ない・読めない場合は $null)
+    param([string]$Path)
+    $p = Get-CheckpointSpanPath $Path
+    if (-not [IO.File]::Exists($p)) { return $null }
+    try {
+        $parts = [IO.File]::ReadAllText($p, $script:Utf8NoBom).Trim().Split(' ')
+        return @([long]$parts[0], [long]$parts[1])
+    }
+    catch { return $null }
+}
+
 function Open-CheckpointReader {
     param([string]$Path)
     $fs = New-Object System.IO.FileStream($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read, 65536)
@@ -2846,6 +2872,13 @@ function Write-TaskLoadRecord {
     }
 }
 
+function Add-WinOut {
+    # 対象期間 (ログの終了日の 0:00 ～ 終了時刻) の外として集計から除いた件数を数える (種類ごと・ファイルごと)
+    param($File, [string]$Key, [long]$Count)
+    $script:WinOut[$Key] = [long]$script:WinOut[$Key] + $Count
+    $File.WinOut += $Count
+}
+
 function Read-Checkpoint {
     # 再開用ファイルを読み戻し、集計に反映する
     param($File, [string]$Path)
@@ -2853,6 +2886,10 @@ function Read-Checkpoint {
     $isMw = ($File.Kind -eq 'MW')
     $script:GcFileFirst = -1
     $script:GcFileSpFirst = -1
+    # 対象期間 (ログの終了日の 0:00 ～ 終了時刻) の外の記録は集計しない (時刻不明 = Ticks 0 以下の記録は残す)
+    $wOn = $script:WinOn
+    $wS = $script:WinStart
+    $wE = $script:WinEnd
     try {
         if ($br.ReadString() -cne $script:CkptMagic) { throw "再開用ファイルの形式が不正です: $Path" }
         [void]$br.ReadString()
@@ -2878,6 +2915,12 @@ function Read-Checkpoint {
                 $el = $br.ReadInt32()
                 $th = $br.ReadString()
                 $ind = $br.ReadString()
+                if ($wOn -and $ticks -gt 0 -and ($ticks -lt $wS -or $ticks -gt $wE)) {
+                    $wk = 'AP|' + $cls
+                    if ($isMw) { $wk = 'MW|' + $cls }
+                    Add-WinOut $File $wk 1
+                    continue
+                }
                 $time = [datetime]::new($ticks)
                 if ($isMw -and $cls -eq 'ERROR') {
                     # MW エラー: マージ前の行として登録し、1 行マージの判定にかける (まとめた結果を件数・グラフ・マージ後のシートに反映する)
@@ -2894,6 +2937,7 @@ function Read-Checkpoint {
                 $sql = $br.ReadString()
                 $tpl = $br.ReadString()
                 $bind = $br.ReadByte()
+                if ($wOn -and $ticks -gt 0 -and ($ticks -lt $wS -or $ticks -gt $wE)) { Add-WinOut $File 'SQL' 1; continue }
                 Add-SqlRecord $File ([datetime]::new($ticks)) $ln $sql $tpl $bind
             }
             elseif ($tag -eq 3) {
@@ -2901,6 +2945,7 @@ function Read-Checkpoint {
                 $ln = $br.ReadInt32()
                 $wi = $br.ReadString()
                 $text = $br.ReadString()
+                if ($wOn -and $ticks -gt 0 -and ($ticks -lt $wS -or $ticks -gt $wE)) { Add-WinOut $File 'SEARCH' 1; continue }
                 Add-SearchHit $File $ticks $ln $wi $text
             }
             elseif ($tag -eq 4) {
@@ -2908,6 +2953,7 @@ function Read-Checkpoint {
                 $ln = $br.ReadInt32()
                 $wi = $br.ReadString()
                 $text = $br.ReadString()
+                if ($wOn -and $ticks -gt 0 -and ($ticks -lt $wS -or $ticks -gt $wE)) { Add-WinOut $File 'TRACE' 1; continue }
                 Add-TraceHit $File $ticks $ln $wi $text
             }
             elseif ($tag -eq 5) {
@@ -2927,6 +2973,7 @@ function Read-Checkpoint {
                     $axValues[$ai] = $br.ReadString()
                 }
                 $httpStatus = $br.ReadUInt16()
+                if ($wOn -and $ticks -gt 0 -and ($ticks -lt $wS -or $ticks -gt $wE)) { Add-WinOut $File 'ACCESS' 1; continue }
                 Add-AccessRow $File $ticks $ln $axRoot $axNote $axOther $axRaw $axFlag $axNames $axValues $httpStatus
                 $script:CalAccessReplay += [System.Diagnostics.Stopwatch]::GetTimestamp() - $calT0
             }
@@ -2978,6 +3025,7 @@ function Read-Checkpoint {
                 for ($ti = 0; $ti -lt $n; $ti++) {
                     $mk = $br.ReadInt64()
                     $mc = $br.ReadInt32()
+                    if ($wOn -and ($mk -lt ($wS - ($wS % $script:MinuteTicks)) -or $mk -gt $wE)) { Add-WinOut $File 'TASK' $mc; continue }
                     $arr = $null
                     if (-not $tl.Min.TryGetValue($mk, [ref]$arr)) { $arr = New-Object int[] $tl.Width; $tl.Min.Add($mk, $arr) }
                     $arr[$li] += $mc
@@ -3003,6 +3051,13 @@ function Read-Checkpoint {
                 $n = $br.ReadInt32()
                 for ($ti = 0; $ti -lt $n; $ti++) {
                     $mk = $br.ReadInt64()
+                    if ($wOn -and ($mk -lt ($wS - ($wS % $script:MinuteTicks)) -or $mk -gt $wE)) {
+                        # 期間外の分: 値は読み捨てる (リクエスト数を除外件数に数える)
+                        $mv = $br.ReadInt32()
+                        for ($q = 1; $q -lt 4; $q++) { [void]$br.ReadInt32() }
+                        Add-WinOut $File 'TASK' $mv
+                        continue
+                    }
                     $arr = $null
                     if (-not $tl.Min.TryGetValue($mk, [ref]$arr)) { $arr = New-Object int[] $tl.Width; $tl.Min.Add($mk, $arr) }
                     for ($q = 0; $q -lt 4; $q++) {
@@ -3029,6 +3084,7 @@ function Read-Checkpoint {
                     $txNames[$ti] = $br.ReadString()
                     $txValues[$ti] = $br.ReadString()
                 }
+                if ($wOn -and $ticks -gt 0 -and ($ticks -lt $wS -or $ticks -gt $wE)) { Add-WinOut $File 'TRACEXML' 1; continue }
                 Add-TraceXmlRow $File $ticks $ln $txRoot $txNote $txOther $txRaw $txFlag $txNames $txValues
                 $script:CalTraceReplay += [System.Diagnostics.Stopwatch]::GetTimestamp() - $calT0
             }
@@ -3043,6 +3099,8 @@ function Read-Checkpoint {
                     $mCnt = $br.ReadInt32()
                     $mFirst = $br.ReadInt64()
                     $mLast = $br.ReadInt64()
+                    # 1 時間の区間の開始が終了時刻より後、または区間の最後の時刻が対象期間の開始より前のものは期間外
+                    if ($wOn -and $mHour -gt 0 -and ($mHour -gt $wE -or ($mLast -gt 0 -and $mLast -lt $wS) -or ($mLast -le 0 -and $mHour -lt $wS))) { Add-WinOut $File 'MWACCESS' $mCnt; continue }
                     Add-MwAccessAgg $File $mCat $mHour $mIp $mSt $mCnt $mFirst $mLast
                 }
             }
@@ -4091,6 +4149,7 @@ function Complete-GcFile {
         $w.Write([byte]10)
         $w.Write([long]$File.Entry.LastWriteTime.DateTime.Ticks)
         $w.Write([double]$script:GcLastUptime)
+        $script:GcAnchorTicks = [long]$File.Entry.LastWriteTime.DateTime.Ticks
     }
 }
 
@@ -4173,6 +4232,7 @@ function Add-GcEvent {
     # 再開用ファイルから読み戻した GC イベント 1 件を、JVM に登録する
     param($File, [long]$Ticks, [double]$Uptime, [int]$LineNo, [int]$Id, [int]$Cat, [string]$Type, [string]$Cause, [int]$Flags, [string]$Note, [string]$Raw, [double[]]$N)
     $jvm = Get-GcJvm $File
+    $script:GcFileByRel[$File.RelPath] = $File
     if ($script:GcFileFirst -lt 0) { $script:GcFileFirst = $jvm.Events.Count }
     $jvm.Events.Add(@($Ticks, $Uptime, $Cat, $Type, $Cause, $Id, $File.RelPath, $LineNo, $Flags, $Note, $Raw, $N))
     if ($Cat -le $script:GcCatConc) {
@@ -4401,6 +4461,32 @@ function Complete-GcJvm {
     param($Jvm)
     $Jvm.Done = $true
     Resolve-GcJvmInfo $Jvm
+    if ($script:WinOn) {
+        # 対象期間 (ログの終了日の 0:00 ～ 終了時刻) の外の GC イベント・安全点の停止は集計しない
+        # (稼働時間だけのログは、更新日時から復元した時刻で判定する。時刻不明のものは従来どおり集計しない)
+        $kept = New-Object System.Collections.Generic.List[object]
+        foreach ($ev in $Jvm.Events) {
+            $t = [long]$ev[0]
+            if ($t -gt 0 -and ($t -lt $script:WinStart -or $t -gt $script:WinEnd)) {
+                if ([int]$ev[2] -le $script:GcCatConc) {
+                    $script:GcEventTotal--
+                    $gf = $script:GcFileByRel[[string]$ev[6]]
+                    if ($null -ne $gf) { $gf.GcEvents--; Add-WinOut $gf 'GC' 1 }
+                    else { $script:WinOut['GC'] = [long]$script:WinOut['GC'] + 1 }
+                }
+                continue
+            }
+            $kept.Add($ev)
+        }
+        $Jvm.Events = $kept
+        $keptSp = New-Object System.Collections.Generic.List[object]
+        foreach ($sp in $Jvm.Safepoints) {
+            $t = [long]$sp[0]
+            if ($t -gt 0 -and ($t -lt $script:WinStart -or $t -gt $script:WinEnd)) { continue }
+            $keptSp.Add($sp)
+        }
+        $Jvm.Safepoints = $keptSp
+    }
     $evs = $Jvm.Events
     $n = $evs.Count
 
@@ -6194,10 +6280,19 @@ function New-TaskGroup {
             $cur = [long]0; [void]$totalHour.TryGetValue($hk, [ref]$cur); $totalHour[$hk] = $cur + $v
         }
         # 稼働期間: ログの期間 (ファイルの最初・最後の時刻) とリクエストの期間を合わせた範囲 (分単位)
+        #   ファイルの期間は対象期間 (ログの終了日の 0:00 ～ 終了時刻) の範囲に切り詰める (対象期間の外だけのファイルは含めない)
         $lf = [long]::MaxValue; $ll = [long]0
         foreach ($f in $t.Files) {
-            if ($null -ne $f.First -and $f.First.Ticks -lt $lf) { $lf = $f.First.Ticks }
-            if ($null -ne $f.Last -and $f.Last.Ticks -gt $ll) { $ll = $f.Last.Ticks }
+            $ff = [long]0; $fz = [long]0
+            if ($null -ne $f.First) { $ff = $f.First.Ticks }
+            if ($null -ne $f.Last) { $fz = $f.Last.Ticks }
+            if ($script:WinOn) {
+                if (($fz -gt 0 -and $fz -lt $script:WinStart) -or ($ff -gt $script:WinEnd)) { continue }
+                if ($ff -gt 0 -and $ff -lt $script:WinStart) { $ff = $script:WinStart }
+                if ($fz -gt $script:WinEnd) { $fz = $script:WinEnd }
+            }
+            if ($ff -gt 0 -and $ff -lt $lf) { $lf = $ff }
+            if ($fz -gt $ll) { $ll = $fz }
         }
         if ($total -gt 0) {
             if ($tf -lt $lf) { $lf = $tf }
@@ -6662,7 +6757,7 @@ function Get-TaskBuckets {
     #   区間は表示の開始時刻 (DispFirst。グラフと同じ、ログの終了日の 0:00) から Unit ごとに区切り、DispLast を含む区間までとする
     #   Align: (互換のため残している引数。区間の開始は DispFirst にそろえる)
     #   値は double の配列で、タスクが稼働していない区間 (ログの期間外) は NaN (グラフでは線を描かず、表では空欄にする)
-    #   FirstTicks / LastTicks: 期間を指定する場合 (タスク負荷時間帯シートは、サービスの期間全体を日付の 0:00 から出力する)
+    #   FirstTicks / LastTicks: 期間を指定する場合 (タスク負荷時間帯シートは、対象期間内のサービスの期間を日付の 0:00 から出力する)
     param($G, [long]$Unit, [object[]]$Shown, [object[]]$Others, [long]$Align = 0, [long]$FirstTicks = -1, [long]$LastTicks = -1)
     $first = $G.DispFirst
     $lastT = $G.DispLast
@@ -7552,7 +7647,7 @@ function Write-TaskDataSheet {
     $sheet = Open-XlsxSheet -Zip $Xlsx -Name $script:TaskSheetData -ColWidths $widths
     $sheet.Def.TitleRow = 0
     Write-XlsxRow $sheet 1 @('タスク負荷データ (タスク負荷グラフの元データ)') @($script:S_TITLE) 27
-    Write-XlsxRow $sheet 2 @(('{0} ／ 時系列は {1}ごとに集計 (ログの終了日の 0:00 から、ログの最終時刻を含む区間まで。グラフシートと同じ時間帯。それより前のリクエストは タスク負荷分散・タスク負荷時間帯シートを参照)' -f $script:scopeNote, $script:taskUnitText)) @($script:S_NOTE)
+    Write-XlsxRow $sheet 2 @(('{0} ／ 時系列は {1}ごとに集計 (ログの終了日の 0:00 から、ログの最終時刻を含む区間まで。グラフシートと同じ時間帯。すべてのシートが同じ対象期間)' -f $script:scopeNote, $script:taskUnitText)) @($script:S_NOTE)
     Write-XlsxRow $sheet 3 @(('※「{0}」シートのグラフがこの表を行・列の位置で参照しています。行・列の挿入・削除・並べ替えはしないでください (絞り込みは可能)。' -f $script:TaskSheetChart)) @($script:S_NOTE)
     Write-TaskSection $sheet 4 '■ 全サービスの比較 (ピーク 1 分・タスクごとの割合)' 7
     $hdr = $script:S_HEADER
@@ -8233,6 +8328,8 @@ try {
             Analyze = $analyze; NeedRead = $fNeedRead; NeedEvents = $fNeedEvents; NeedSql = $fNeedSql
             FormatKey = (Get-FormatKey $kind $logEntry.Name); Format = '-'; FormatBy = '-'; CkName = ''
             Lines = 0; First = $null; Last = $null; Err = 0; Warn = 0; Sql = 0; Hits = 0; Note = ''; Seq = 0
+            WinOut = [long]0             # 対象期間の外として集計から除いた件数
+            SpanFirst = [long]0; SpanLast = [long]0    # タイムスタンプの最初・最後 (Ticks。0 = なし)。対象期間 (ログの終了日の 0:00 ～ 終了時刻) の決定に使う
             RawErr = 0                    # MW エラーの 1 行マージ前の行数
             # tracelog 抽出の対象か (出力対象のログのうち、ファイル名に tracelog を含むもの)
             Trace = $fTrace; TraceHits = 0
@@ -8377,7 +8474,7 @@ try {
             throw "作業フォルダーに別用途の signature.txt があります。別の -WorkPath を指定してください: $workDir"
         }
     }
-    $checkpoints = @([IO.DirectoryInfo]::new($workDir).GetFiles() | Where-Object { $_.Name -imatch '^[0-9]{6,}\.ckpt(?:\.tmp)?$' })
+    $checkpoints = @([IO.DirectoryInfo]::new($workDir).GetFiles() | Where-Object { $_.Name -imatch '^[0-9]{6,}\.(?:ckpt(?:\.tmp)?|span)$' })
     if ($checkpoints.Count -gt 0 -and $null -eq $prevSig) {
         throw "識別情報のないチェックポイントと名前が重複します。別の -WorkPath を指定してください: $workDir"
     }
@@ -8454,7 +8551,9 @@ try {
         # ----- 前回の実行で解析済みのファイルは読み飛ばす -----
         if (Test-Path -LiteralPath $ckFinal) {
             $hd = Read-CheckpointHeader $ckFinal
-            if ($null -ne $hd -and $hd.ZipPath -ceq $f.ZipPath -and $hd.Size -eq $f.Size -and $hd.Analyze -eq $f.Analyze) {
+            $span = Read-CheckpointSpan $ckFinal
+            if ($null -ne $hd -and $null -ne $span -and $hd.ZipPath -ceq $f.ZipPath -and $hd.Size -eq $f.Size -and $hd.Analyze -eq $f.Analyze) {
+                $f.SpanFirst = $span[0]; $f.SpanLast = $span[1]
                 # 形式の判定結果を引き継ぐ
                 if (($hd.FormatBy -eq 'new' -or $hd.FormatBy -eq 'cache') -and -not $formatCache.ContainsKey($f.FormatKey)) {
                     $formatCache[$f.FormatKey] = $LogFormatById[$hd.FormatId]
@@ -8500,6 +8599,7 @@ try {
         $lastTicks = [long]0
         $firstTicks = [long]::MaxValue
         $maxTicks = [long]0
+        $script:GcAnchorTicks = [long]0
         $parsedTime = [datetime]::MinValue
         $prevTs23 = ''; $prevTime23 = [datetime]::MinValue
         $prevTs19 = ''; $prevTime19 = [datetime]::MinValue
@@ -9231,7 +9331,14 @@ try {
                 $script:Ckpt = $null
             }
         }
-        # 最後まで書き出せたファイルのみ「解析済み」として確定する
+        # 最後まで書き出せたファイルのみ「解析済み」として確定する (タイムスタンプの範囲を先に保存する。範囲のない再開用ファイルは再解析する)
+        # 稼働時間だけの GC ログは、最後の行の時刻 = zip エントリの更新日時 (時刻の基準) を最終時刻に含める
+        $spanLast = $maxTicks
+        if ($script:GcAnchorTicks -gt $spanLast) { $spanLast = $script:GcAnchorTicks }
+        $spanFirst = $firstTicks
+        if ($spanFirst -le 0) { $spanFirst = $spanLast }
+        $f.SpanFirst = $spanFirst; $f.SpanLast = $spanLast
+        Write-CheckpointSpan $ckFinal $spanFirst $spanLast
         Move-CompletedFile $ckTmp $ckFinal
 
         $doneBytes += [long]$f.Size
@@ -9341,6 +9448,7 @@ $script:GcJvmMap = @{}
 $script:GcCur = $null
 $script:GcEventTotal = 0
 $script:GcListTotal = 0
+$script:GcFileByRel = @{}
 $script:GcListRows = New-Object 'System.Collections.Generic.List[object[]]'
 $script:GcListUsed = New-Object bool[] $GcListWidth
 $script:GcListSeq = [long]0
@@ -9348,6 +9456,22 @@ $script:GcFileFirst = -1
 $script:GcFileSpFirst = -1
 # タスク負荷分散: 集計元・コンテナ・サービス・タスクごとの分ごとの件数 (Get-TaskLoad)
 $script:TaskLoads = New-Object 'System.Collections.Generic.Dictionary[string,object]' ([System.StringComparer]::OrdinalIgnoreCase)
+
+# ----- 対象期間: ログの終了日の 0:00 ～ 終了時刻 -----
+#   終了時刻 = 読み込んだ出力対象のログ (検索のみのファイルは除く) のタイムスタンプの最大値 (各ファイルの最終時刻の最大)。
+#   グラフと同じく、すべての分析・一覧シートとサマリーの件数は、この期間の記録だけを集計する (時刻不明の記録は残す)
+$script:WinOn = $false
+$script:WinStart = [long]0
+$script:WinEnd = [long]0
+$script:WinOut = @{}
+$winEndFile = $null
+foreach ($f in $files) {
+    if ($f.Analyze -and $f.NeedRead -and $f.SpanLast -gt $script:WinEnd) { $script:WinEnd = $f.SpanLast; $winEndFile = $f }
+}
+if ($script:WinEnd -gt 0) {
+    $script:WinOn = $true
+    $script:WinStart = (New-Object datetime($script:WinEnd)).Date.Ticks
+}
 
 Write-Host '[3/4] 解析結果を集計しています'
 $fileNo = 0
@@ -9399,6 +9523,33 @@ $logPeriodText = '不明 (時刻を特定できるログなし)'
 if ($hasLogPeriod) {
     $logPeriodText = '{0} ～ {1}' -f $periodFirst.ToString('yyyy/MM/dd HH:mm:ss'), $periodLast.ToString('yyyy/MM/dd HH:mm:ss')
 }
+# 対象期間 (ログの終了日の 0:00 ～ 終了時刻)。ファイル全体の期間は「ログの全期間 (参考)」として残す
+$logFullText = $logPeriodText
+$winRangeText = '全期間 (時刻を特定できるログがないため、期間で絞り込んでいません)'
+$winEndText = '-'
+if ($script:WinOn) {
+    $winRangeText = '{0} ～ {1}' -f (New-Object datetime($script:WinStart)).ToString('yyyy/MM/dd HH:mm:ss'), (New-Object datetime($script:WinEnd)).ToString('yyyy/MM/dd HH:mm:ss')
+    $winEndText = ('終了時刻 = 読み込んだ出力対象のログのタイムスタンプの最大値 ({0} の {1})' -f $winEndFile.ZipPath, (New-Object datetime($script:WinEnd)).ToString('yyyy/MM/dd HH:mm:ss'))
+    if ($hasLogPeriod) {
+        if ($periodFirst.Ticks -lt $script:WinStart) { $periodFirst = New-Object datetime($script:WinStart) }
+        if ($periodLast.Ticks -gt $script:WinEnd) { $periodLast = New-Object datetime($script:WinEnd) }
+        $logPeriodText = '{0} ～ {1}' -f $periodFirst.ToString('yyyy/MM/dd HH:mm:ss'), $periodLast.ToString('yyyy/MM/dd HH:mm:ss')
+    }
+}
+# 対象期間の外として集計から除いた件数 (種類ごと)
+$winOutLabels = [ordered]@{
+    'AP|ERROR' = 'AP エラー'; 'AP|WARN' = 'AP 警告'; 'MW|ERROR' = 'MW エラー (マージ前の行)'; 'MW|WARN' = 'MW 警告'
+    'SQL' = 'SQL'; 'SEARCH' = '検索結果'; 'TRACE' = 'tracelog 抽出'; 'TRACEXML' = 'tracelog XML'; 'ACCESS' = 'accesslog'
+    'TASK' = 'タスク負荷 (行・リクエスト)'; 'MWACCESS' = 'MW アクセス (リクエスト)'; 'GC' = 'GC'
+}
+$winOutParts = New-Object System.Collections.Generic.List[string]
+$winOutTotal = [long]0
+foreach ($wk in $winOutLabels.Keys) {
+    $wn = [long]$script:WinOut[$wk]
+    if ($wn -gt 0) { $winOutParts.Add(('{0} {1:N0} 件' -f $winOutLabels[$wk], $wn)); $winOutTotal += $wn }
+}
+$winOutText = 'なし'
+if ($winOutParts.Count -gt 0) { $winOutText = ($winOutParts.ToArray() -join ' / ') }
 # 時刻不明のイベントに補った日付は、グラフに件数を残すための軸範囲だけに使う。
 foreach ($group in $script:Groups.Values) {
     if ($null -eq $periodFirst -or $group.First -lt $periodFirst) { $periodFirst = $group.First }
@@ -9412,14 +9563,14 @@ $lastDayText = '不明'
 $firstDayText = '不明'
 if ($hasLogPeriod) { $lastDayText = $periodLast.ToString('yyyy/MM/dd'); $firstDayText = $periodFirst.ToString('yyyy/MM/dd') }
 # 表示期間の決め方 (グラフ・グラフデータ・タスク負荷グラフ・タスク負荷データ・サマリーの注記で共通)
-$periodRuleText = ('時間軸は、ログの終了日 ({0}) の 0:00 から、ログの最終時刻を含む区間までです (終了日より前のログはグラフの対象外。分析・一覧シートには含みます)' -f $lastDayText)
+$periodRuleText = ('時間軸は、ログの終了日 ({0}) の 0:00 から、ログの最終時刻を含む区間までです (すべての分析・一覧シートも同じ対象期間で集計しています)' -f $lastDayText)
 
 # グラフ (時間帯別の推移) の集計単位
 #   1 時間 / 30 分 / 10 分 (-BucketMinutes などで標準以外の単位を指定した場合はその単位も) ごとに集計して「グラフデータ」シートに表を出力し、
 #   「グラフ」シートのプルダウンで、グラフに表示する集計単位を切り替えられるようにする
 #   時間軸 (グラフ・グラフデータ・タスク負荷グラフ・タスク負荷データで共通):
 #     開始 = ログの終了日 (最終時刻の日付) の 0:00 ($graphDayFirst)。終了 = ログの最終時刻を含む区間
-#     (終了日より前のログはグラフの対象外。件数は $graphOutside に数え、グラフシートに注記する)
+#     (対象期間の外の記録は集計の時点で除いているため、$graphOutside は通常 0。残った場合はグラフシートに注記する)
 $firstMinute = $periodFirst.Ticks - ($periodFirst.Ticks % $MinuteTicks)
 $lastMinute = $periodLast.Ticks - ($periodLast.Ticks % $MinuteTicks)
 $graphDayFirst = $periodLast.Date.Ticks
@@ -9688,7 +9839,7 @@ Write-Host ('[4/4] レポートを出力しています: {0}' -f $outFull)
 
 $scopeContainerText = (($scopeContainers | ForEach-Object { $ContainerLabel[$_] }) -join '、')
 $scopeServiceText = ($scopeServices -join '、')
-$scopeNote = ('対象: {0} ／ {1}' -f $scopeContainerText, $scopeServiceText)
+$scopeNote = ('対象: {0} ／ {1} ／ 対象期間: {2}' -f $scopeContainerText, $scopeServiceText, $winRangeText)
 $generatedAt = Get-Date
 $traceXmlModeText = 'XML を Excel 表に展開 (ErrorFlag は専用列に強調表示)'
 if (-not $script:TraceXmlExpand) { $traceXmlModeText = 'XML は文字列のまま (ErrorFlag のみ専用列に強調表示)' }
@@ -9890,7 +10041,7 @@ function Get-LogReportNotes {
 
     $timed = 0
     foreach ($f in $files) { if ($null -ne $f.First) { $timed++ } }
-    $periodNote = ('ログ期間は {0} です。時刻を特定できたファイルは {1:N0} / {2:N0} です。' -f $logPeriodText, $timed, $files.Length)
+    $periodNote = ('対象期間は {0} (ログの終了日の 0:00 ～ 終了時刻) です。{1}。すべてのシートの件数はこの期間の記録だけを集計しています (時刻不明の記録は残しています)。対象期間外として除いた件数: {2}。ログの全期間 (参考) は {3}、時刻を特定できたファイルは {4:N0} / {5:N0} です。' -f $winRangeText, $winEndText, $winOutText, $logFullText, $timed, $files.Length)
     if ($files.Length -gt $timed) { $periodNote += (' 時刻のない {0:N0} ファイルはログ期間に含まれません。' -f ($files.Length - $timed)) }
     $periodNote += ' 時刻のないエラー行に補った日付は、件数には残し、ログ期間からは除いています。'
     $quality.Add(@('時刻の範囲', $periodNote, $false))
@@ -9992,7 +10143,7 @@ function Write-LogWorkbook {
     $r = 1
     Write-XlsxRow $sheet $r @('ログ調査レポート') @($S_TITLE) 30
     $r++
-    Write-XlsxRow $sheet $r @(('生成日時: {0}  ／  対象: {1} ／ {2}  ／  ログ期間: {3}' -f $generatedAt.ToString('yyyy/MM/dd HH:mm:ss'), $scopeContainerText, $scopeServiceText, $logPeriodText)) @($S_NOTE)
+    Write-XlsxRow $sheet $r @(('生成日時: {0}  ／  対象: {1} ／ {2}  ／  対象期間: {3}' -f $generatedAt.ToString('yyyy/MM/dd HH:mm:ss'), $scopeContainerText, $scopeServiceText, $winRangeText)) @($S_NOTE)
     $reportNotes = Get-LogReportNotes
     $r += 2
     Write-XlsxRow $sheet $r @('■ 総合評価', $null, $null, $null, $null, $null, $null, $null) @($S_SECTION, $S_SECTION, $S_SECTION, $S_SECTION, $S_SECTION, $S_SECTION, $S_SECTION, $S_SECTION) 22
@@ -10027,7 +10178,9 @@ function Write-LogWorkbook {
         @('対象コンテナ', $scopeContainerText),
         @('対象 ECS サービス', $scopeServiceText),
         @('出力カテゴリ', $selectedSectionText),
-        @('ログ期間', $logPeriodText),
+        @('対象期間', ('{0} (ログの終了日の 0:00 ～ 終了時刻。すべての分析・一覧シート・件数はこの期間で集計) ／ {1}' -f $winRangeText, $winEndText)),
+        @('対象期間外 (集計から除外)', $winOutText),
+        @('ログの全期間 (参考)', $logFullText),
         @('対象ファイル数 / 総行数', ('{0:N0} ファイル / {1:N0} 行' -f $files.Count, $totalLines)),
         @('読み込みエラー', ('{0:N0} ファイル' -f $partialFiles.Length)),
         @('グラフの集計単位', $graphUnitNote),
@@ -11429,13 +11582,15 @@ function Write-LogWorkbook {
         if ($f.Analyze -and -not $f.NeedRead) { $linesVal = $null }
         if (-not $f.NeedEvents) { $errVal = $null; $warnVal = $null }
         if (-not $f.NeedSql) { $sqlVal = $null }
+        $winOutVal = $null
+        if ($script:WinOn -and $f.NeedRead) { $winOutVal = $f.WinOut }
         $rows.Add(@($KindLabel[$f.Kind], $f.Container, $f.Service, $f.Task, $f.ZipPath, $f.Size, $linesVal, $f.First, $f.Last, $errVal, $warnVal, $sqlVal, $f.Note,
-                $mode, $f.Format, $f.FormatBy, $f.Hits, $traceHits, $accessRows, $rawErr, $gcEv, $taskInfo, $f.TaskReq))
+                $mode, $f.Format, $f.FormatBy, $f.Hits, $traceHits, $accessRows, $rawErr, $gcEv, $taskInfo, $f.TaskReq, $winOutVal))
     }
     # 調査対象から除外したファイル (読み込んでいないため、パスとサイズのみ)
     foreach ($x in $excludedFiles) {
         $rows.Add(@('-', $x.Container, $x.Service, '-', $x.ZipPath, $x.Size, $null, $null, $null, $null, $null, $null, 'mid 配下の perf フォルダー内のため調査対象外',
-                '除外', '-', '-', $null, $null, $null, $null, $null, $null, $null))
+                '除外', '-', '-', $null, $null, $null, $null, $null, $null, $null, $null))
     }
     $cols = New-Object System.Collections.Generic.List[object]
     $cols.Add(@{ H = 'No'; W = 6; S = $S_INT; I = -1 })
@@ -11463,11 +11618,13 @@ function Write-LogWorkbook {
         $cols.Add(@{ H = ('リクエスト数' + "`n" + '(タスク負荷分散)'); W = 13; S = $S_INT; I = 22 })
     }
     if ($hasSearch) { $cols.Add(@{ H = '検索一致行数'; W = 13; S = $S_INT; I = 16 }) }
+    if ($script:WinOn) { $cols.Add(@{ H = ('対象期間外' + "`n" + '(除外件数)'); W = 12; S = $S_INT; I = 23 }) }
     $cols.Add(@{ H = '備考'; W = 50; S = $S_ALERT_B; I = 12 })
     $note = ('{0} ／ 解析対象 {1:N0} ファイル ／ {2:N0} 行' -f $scopeNote, $files.Length, $totalLines)
     if ($searchFiles.Length -gt 0) { $note += (' ／ 検索のみ (出力対象外のログ) {0:N0} ファイル' -f $searchFiles.Length) }
     if ($excludedFiles.Count -gt 0) { $note += (' ／ 除外 (mid 配下の perf フォルダー内) {0:N0} ファイル' -f $excludedFiles.Count) }
     $note2 = '※ ミドルウェアログのエラー件数は 1 行マージ後の件数 (1 行ずつ出力されたスタックトレースを 1 件にまとめた件数)、エラー行数 (マージ前) はまとめる前の行数'
+    if ($script:WinOn) { $note2 += (' ／ ログ開始・終了時刻はファイル全体の時刻、件数は対象期間 ({0}) の件数。対象期間外 (除外件数) は期間外として集計から除いた記録の数 (エラー・警告・SQL・一覧の行・タスク負荷のリクエストなどの合計)' -f $winRangeText) }
     Write-TableSheet -Zip $xlsx -Name '対象ファイル' -Title '対象ファイル一覧' -Note $note -NoteIsAlert $false -Columns $cols.ToArray() -Rows $rows -Note2 $note2
 
     # ===== MW エラーの 1 行マージ前の分析・一覧 (グレーアウトしてシートの最後に置く。参考) =====
@@ -11609,7 +11766,10 @@ finally {
 
 # ロックを保持したまま、この実行が使用したチェックポイントだけを片付ける。
 if (-not $KeepWork) {
-    foreach ($f in $allFiles) { [IO.File]::Delete((Join-Path $workDir $f.CkName)) }
+    foreach ($f in $allFiles) {
+        [IO.File]::Delete((Join-Path $workDir $f.CkName))
+        [IO.File]::Delete((Get-CheckpointSpanPath (Join-Path $workDir $f.CkName)))
+    }
     [IO.File]::Delete($sigFile)
     $removeEmptyWorkDir = $true
 }
@@ -11637,7 +11797,8 @@ Write-Host ''
 Write-Host '===== 解析結果 ====='
 Write-Host ('対象            : {0} ／ {1}' -f ($scopeContainers -join ', '), ($scopeServices -join ', '))
 Write-Host ('出力カテゴリ    : {0}' -f $selectedSectionText)
-Write-Host ('ログ期間        : {0}' -f $logPeriodText)
+Write-Host ('対象期間        : {0} (ログの全期間: {1})' -f $winRangeText, $logFullText)
+Write-Host ('対象期間外      : {0}' -f $winOutText)
 Write-Host ('対象ファイル    : {0:N0} ファイル / {1:N0} 行' -f $files.Count, $totalLines)
 if ($script:optCore) {
     Write-Host ('エラー / 警告   : AP エラー {0:N0} 件 / AP 警告 {1:N0} 件 / MW エラー {2:N0} 件 (1 行マージ前 {4:N0} 行) / MW 警告 {3:N0} 件' -f (Get-KindTotal 'AP|ERROR'), (Get-KindTotal 'AP|WARN'), (Get-KindTotal 'MW|ERROR'), (Get-KindTotal 'MW|WARN'), $script:RawErrTotal)

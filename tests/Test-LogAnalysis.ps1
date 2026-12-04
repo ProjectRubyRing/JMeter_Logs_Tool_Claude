@@ -301,8 +301,11 @@ continuation NEEDLE
     Assert-Equal "select 'a;  b' from items /* explanation */ where enabled = 1" (Get-TableRow $sheets['SQL一覧'] 7)[$sqlTextHeader] 'リテラル内の区切り・空白と行コメント'
     Assert-Equal '未置換' (Get-TableRow $sheets['SQL一覧'] 8)['パラメーター(?) の置換'] 'ORDER BY の列名とバインド値を区別'
     Assert-Equal 'create table audit_log (id integer)' (Get-TableRow $sheets['SQL一覧'] 9)[$sqlTextHeader] 'SQL と明記された DDL'
-    $period = $sheets['サマリー'].row | Where-Object { $_.FirstChild.InnerText -eq 'ログ期間' }
+    $period = $sheets['サマリー'].row | Where-Object { $_.FirstChild.InnerText -eq 'ログの全期間 (参考)' }
     Assert-Equal '2026/11/11 09:30:12 ～ 2026/11/11 10:20:34' $period.c[1].InnerText '全ログの時刻範囲'
+    $win = $sheets['サマリー'].row | Where-Object { $_.FirstChild.InnerText -eq '対象期間' }
+    Assert-Equal $true ($win.c[1].InnerText.StartsWith('2026/11/11 00:00:00 ～ 2026/11/11 10:20:34 (ログの終了日の 0:00 ～ 終了時刻')) '対象期間 = 終了日の 0:00 ～ 終了時刻'
+    Assert-Equal 'なし' ($sheets['サマリー'].row | Where-Object { $_.FirstChild.InnerText -eq '対象期間外 (集計から除外)' }).c[1].InnerText '1 日分のログは除外なし'
     $gc = Get-TableRow $sheets['GC分析']
     Assert-Equal '2' $gc['GC 回数(停止)'] 'GC 回数'
     Assert-Equal '75' $gc['生存データ量の推定 (MB)'] '区間の最初の GC 後ヒープ'
@@ -408,7 +411,8 @@ continuation NEEDLE
     [void](& $analyzer -ZipPath $noTimeZip -OutputPath $report -Container back -Service jobs -SearchText NEEDLE -SearchTargetOnly -WarningAction SilentlyContinue)
     $noTime = Read-Report $report
     $summary = $noTime['サマリー']
-    Assert-Equal '不明 (時刻を特定できるログなし)' ($summary.row | Where-Object { $_.FirstChild.InnerText -eq 'ログ期間' }).c[1].InnerText '時刻不明の表示'
+    Assert-Equal '不明 (時刻を特定できるログなし)' ($summary.row | Where-Object { $_.FirstChild.InnerText -eq 'ログの全期間 (参考)' }).c[1].InnerText '時刻不明の表示'
+    Assert-Equal $true (($summary.row | Where-Object { $_.FirstChild.InnerText -eq '対象期間' }).c[1].InnerText.StartsWith('全期間 (時刻を特定できるログがないため')) '時刻不明なら期間で絞り込まない'
     Assert-Equal '1' ($summary.row | Where-Object { $_.FirstChild.InnerText -eq '合計' }).c[2].InnerText '時刻不明の AP エラーも件数に含める'
     Assert-Equal $true (($summary.row | Where-Object { $_.FirstChild.InnerText -eq '読み込みエラー' }).c[1].InnerText.StartsWith('1 ファイル')) '部分的な解析の明示'
     Assert-Equal $false ($noTime.ContainsKey('GC分析')) 'GC オプションなし'
@@ -504,8 +508,12 @@ continuation NEEDLE
 [2026-01-01T00:00:00.000Z] GC(2) Pause Young (Normal) 32M->7M(64M) 3.0ms
 '@
     }
-    Assert-Fails { & $analyzer -ZipPath $longZip -OutputPath $report -GcLog -GcBucketMinutes 1 -WarningAction SilentlyContinue } 'Excel の上限'
-    Assert-Equal $true ([IO.File]::Exists((Join-Path ($longZip + '.work') '000001.ckpt'))) '時系列の上限超過時にも再開データを保持'
+    # 対象期間 (ログの終了日の 0:00 ～ 終了時刻) の外の GC は集計しないため、期間が長い GC ログでも時系列は 1 日分に収まる
+    [void](& $analyzer -ZipPath $longZip -OutputPath $report -GcLog -GcBucketMinutes 1 -WarningAction SilentlyContinue)
+    $long = Read-Report $report
+    Assert-Equal '1' (Get-TableRow $long['GC分析'])['GC 回数(停止)'] '対象期間外 (終了日より前) の GC は集計しない'
+    $longOut = ($long['サマリー'].row | Where-Object { $_.FirstChild.InnerText -eq '対象期間外 (集計から除外)' }).c[1].InnerText
+    Assert-Equal 'GC 1 件' $longOut '対象期間外の GC の件数'
 
     # 割り当て速度は測定した間隔で割り、昇格の割合は割り当て量に対する比にする。
     # ヒープのない Remark が間にあると、ログ全体の経過時間 (10 秒) と測定できた間隔 (5 秒) がずれる。
@@ -702,8 +710,8 @@ continuation NEEDLE
     Assert-Equal ([datetime]'2026-12-03 14:00').ToOADate() ([double](Get-CellText $td 'A25')) 'タスク負荷データ: 最後はグラフと同じ 12/03 14:00 の区間'
     Assert-Equal $null (Get-CellText $td 'A26') 'タスク負荷データ: グラフと同じ区間数'
     Assert-Equal '1' (Get-CellText $td 'B25') 'タスク負荷データ: 14:20 のリクエストは 14:00 の区間'
-    # タスク負荷時間帯シートは引き続きサービスの全期間 (前日を含む)
-    Assert-Equal ([datetime]'2026-12-02 00:00').ToOADate() ([double](Get-CellText $pSheets['タスク負荷時間帯'] 'A7')) 'タスク負荷時間帯: 前日 (ログの最初の日) の時間帯から表示'
+    # タスク負荷時間帯シートも対象期間 (ログの終了日の 0:00 ～ 終了時刻)。前日の分は含めない
+    Assert-Equal ([datetime]'2026-12-03 00:00').ToOADate() ([double](Get-CellText $pSheets['タスク負荷時間帯'] 'A7')) 'タスク負荷時間帯: 終了日の 0:00 の時間帯から表示'
     # 初期表示の変更: -BucketMinutes 10 (タスク負荷データも 10 分)。-PeriodDays は廃止 (指定しても警告のみ)
     $pdWarn = $null
     [void](& $analyzer -ZipPath $periodZip -OutputPath $report -BucketMinutes 10 -PeriodDays 3 -WarningVariable pdWarn -WarningAction SilentlyContinue)
@@ -717,6 +725,47 @@ continuation NEEDLE
     [void](& $analyzer -ZipPath $periodZip -OutputPath $report -BucketHours 6)
     Assert-Equal '6 時間' (Get-CellText (Read-Report $report)['グラフ'] 'C3') 'グラフ: -BucketHours 6 (互換) で初期表示 6 時間'
     Assert-Equal $true (Get-DefinedNames $report)['GraphUnitNo'].Contains('{"6 時間","1 時間","30 分","10 分"}') 'グラフ: -BucketHours 6 は選択肢に追加'
+    # 対象期間: グラフ以外のすべてのシート (分析・一覧・件数・タスク負荷時間帯) も、ログの終了日の 0:00 ～ 終了時刻
+    $pWin = Read-Report $report
+    Assert-Equal '1' ($pWin['サマリー'].row | Where-Object { $_.FirstChild.InnerText -eq '合計' }).c[2].InnerText 'サマリー: 前日 09:41 の AP エラーは件数に含めない'
+    $pWinErrs = Get-TableRows $pWin['AP_エラー一覧']
+    Assert-Equal 1 $pWinErrs.Length 'AP_エラー一覧: 前日のエラーは出力しない'
+    Assert-Equal ([datetime]'2026-12-03 00:00').ToOADate() ([double](Get-CellText $pWin['タスク負荷時間帯'] 'A7')) 'タスク負荷時間帯: 対象期間 (終了日の 0:00) から表示'
+    Assert-Equal 'AP エラー 1 件 / タスク負荷 (行・リクエスト) 2 件 / MW アクセス (リクエスト) 2 件' ($pWin['サマリー'].row | Where-Object { $_.FirstChild.InnerText -eq '対象期間外 (集計から除外)' }).c[1].InnerText 'サマリー: 対象期間外として除いた件数'
+
+    # dbloader0log-<IP> (ローテートされず前日以前の行が残るログ) の対象期間外のエラー・警告・SQL・検索一致は、どのシートにも出力しない
+    $dbZip = Join-Path $caseDir 'dbloader-window.zip'
+    New-LogZip $dbZip ([ordered]@{
+        'front/logs/api/app.log' = "2026-12-03 09:00:00,000 INFO [app] (t) start`n2026-12-03 14:20:00,000 ERROR [app] (t) app-in-window`n"
+        'front/logs/api/dbloader0log-10.19.130.5' = "2026-11-28 10:00:00,000 ERROR [db] (t) db-old-error`n2026-12-01 10:00:00,000 INFO [db] (t) SQL: select old_value from t where id = ?, 1`n2026-12-02 23:59:59,000 WARN [db] (t) db-old-warn`n2026-12-03 00:00:00,000 ERROR [db] (t) db-midnight-error`n2026-12-03 08:00:00,000 INFO [db] (t) SQL: select new_value from t where id = ?, 2`n"
+    })
+    [void](& $analyzer -ZipPath $dbZip -OutputPath $report -SearchText 'db-')
+    Test-WorkbookStructure $report
+    $db = Read-Report $report
+    $dbSum = $db['サマリー']
+    $dbWin = ($dbSum.row | Where-Object { $_.FirstChild.InnerText -eq '対象期間' }).c[1].InnerText
+    Assert-Equal $true $dbWin.StartsWith('2026/12/03 00:00:00 ～ 2026/12/03 14:20:00 (ログの終了日の 0:00 ～ 終了時刻') "dbloader: 対象期間 (実際: $dbWin)"
+    Assert-Equal $true $dbWin.Contains('front/logs/api/app.log の 2026/12/03 14:20:00') "dbloader: 終了時刻のファイル (実際: $dbWin)"
+    Assert-Equal 'AP エラー 1 件 / AP 警告 1 件 / SQL 1 件 / 検索結果 2 件' ($dbSum.row | Where-Object { $_.FirstChild.InnerText -eq '対象期間外 (集計から除外)' }).c[1].InnerText 'dbloader: 対象期間外として除いた件数'
+    Assert-Equal '2026/11/28 10:00:00 ～ 2026/12/03 14:20:00' ($dbSum.row | Where-Object { $_.FirstChild.InnerText -eq 'ログの全期間 (参考)' }).c[1].InnerText 'dbloader: ログの全期間 (参考)'
+    Assert-Equal '2' ($dbSum.row | Where-Object { $_.FirstChild.InnerText -eq '合計' }).c[2].InnerText 'dbloader: AP エラーは対象期間内の 2 件 (終了日の 0:00 ちょうどを含む)'
+    $dbErrRows = Get-TableRows $db['AP_エラー一覧']
+    $dbErrs = @($dbErrRows | ForEach-Object { $_['エラーの内容 (メッセージ)'] })
+    Assert-Equal 2 $dbErrs.Count 'dbloader: AP_エラー一覧は 2 件'
+    Assert-Equal 0 @($dbErrs | Where-Object { "$_".Contains('db-old-error') }).Count 'dbloader: 対象期間外のエラーは一覧に出さない'
+    Assert-Equal 1 @($dbErrs | Where-Object { "$_".Contains('db-midnight-error') }).Count 'dbloader: 終了日の 0:00 のエラーは一覧に出す'
+    $dbAllText = (@($db.Keys | Where-Object { $_ -ne '対象ファイル' -and $_ -ne 'サマリー' } | ForEach-Object { $db[$_].InnerText }) -join "`n")
+    Assert-Equal $false $dbAllText.Contains('db-old-error') 'dbloader: 対象期間外のエラーはどのシートにも出さない'
+    Assert-Equal $false $dbAllText.Contains('db-old-warn') 'dbloader: 対象期間外の警告はどのシートにも出さない'
+    Assert-Equal $false $dbAllText.Contains('old_value') 'dbloader: 対象期間外の SQL はどのシートにも出さない'
+    Assert-Equal $true $dbAllText.Contains('new_value') 'dbloader: 対象期間内の SQL は出す'
+    $dbHitRows = Get-TableRows $db['検索結果']
+    $dbHits = @($dbHitRows | Where-Object { "$($_.Values)".Contains('db-') })
+    Assert-Equal 1 $dbHits.Count 'dbloader: 検索結果は対象期間内の 1 行'
+    $dbFileRows = Get-TableRows $db['対象ファイル']
+    $dbFile = @($dbFileRows | Where-Object { $_['zip 内のパス'] -eq 'front/logs/api/dbloader0log-10.19.130.5' })[0]
+    Assert-Equal '5' $dbFile['対象期間外(除外件数)'] 'dbloader: 対象ファイルの対象期間外 (除外件数)'
+    Assert-Equal '1' $dbFile['エラー件数'] 'dbloader: 対象ファイルのエラー件数は対象期間内'
 
     # ------------------------------------------------------------------
     # 新機能テスト:
