@@ -1046,6 +1046,28 @@ continuation NEEDLE
     Assert-Equal $false $mr.Exact '行数の推定: 途中までのファイルがあれば推定'
     $mrFb = Measure-ListRows @([pscustomobject]@{ Size = 2000.0; ReadBytes = 0; Rows = 0; Eof = $false }) 0.02
     Assert-Equal ([long]40) $mrFb.Rows '行数の推定: 読めなかったファイルは他のファイルの密度'
+    # 行数の推定は、ファイルから実際に読んだバイト数で密度を求める (CRLF の改行・shift_jis のログでも、ファイルの大きさと同じ単位で数える)
+    $estSb = [Text.StringBuilder]::new()
+    for ($i = 0; $i -lt 8000; $i++) { [void]$estSb.Append(('2026-12-03 10:{0:D2}:{1:D2}.000,<log><id>{2:D6}</id><名前>値の例です</名前></log>' -f [int][Math]::Floor($i / 60 % 60), ($i % 60), $i)).Append("`r`n") }
+    $estZip = Join-Path $caseDir 'estimate-bytes.zip'
+    $estZipFile = [IO.Compression.ZipFile]::Open($estZip, [IO.Compression.ZipArchiveMode]::Create)
+    try {
+        foreach ($enc in @(@('front/logs/esys/accesslog-utf8-crlf', [Text.UTF8Encoding]::new($false)), @('front/logs/esys/accesslog-sjis-crlf', [Text.Encoding]::GetEncoding(932)))) {
+            $bytes = $enc[1].GetBytes($estSb.ToString())
+            $stream = $estZipFile.CreateEntry($enc[0]).Open()
+            try { $stream.Write($bytes, 0, $bytes.Length) } finally { $stream.Dispose() }
+        }
+    }
+    finally { $estZipFile.Dispose() }
+    $estZipRead = [IO.Compression.ZipFile]::OpenRead($estZip)
+    try {
+        foreach ($entry in $estZipRead.Entries) {
+            Assert-Equal $true ($entry.Length -gt $ListSamplePerFile) "行数の推定: 先頭だけを読む大きさ ($($entry.FullName))"
+            $estStats = Get-ListSampleStats @($entry)
+            Assert-Equal ([long]8000) $estStats.Rows "行数の推定: 読んだバイト数で密度を求める ($($entry.FullName))"
+        }
+    }
+    finally { $estZipRead.Dispose() }
     $calFile = Join-Path $caseDir 'calibration.json'
     Save-ListCalibration $calFile 'access|Raw' 0.25 0.05 1234
     $calRead = Read-ListCalibration $calFile
@@ -1290,6 +1312,176 @@ continuation NEEDLE
         }
     }
     & $guiTestScript $guiDefs $toolRoot $secZip $caseDir
+
+    # ------------------------------------------------------------------
+    # 不具合の修正の確認
+    # ------------------------------------------------------------------
+    # 処理時間の表示: 丸めた後の値で桁を繰り上げる (「約 60 分」「約 1 時間 60 分」にしない)
+    Assert-Equal '約 10 分' (Format-ListSeconds 600) '時間の表示: 10 分'
+    Assert-Equal '約 1 時間 0 分' (Format-ListSeconds 3590) '時間の表示: 3,590 秒は約 1 時間'
+    Assert-Equal '約 2 時間 0 分' (Format-ListSeconds 7190) '時間の表示: 7,190 秒は約 2 時間'
+
+    # 概要シート: 大文字・小文字だけが違うフラグの値 (TRUE / true) は別の列で、時間帯別の件数もそれぞれの列に数える
+    $flagCaseZip = Join-Path $caseDir 'flag-case.zip'
+    New-LogZip $flagCaseZip ([ordered]@{
+        'front/logs/esys/accesslog-10.0.0.1' = "2026-12-03 10:00:00.000,<log><CA_ERRORFLG>TRUE</CA_ERRORFLG></log>`n2026-12-03 10:00:01.000,<log><CA_ERRORFLG>TRUE</CA_ERRORFLG></log>`n2026-12-03 10:00:02.000,<log><CA_ERRORFLG>true</CA_ERRORFLG></log>`n"
+    })
+    [void](& $analyzer -ZipPath $flagCaseZip -OutputPath $report -Section access)
+    $fcRows = @((Get-SheetRows (Read-Report $report)['accesslog概要']).ToArray())
+    $fcHdr = @($fcRows | Where-Object { $_['A'] -eq '時間帯 (開始)' })[0]
+    $fcData = $fcRows[[array]::IndexOf($fcRows, $fcHdr) + 1]
+    $fcCols = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
+    foreach ($k in $fcHdr.Keys) { $fcCols[$fcHdr[$k]] = $k }
+    Assert-Equal '2' $fcData[$fcCols['CA_ERRORFLG=TRUE']] '概要: CA_ERRORFLG=TRUE の列は 2 件'
+    Assert-Equal '1' $fcData[$fcCols['CA_ERRORFLG=true']] '概要: CA_ERRORFLG=true の列は 1 件 (TRUE の列と混ぜない)'
+
+    # タスク負荷分散: JMeter の User-Agent の /healthcheck へのリクエストは、MW アクセス集計を選んだかどうかに関係なく同じ件数で数える
+    $jmZip = Join-Path $caseDir 'jmeter-health.zip'
+    New-LogZip $jmZip ([ordered]@{
+        'front/logs/api/mid/0123456789abcdef0123456789abcdef/access_log.log' = "10.0.0.1 - - [03/Dec/2026:10:00:00 +0900] `"GET /healthcheck HTTP/1.1`" 200 10 `"-`" `"Apache-HttpClient/4.5.14 (Java/21)`"`n10.0.0.1 - - [03/Dec/2026:10:00:01 +0900] `"GET /api HTTP/1.1`" 200 10 `"-`" `"Apache-HttpClient/4.5.14 (Java/21)`"`n10.0.0.2 - - [03/Dec/2026:10:00:02 +0900] `"GET /healthcheck HTTP/1.1`" 200 10 `"-`" `"curl/8.0`"`n"
+    })
+    $jmCounts = @()
+    foreach ($secs in @(@('task'), @('task', 'mwaccess'))) {
+        [void](& $analyzer -ZipPath $jmZip -OutputPath $report -Section $secs)
+        $jmRow = @((Get-SheetRows (Read-Report $report)['タスク負荷分散']).ToArray() | Where-Object { $_['D'] -eq 'api' -and $_['E'] -like 'access_log*' })[0]
+        $jmCounts += $jmRow['H']
+    }
+    Assert-Equal '2,2' ($jmCounts -join ',') 'タスク負荷分散: JMeter の /healthcheck はリクエスト (curl の /healthcheck はヘルスチェック)。MW アクセス集計の選択に関係なく同じ'
+
+    # ECS サービス名: 大文字・小文字だけが違うフォルダー (API / api) は、分析・一覧シートでも同じサービスとして集計する
+    $svcCaseZip = Join-Path $caseDir 'service-case-analysis.zip'
+    New-LogZip $svcCaseZip ([ordered]@{
+        'front/logs/API/app1.log' = "2026-12-03 10:00:00,000 ERROR [app] (t) same error 1`n"
+        'front/logs/api/app2.log' = "2026-12-03 10:01:00,000 ERROR [app] (t) same error 2`n"
+    })
+    [void](& $analyzer -ZipPath $svcCaseZip -OutputPath $report -Section core)
+    $svcRows = Get-TableRows (Read-Report $report)['AP_エラー分析']
+    Assert-Equal 1 $svcRows.Length 'ECS サービス名の大文字・小文字: 分析シートは 1 種類にまとめる'
+    Assert-Equal '2' $svcRows[0]['件数'] 'ECS サービス名の大文字・小文字: 2 件'
+    Assert-Equal 'API' $svcRows[0]['ECS サービス'] 'ECS サービス名の大文字・小文字: zip 内で最初に現れた表記'
+
+    # ------------------------------------------------------------------
+    # 高速化の処理 (C#) と PowerShell の処理の一致: 同じ zip を両方の処理で解析し、生成した xlsx の内容 (生成日時を除く) が一致することを確認する
+    #   XML の取り出し・展開 (属性・名前空間・CDATA・実体参照・不正な XML・複数のルート・項目数の上限など)、一覧の行の書き出し、
+    #   access_log の 1 行ごとの集計 (時刻・タイムゾーン・IP・ステータス・ヘルスチェック・JMeter の判定) を含む
+    # ------------------------------------------------------------------
+    function Get-ReportParts([string]$Path) {
+        # xlsx の各部品の文字列 (サマリーの生成日時は実行ごとに異なるため除く)
+        $zip = [IO.Compression.ZipFile]::OpenRead($Path)
+        try {
+            $parts = [ordered]@{}
+            foreach ($entry in @($zip.Entries | Sort-Object FullName)) {
+                $reader = [IO.StreamReader]::new($entry.Open(), [Text.UTF8Encoding]::new($false))
+                try { $parts[$entry.FullName] = [regex]::Replace($reader.ReadToEnd(), '生成日時: \d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2}', '生成日時: -') }
+                finally { $reader.Dispose() }
+            }
+            return $parts
+        }
+        finally { $zip.Dispose() }
+    }
+    function Assert-SameReport([string]$Fast, [string]$Slow, [string]$Label) {
+        $a = Get-ReportParts $Fast
+        $b = Get-ReportParts $Slow
+        Assert-Equal (($b.Keys | ForEach-Object { $_ }) -join ',') (($a.Keys | ForEach-Object { $_ }) -join ',') "$Label の部品の構成"
+        foreach ($k in $b.Keys) {
+            if ($a[$k] -cne $b[$k]) {
+                $i = 0
+                $max = [Math]::Min($a[$k].Length, $b[$k].Length)
+                while ($i -lt $max -and $a[$k][$i] -ceq $b[$k][$i]) { $i++ }
+                $from = [Math]::Max(0, $i - 80)
+                throw ("{0}: {1} が一致しません (位置 {2}) C#: [{3}] / PowerShell: [{4}]" -f $Label, $k, $i, $a[$k].Substring($from, [Math]::Min(200, $a[$k].Length - $from)), $b[$k].Substring($from, [Math]::Min(200, $b[$k].Length - $from)))
+            }
+        }
+    }
+    function Invoke-BothModes([string]$Zip, [string]$Label, [hashtable]$Extra = @{}) {
+        $fastOut = Join-Path $caseDir ('equiv-fast-' + [guid]::NewGuid().ToString('N') + '.xlsx')
+        $slowOut = Join-Path $caseDir ('equiv-slow-' + [guid]::NewGuid().ToString('N') + '.xlsx')
+        $p1 = @{ ZipPath = $Zip; OutputPath = $fastOut; WarningAction = 'SilentlyContinue' } + $Extra
+        $p2 = @{ ZipPath = $Zip; OutputPath = $slowOut; WarningAction = 'SilentlyContinue' } + $Extra
+        $hostText = (& $analyzer @p1 6>&1 | Out-String)
+        Assert-Equal $false $hostText.Contains('高速化の処理 (C#) を使用できない') "$Label (C#): 高速化の処理を使用 ($hostText)"
+        $env:LOGANALYSIS_DISABLE_FAST = '1'
+        try { [void](& $analyzer @p2) }
+        finally { Remove-Item Env:\LOGANALYSIS_DISABLE_FAST -ErrorAction SilentlyContinue }
+        Assert-SameReport $fastOut $slowOut $Label
+    }
+
+    $xmlLines = [Text.StringBuilder]::new()
+    $traceLines = [Text.StringBuilder]::new()
+    $ts = [datetime]'2026-12-03 10:00:00'
+    $cases = @(
+        '<IPADDRESS>10.0.0.1</IPADDRESS><USER>u01</USER><CA_ERRORFLG>0</CA_ERRORFLG>',
+        ' INFO [access] <log id="A1" xmlns="urn:x" xmlns:p="urn:p"><user>u</user><request method="GET"><url>/a</url></request><status>200</status></log>',
+        ',<ns:log xmlns:ns="urn:x"><ns:status>404</ns:status><ns:CA_ERRORFLG>1</ns:CA_ERRORFLG></ns:log>',
+        ',<log><msg><![CDATA[a < b & c]]></msg><CA_ERRORFLG><![CDATA[ 1 ]]></CA_ERRORFLG></log>',
+        ',<log><msg>a &amp; b &lt; c</msg><x>&#x41;&#66;</x><q>a & b</q><status>302</status></log>',
+        ',<log><q>&nbsp;</q><status>200</status><CA_ERRORFLG>9</CA_ERRORFLG></log>',
+        ',<log><a>1</a><b>2</log>',
+        ',<?xml version="1.0"?><!DOCTYPE log><log><status>503</status></log>',
+        ',<log><empty/><e2 a="1"/><status/></log>',
+        ',<log><item>1</item><item>2</item><item>3</item><CA_ERRORFLG>TRUE</CA_ERRORFLG></log>',
+        ',<log>text<child>c</child>tail<CA_ERRORFLG>true</CA_ERRORFLG></log>',
+        ',<log status="200"><status>500</status></log>',
+        ',<log><response status="201"/><httpStatusCode>201</httpStatusCode></log>',
+        (',<log><big>' + ('x' * 9000) + '</big><CA_ERRORFLG>00</CA_ERRORFLG></log>'),
+        (',<log>' + ((0..320 | ForEach-Object { '<f{0}>{0}</f{0}>' -f $_ }) -join '') + '</log>'),
+        ",<log>`n`t<user>  multi  line  </user>`n  <CA_ERRORFLG>ok</CA_ERRORFLG>`n</log>",
+        ',<log><status>404</status></log> trailing   text',
+        ',,<log><CA_ERRORFLG>0</CA_ERRORFLG><x><CA_ERRORFLG>1</CA_ERRORFLG></x></log>,',
+        ',<log><名前>値</名前><CA_ERRORFLG>-</CA_ERRORFLG></log>',
+        ',<a><status>200</status></a><b><status>200</status></b>',
+        ',List<String> <log><status>200</status></log>',
+        ',<log><statusCode>abc</statusCode></log>',
+        ',<log><r1 status="4041"/></log>',
+        ',plain text without xml'
+    )
+    for ($i = 0; $i -lt $cases.Length; $i++) {
+        $t = $ts.AddSeconds($i).ToString('yyyy-MM-dd HH:mm:ss.fff')
+        [void]$xmlLines.AppendLine($t + $cases[$i])
+        [void]$traceLines.AppendLine($t + ',No MainBean,,c.e.I,CA Dump!!' + $cases[$i].Replace('CA_ERRORFLG', 'ErrorFlag'))
+    }
+    [void]$xmlLines.AppendLine('<log><CA_ERRORFLG>1</CA_ERRORFLG></log>')
+    [void]$traceLines.AppendLine('<CA><ErrorFlag>none</ErrorFlag></CA>')
+    $acc = [Text.StringBuilder]::new()
+    $accLines = @(
+        '10.0.0.1 - - [03/Dec/2026:10:00:00 +0900] "GET /a HTTP/1.1" 200 123 "-" "Mozilla/5.0"',
+        '10.0.0.1 - - [03/Dec/2026:10:00:00 +0900] "GET /a HTTP/1.1" 404 123 "-" "Mozilla/5.0"',
+        '10.0.0.2 - - [03/Dec/2026:10:00:01 +0900] "POST /api HTTP/1.1" 200 10 "-" "Apache-HttpClient/4.5.14 (Java/21)"',
+        '10.0.0.2 - - [03/Dec/2026:10:00:02 +0900] "GET /healthcheck HTTP/1.1" 200 10 "-" "Apache-HttpClient/4.5.14 (Java/21)"',
+        '10.0.0.3 - - [03/Dec/2026:10:00:03 +0900] "GET /healthcheck HTTP/1.1" 200 10 "-" "ELB-HealthChecker/2.0"',
+        '10.0.0.4 - - [03/Dec/2026:10:00:04 +0900] "GET /app/healthcheck?x=1 HTTP/1.1" 503 10 "-" "curl/8.0"',
+        '10.0.0.5 - - [03/Dec/2026:10:00:05 +0900] "GET /a HTTP/1.1" - 123',
+        '10.0.0.6 - - [03/Dec/2026:10:00:06 +0900] "-" 400 -',
+        '::1 - - [03/Dec/2026:10:00:07 +0900] "GET /v6 HTTP/1.1" 200 1 "-" "JMeter/5.6"',
+        '10.0.0.7, 10.0.0.8 - - [03/Dec/2026:10:00:08 +0900] "GET /xff HTTP/1.1" 500 1',
+        '2026-12-03 10:00:09 10.0.0.9 "GET /iso HTTP/1.1" 301 0',
+        '10.0.0.1 - - [31/Feb/2026:10:00:10 +0900] "GET /bad-date HTTP/1.1" 200 0',
+        '10.0.0.1 - - [03/Foo/2026:10:00:11 +0900] "GET /bad-month HTTP/1.1" 200 0',
+        '10.0.0.1 - - [03/Dec/2026:10:00:12 +09:00] "GET /zone HTTP/1.1" 200 0',
+        '10.0.0.1 - - [03/Dec/2026:10:00:13.123 Z] "GET /frac HTTP/1.1" 200 0',
+        '',
+        '   ',
+        '[::1] - - [03/Dec/2026:10:00:14 +0900] "GET /bracket HTTP/1.1" 200 0',
+        'no timestamp line'
+    )
+    foreach ($l in $accLines) { [void]$acc.AppendLine($l) }
+    for ($i = 0; $i -lt 400; $i++) {
+        [void]$acc.AppendLine(('10.1.{0}.{1} - - [03/Dec/2026:{2:00}:{3:00}:{4:00} +0900] "GET /p{5} HTTP/1.1" {6} 1 "-" "Apache-HttpClient/4.5"' -f ($i % 7), ($i % 251), (11 + [int][Math]::Floor($i / 120)), ([int][Math]::Floor($i / 2) % 60), ($i % 60), ($i % 5), @(200, 200, 404, 500, 302)[$i % 5]))
+    }
+    $equivZip = Join-Path $caseDir 'equivalence.zip'
+    New-LogZip $equivZip ([ordered]@{
+        'front/logs/esys/accesslog-10.3.193.122' = $xmlLines.ToString()
+        'front/logs/esys/tracelog-10.3.193.122' = $traceLines.ToString()
+        'front/logs/esys/mid/0123456789abcdef0123456789abcdef/access_log.log' = $acc.ToString()
+        'front/logs/esys/mid/fedcba9876543210fedcba9876543210/access_log.2026-12-03.log' = $acc.ToString().Replace('10.0.0.', '10.0.9.')
+    })
+    Invoke-BothModes $equivZip 'C# と PowerShell の一致 (XML・access_log・既定のカテゴリ)' @{ SearchText = @('healthcheck', 'CA_ERRORFLG') }
+    Invoke-BothModes $equivZip 'C# と PowerShell の一致 (XML は文字列のまま)' @{ TraceXmlMode = 'Raw'; AccessXmlMode = 'Raw'; MaxAccessRows = 5; MaxTraceXmlRows = 7 }
+    Invoke-BothModes $equivZip 'C# と PowerShell の一致 (タスク負荷のみ)' @{ Section = 'task' }
+    Invoke-BothModes $equivZip 'C# と PowerShell の一致 (MW アクセス集計のみ)' @{ Section = 'mwaccess' }
+    Invoke-BothModes $featZip 'C# と PowerShell の一致 (features.zip)' @{ Section = 'all' }
+    Invoke-BothModes $taskZip 'C# と PowerShell の一致 (task.zip)'
+    Invoke-BothModes $zipPath 'C# と PowerShell の一致 (logs.zip)' @{ GcLog = $true; SearchText = 'NEEDLE'; MaxDetailRows = 1 }
 
     # 配置スクリプトの構文・PowerShell 5.1 互換性・文字コード (UTF-8 BOM / bat の ASCII+CRLF) を検証する
     $ps7AstTypes = @('TernaryExpressionAst', 'PipelineChainAst')

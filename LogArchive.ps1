@@ -155,22 +155,23 @@ function Get-ZipLogInventory {
 #   2. 時間: 一覧に関する処理時間 = 全行数 × 1 行あたりの解析時間 (対象ファイルの読み込み・XML の読み取り) + 出力行数 × 1 行あたりの出力時間 (一覧への登録・シートへの書き込み)。
 #      出力行数 = min(出力上限, 全行数, Excel の上限 $ListExcelMaxRows)。1 行あたりの時間は、前回までの実行で測った値
 #      (Invoke-LogAnalysis.ps1 が 1,000 行以上を出力したときに $ListCalibrationFile に保存) を使い、なければ既定値 ($ListDefaultCost) を使う。
-#      既定値は PowerShell 7 で測った値のため、Windows PowerShell 5.1 で実測値がない場合は $ListPs51Factor 倍する (目安)。
+#      既定値は PowerShell 7 で測った値。Windows PowerShell 5.1 で実測値がない場合は $ListPs51Factor 倍する (目安。1 の場合は補正しない)。
 #   その他のログ (エラー・警告・GC など) の解析時間は含まない。出力上限で変わるのは「出力行数 × 出力時間」の部分のみ。
 $ListExcelMaxRows = 1048572          # 一覧シートに出力できる最大行数 (Excel の 1,048,576 行 - タイトル・注記・見出しの 4 行)
 $ListLimitCandidates = @(0, 1000000, 500000, 200000, 100000, 50000, 10000)    # 画面で選べる出力上限 (0 = 全件)
 $ListSamplePerFile = 524288          # 1 ファイルあたりに読む最大バイト数 (UTF-8 換算)
 $ListSampleBudget = 8388608          # 推定のために読む合計の最大バイト数
 $ListGzRatio = 8.0                   # .gz の展開後のサイズの目安 (圧縮後のサイズの倍数)
-$ListPs51Factor = 2.0                # 実測値がない場合の Windows PowerShell 5.1 の補正 (既定値は PowerShell 7 での測定値)
+$ListPs51Factor = 1.0                # 実測値がない場合の Windows PowerShell 5.1 の補正 (既定値は PowerShell 7 での測定値。高速化の処理 (C#) を使用する場合、5.1 も同程度)
 $ListCalibrationFile = '.list-time-calibration.json'    # 実測値の保存先 (output フォルダー内)
 # 既定値 (ミリ秒 / 行。Parse = 全行に掛かる時間、Out = 出力する行に掛かる時間)
-#   PowerShell 7.4 (Linux) で、tracelog・accesslog 各 100,000 行 (4 ファイルずつ、XML の項目 9 列 / 6 列) を解析して測った値
+#   PowerShell 7.7 (Windows 11) で、高速化の処理 (C#) を使用して、tracelog・accesslog 各 100,000 行 (4 ファイルずつ、XML の項目 9 列 / 6 列) を解析して測った値
+#   (同じ条件の Windows PowerShell 5.1 は 0.85～1 倍程度。高速化の処理を使用できない環境では、1 回実行して実測値ができると正確になる)
 $ListDefaultCost = @{
-    'trace|Expand'  = @{ Parse = 0.58; Out = 0.14 }
-    'trace|Raw'     = @{ Parse = 0.44; Out = 0.075 }
-    'access|Expand' = @{ Parse = 0.40; Out = 0.10 }
-    'access|Raw'    = @{ Parse = 0.34; Out = 0.07 }
+    'trace|Expand'  = @{ Parse = 0.36; Out = 0.07 }
+    'trace|Raw'     = @{ Parse = 0.33; Out = 0.06 }
+    'access|Expand' = @{ Parse = 0.31; Out = 0.06 }
+    'access|Raw'    = @{ Parse = 0.31; Out = 0.05 }
 }
 # 行頭の日時 (Invoke-LogAnalysis.ps1 の $ReTs と同じ形式: 先頭のレベル表記・日付なしの時刻のみも含む)
 $ReListLineTime = [regex]::new('^[\s\[]{0,3}(?:[A-Za-z]{3,8}\s*\]?:?\s+\[?)?(?:\d{4}[-/]\d{1,2}[-/]\d{1,2}[T\s]\d{1,2}:\d{2}:\d{2}|\d{1,2}[-\s][A-Za-z]{3}[-\s]\d{4}\s\d{1,2}:\d{2}:\d{2}|\d{2}:\d{2}:\d{2}(?=[\s\].,]))', $archiveRegexOptions)
@@ -178,8 +179,10 @@ $ReListLineTime = [regex]::new('^[\s\[]{0,3}(?:[A-Za-z]{3,8}\s*\]?:?\s+\[?)?(?:\
 $ReListXmlTag = [regex]::new('(?<![\w.$])<(?:[A-Za-z_][\w.:-]*[\s/>]|\?xml\s)', $archiveRegexOptions)
 
 function Get-ListFileSamples {
-    # 対象ファイル (ZipArchiveEntry の配列) の先頭を読み、ファイルごとに 読んだ文字数・一覧の行数 を数える
-    #   戻り値 (ファイルごと): FullName / Size (展開後の大きさの目安) / ReadBytes (読んだバイト数。UTF-8 換算) / Rows (読んだ範囲の行数) / Eof (最後まで読めたか)
+    # 対象ファイル (ZipArchiveEntry の配列) の先頭を読み、ファイルごとに 読んだバイト数・一覧の行数 を数える
+    #   戻り値 (ファイルごと): FullName / Size (展開後の大きさの目安) / ReadBytes (読んだバイト数) / Rows (読んだ範囲の行数) / Eof (最後まで読めたか)
+    #   バイト数はファイルから実際に読んだ数 (行の区切りまで。CRLF・UTF-8 以外の文字コード (shift_jis など) のログでも、ファイルの大きさと同じ単位で数える)。
+    #   行は UTF-8 として読む (判定に使う日時・タグは ASCII のため、文字コードが異なっても行の数え方は変わらない)
     param([object[]]$Entries)
     $budget = [long]$ListSampleBudget
     $utf8 = New-Object System.Text.UTF8Encoding($false)
@@ -188,29 +191,39 @@ function Get-ListFileSamples {
         $size = [double]$e.Length
         $isGz = $e.FullName.EndsWith('.gz', [StringComparison]::OrdinalIgnoreCase)
         if ($isGz) { $size = $size * $ListGzRatio }
-        $chars = [long]0; $rows = [long]0; $eof = $false
+        $readBytes = [long]0; $rows = [long]0; $eof = $false
         if ($budget -gt 0) {
-            $limit = [Math]::Min([long]$ListSamplePerFile, $budget)
+            $limit = [int][Math]::Min([long]$ListSamplePerFile, $budget)
             $stream = $null
             try {
                 $stream = $e.Open()
                 if ($isGz) { $stream = New-Object System.IO.Compression.GZipStream($stream, [System.IO.Compression.CompressionMode]::Decompress) }
-                $reader = New-Object System.IO.StreamReader($stream, (New-Object System.Text.UTF8Encoding($false)), $true, 65536)
-                try {
-                    while ($chars -lt $limit) {
-                        $line = $reader.ReadLine()
-                        if ($null -eq $line) { $eof = $true; break }
-                        $chars += $utf8.GetByteCount($line) + 1
-                        if ($line.IndexOf([char]'<') -ge 0 -and $ReListLineTime.IsMatch($line) -and $ReListXmlTag.IsMatch($line)) { $rows++ }
-                    }
+                $buf = [byte[]]::new($limit)
+                $total = 0
+                while ($total -lt $limit) {
+                    $n = $stream.Read($buf, $total, $limit - $total)
+                    if ($n -le 0) { $eof = $true; break }
+                    $total += $n
                 }
-                finally { $reader.Dispose() }
+                if (-not $eof -and $stream.ReadByte() -lt 0) { $eof = $true }      # ちょうど上限の大きさのファイル
+                $used = $total
+                if (-not $eof) {
+                    # 途中まで読んだ場合は、最後の改行までを数える (改行のない長い行は、読んだ範囲を 1 行として数える)
+                    $lf = [Array]::LastIndexOf($buf, [byte]10, $total - 1)
+                    if ($lf -ge 0) { $used = $lf + 1 }
+                }
+                $text = $utf8.GetString($buf, 0, $used)
+                if ($text.Length -gt 0 -and $text[0] -eq [char]0xFEFF) { $text = $text.Substring(1) }     # BOM
+                foreach ($line in $text.Split([char]10)) {
+                    if ($line.IndexOf([char]'<') -ge 0 -and $ReListLineTime.IsMatch($line) -and $ReListXmlTag.IsMatch($line)) { $rows++ }
+                }
+                $readBytes = $used
             }
             catch { $eof = $false }
             finally { if ($null -ne $stream) { $stream.Dispose() } }
-            $budget -= $chars
+            $budget -= $readBytes
         }
-        $result.Add([pscustomobject]@{ FullName = $e.FullName; Size = $size; ReadBytes = $chars; Rows = $rows; Eof = $eof })
+        $result.Add([pscustomobject]@{ FullName = $e.FullName; Size = $size; ReadBytes = $readBytes; Rows = $rows; Eof = $eof })
     }
     return $result.ToArray()
 }
@@ -305,17 +318,20 @@ function Save-ListCalibration {
 }
 
 function Format-ListSeconds {
-    # 秒数の表示 (例: 約 45 秒 / 約 3 分 10 秒 / 約 1 時間 5 分)
+    # 秒数の表示 (例: 約 45 秒 / 約 3 分 10 秒 / 約 12 分 / 約 1 時間 5 分)
+    #   分・時間は丸めた後の値で桁を繰り上げる (3,590 秒 → 約 1 時間 0 分。「約 60 分」「約 1 時間 60 分」にしない)
     param([double]$Seconds)
     if ($Seconds -lt 1) { return '1 秒未満' }
     $s = [long][Math]::Round($Seconds)
     if ($s -lt 60) { return ('約 {0} 秒' -f $s) }
-    if ($s -lt 3600) {
+    if ($s -lt 600) {
         $m = [long][Math]::Floor($s / 60); $r = $s - $m * 60
-        if ($m -ge 10 -or $r -eq 0) { return ('約 {0} 分' -f [long][Math]::Round($s / 60.0)) }
+        if ($r -eq 0) { return ('約 {0} 分' -f $m) }
         return ('約 {0} 分 {1} 秒' -f $m, $r)
     }
-    $h = [long][Math]::Floor($s / 3600); $m = [long][Math]::Round(($s - $h * 3600) / 60.0)
+    $totalMin = [long][Math]::Round($s / 60.0)
+    if ($totalMin -lt 60) { return ('約 {0} 分' -f $totalMin) }
+    $h = [long][Math]::Floor($totalMin / 60); $m = $totalMin - $h * 60
     return ('約 {0} 時間 {1} 分' -f $h, $m)
 }
 
@@ -335,7 +351,7 @@ function Get-ListTimeEstimate {
         $d = $ListDefaultCost[$key]
         $f = 1.0
         $basis = ('既定値 (1 行あたり 解析 {0:N3} ms + 出力 {1:N3} ms。PowerShell 7 での測定値。まだこの PC で実測していません)' -f $d.Parse, $d.Out)
-        if ($PSVersionTable.PSVersion.Major -lt 6) {
+        if ($PSVersionTable.PSVersion.Major -lt 6 -and $ListPs51Factor -ne 1.0) {
             $f = $ListPs51Factor
             $basis = ('既定値 (1 行あたり 解析 {0:N3} ms + 出力 {1:N3} ms を、Windows PowerShell 5.1 向けに {2} 倍。まだこの PC で実測していません)' -f $d.Parse, $d.Out, $f)
         }
