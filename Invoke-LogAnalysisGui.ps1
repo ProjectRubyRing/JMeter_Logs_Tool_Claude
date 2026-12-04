@@ -15,6 +15,10 @@
       - tracelog 抽出・XML と accesslog 一覧を選択している場合は、XML を Excel 表に列展開して出力するか、
         文字列のまま出力するかをそれぞれラジオボタンで選べます (Invoke-LogAnalysis.ps1 の -TraceXmlMode / -AccessXmlMode)。
         いずれを選んでも、tracelog の <ErrorFlag> と accesslog の <CA_ERRORFLG> は専用列に展開・強調表示します。
+      - tracelog_XML一覧 / accesslog一覧 の出力上限 (既定: 全件) をそれぞれ選べます (Invoke-LogAnalysis.ps1 の -MaxTraceXmlRows / -MaxAccessRows)。
+        候補ごとに、推定行数と処理時間の目安を表示します (Excel の上限 1,048,572 行を超える分は出力しません)。
+        行数は対象ファイルの先頭部分の行の密度とファイルサイズから、時間は前回までの実測値 (なければ既定値) から推定します。
+        件数を絞っても、概要シート (ErrorFlag / CA_ERRORFLG の時間帯別件数分布) は全件で集計します。
       - 出力先フォルダーの既定値は、このスクリプトと同じフォルダーの output フォルダーです。
         出力ファイル名は LogReport_<ECSサービス名>_<コンテナ名>_yyyyMMdd_HHmmss.xlsx が自動で付きます。
 
@@ -64,6 +68,7 @@ $ColorSheetLabel = [System.Drawing.ColorTranslator]::FromHtml('#4A5568')
 $script:Ui = @{}               # 画面の部品
 $script:State = @{
     Inventory     = $null      # 選んだ zip ファイル内のログのファイル数 (Get-ZipLogInventory の結果)
+    ListSamples   = $null      # 一覧の行数の推定用に読んだ tracelog / accesslog の情報 (Get-ZipListSamples の結果。zip ファイルを選び直すと読み直す)
     Populating    = $false     # ECS サービスの一覧を作り直している間は、チェックの変更を無視する
     Loading       = $false     # 画面を表示し終えるまでは、チェックの変更を無視する (一覧の作成中に途中の状態でイベントが発生するため)
     Request       = $null      # [実行] で確定した解析の条件
@@ -279,7 +284,117 @@ function New-XmlModeRow {
     $flow.Controls.Add($expand)
     $flow.Controls.Add($raw)
     $flow.Controls.Add($note)
+    # XML 形式で 1 行あたりの処理時間が変わるため、処理時間の目安を更新する
+    $expand.Add_CheckedChanged({ if (-not ($script:State.Populating -or $script:State.Loading)) { Update-ListEstimate } })
     return $flow
+}
+
+function New-ListLimitRow {
+    # 一覧 (tracelog_XML一覧 / accesslog一覧) の出力上限を選ぶ行 (候補ごとに推定行数と処理時間の目安を表示する)
+    param([string]$Prefix, [string]$SheetName, [System.Drawing.Font]$SmallFont, [int]$Indent, [int]$Gap, [int]$Width)
+    $grid = New-Grid @('100%') ($Prefix + 'LimitPanel')
+    $script:Ui[$Prefix + 'LimitPanel'] = $grid
+    $grid.Margin = New-Object System.Windows.Forms.Padding($Indent, 1, 0, 1)
+    $flow = New-Object System.Windows.Forms.FlowLayoutPanel
+    $flow.AutoSize = $true
+    $flow.WrapContents = $false
+    $flow.Margin = New-Object System.Windows.Forms.Padding(0)
+    $cap = New-Label ($SheetName + ' の出力上限:') $SmallFont $ColorText
+    $cap.Anchor = [System.Windows.Forms.AnchorStyles]::Left
+    $cap.Margin = New-Object System.Windows.Forms.Padding(0, 4, $Gap, 0)
+    $combo = New-Object System.Windows.Forms.ComboBox
+    $script:Ui[$Prefix + 'Limit'] = $combo
+    $combo.Name = $Prefix + 'LimitCombo'
+    $combo.DropDownStyle = [System.Windows.Forms.ComboBoxStyle]::DropDownList
+    $combo.Font = $SmallFont
+    $combo.Width = [Math]::Max(120, $Width - $cap.PreferredWidth - $Gap * 2)
+    $combo.DropDownWidth = [Math]::Max($combo.Width, $SmallFont.Height * 30)
+    $combo.Margin = New-Object System.Windows.Forms.Padding(0)
+    $flow.Controls.Add($cap)
+    $flow.Controls.Add($combo)
+    Add-GridRow $grid @($flow)
+    $note = New-Label '' $SmallFont $ColorMuted 0 $Width
+    $script:Ui[$Prefix + 'LimitNote'] = $note
+    $note.Name = $Prefix + 'LimitNote'
+    $note.Margin = New-Object System.Windows.Forms.Padding(0, 1, 0, 0)
+    Add-GridRow $grid @($note)
+    Set-ListLimitItems $combo @([pscustomobject]@{ Limit = [long]0; Text = '全件' }) 0
+    return $grid
+}
+
+function Set-ListLimitItems {
+    # 出力上限の候補を設定し、前に選んでいた上限 (なければ全件) を選ぶ。Tag に候補の上限 (0 = 全件) を保存する
+    param($Combo, [object[]]$Items, [long]$Selected)
+    $Combo.BeginUpdate()
+    try {
+        $Combo.Items.Clear()
+        $limits = New-Object long[] $Items.Length
+        $sel = 0
+        for ($i = 0; $i -lt $Items.Length; $i++) {
+            [void]$Combo.Items.Add([string]$Items[$i].Text)
+            $limits[$i] = [long]$Items[$i].Limit
+            if ($limits[$i] -eq $Selected) { $sel = $i }
+        }
+        $Combo.Tag = $limits
+        if ($Items.Length -gt 0) { $Combo.SelectedIndex = $sel }
+    }
+    finally { $Combo.EndUpdate() }
+}
+
+function Get-SelectedListLimit {
+    # 選んでいる出力上限 (0 = 全件)
+    param($Combo)
+    if ($null -eq $Combo -or $Combo.SelectedIndex -lt 0 -or $null -eq $Combo.Tag) { return [long]0 }
+    return [long]$Combo.Tag[$Combo.SelectedIndex]
+}
+
+function Update-ListEstimate {
+    # 一覧の出力上限の候補ごとに、推定行数と処理時間の目安を表示する (コンテナ・ECS サービス・XML 形式の選択に合わせて更新)
+    $ui = $script:Ui
+    if ($null -eq $ui.TraceXmlLimit -or $null -eq $ui.AccessXmlLimit) { return }
+    $inv = $script:State.Inventory
+    if ($null -ne $inv -and $null -eq $script:State.ListSamples) {
+        $ui.Form.Cursor = [System.Windows.Forms.Cursors]::WaitCursor
+        try { $script:State.ListSamples = @(Get-ZipListSamples $inv.Path) }
+        catch { $script:State.ListSamples = @() }
+        finally { $ui.Form.Cursor = [System.Windows.Forms.Cursors]::Default }
+    }
+    $conts = @(Get-CheckedContainers)
+    $svcs = @(Get-CheckedServices)
+    $cal = Read-ListCalibration (Get-ListCalibrationPath $ToolRoot)
+    foreach ($k in @(@{ Kind = 'trace'; Prefix = 'TraceXml'; Sheet = 'tracelog_XML一覧' }, @{ Kind = 'access'; Prefix = 'AccessXml'; Sheet = 'accesslog一覧' })) {
+        $combo = $ui[$k.Prefix + 'Limit']
+        $noteLbl = $ui[$k.Prefix + 'LimitNote']
+        $mode = 'Raw'
+        if ($ui[$k.Prefix + 'Expand'].Checked) { $mode = 'Expand' }
+        $prev = Get-SelectedListLimit $combo
+        if ($null -eq $inv -or $null -eq $script:State.ListSamples -or $conts.Length -eq 0 -or $svcs.Length -eq 0) {
+            $items = @($ListLimitCandidates | ForEach-Object {
+                    $t = '全件'
+                    if ($_ -gt 0) { $t = ('{0:N0} 行まで' -f $_) }
+                    [pscustomobject]@{ Limit = [long]$_; Text = $t }
+                })
+            Set-ListLimitItems $combo $items $prev
+            $noteLbl.Text = 'zip ファイルと出力対象を選ぶと、候補ごとに推定行数と処理時間の目安を表示します。'
+            continue
+        }
+        $all = @($script:State.ListSamples | Where-Object { $_.Kind -eq $k.Kind })
+        $sel = @($all | Where-Object { $conts -contains $_.Container -and $svcs -contains $_.Service })
+        $fallback = (Measure-ListRows @($all | ForEach-Object { $_.Sample })).Density
+        $m = Measure-ListRows @($sel | ForEach-Object { $_.Sample }) $fallback
+        $est = Get-ListTimeEstimate $k.Kind $mode $m.Rows $cal
+        Set-ListLimitItems $combo $est.Items $prev
+        if ($m.Files -eq 0) {
+            $noteLbl.Text = '出力対象に該当するファイルがありません。'
+            continue
+        }
+        $rowsText = '推定'
+        if ($m.Exact) { $rowsText = '実数' }
+        $text = ('対象 {0:N0} ファイル・約 {1:N0} 行 ({2}: 各ファイルの先頭部分の行の密度 × ファイルサイズ)。' -f $m.Files, $m.Rows, $rowsText)
+        $text += ('処理時間の目安 = 全行の読み込み・解析 + 出力する行の一覧への出力 (その他のログの解析時間は含みません)。根拠: {0}。' -f $est.Basis)
+        if ($m.Rows -gt $ListExcelMaxRows) { $text += ('Excel の上限により {0:N0} 行を超える分は出力しません。' -f $ListExcelMaxRows) }
+        $noteLbl.Text = $text
+    }
 }
 
 function Register-DropTarget {
@@ -562,9 +677,11 @@ function New-MainForm {
 
         if ($sec.Id -eq 'trace') {
             Add-GridRow $secList @((New-XmlModeRow 'TraceXml' '※<ErrorFlag> は常に専用列に強調' $fontSmall $indent $gap))
+            Add-GridRow $secList @((New-ListLimitRow 'TraceXml' 'tracelog_XML一覧' $fontSmall $indent $gap $descWidth))
         }
         elseif ($sec.Id -eq 'access') {
             Add-GridRow $secList @((New-XmlModeRow 'AccessXml' '※<CA_ERRORFLG> は常に列展開' $fontSmall $indent $gap))
+            Add-GridRow $secList @((New-ListLimitRow 'AccessXml' 'accesslog一覧' $fontSmall $indent $gap $descWidth))
         }
     }
 
@@ -678,6 +795,7 @@ function Update-Inventory {
         }
     }
     $script:State.Inventory = $inv
+    $script:State.ListSamples = $null
     $ui.ZipInfo.Text = $message
     $ui.ZipInfo.ForeColor = $color
     Update-ServiceList
@@ -815,6 +933,9 @@ function Update-TargetCount {
     }
     $ui.TraceXmlPanel.Enabled = [bool]$ui.SectionChecks['trace'].Checked
     $ui.AccessXmlPanel.Enabled = [bool]$ui.SectionChecks['access'].Checked
+    $ui.TraceXmlLimitPanel.Enabled = [bool]$ui.SectionChecks['trace'].Checked
+    $ui.AccessXmlLimitPanel.Enabled = [bool]$ui.SectionChecks['access'].Checked
+    Update-ListEstimate
 
     foreach ($sec in $OutputSections) {
         $cb = $ui.SectionChecks[$sec.Id]
@@ -1074,8 +1195,19 @@ function Get-RunRequest {
         $accessXmlMode = 'Expand'
         $accessXmlText = 'XML を Excel 表に展開 (<CA_ERRORFLG> は専用列に展開)'
     }
+    # tracelog_XML一覧 / accesslog一覧 の出力上限 (0 = 全件)
+    $traceLimit = Get-SelectedListLimit $ui.TraceXmlLimit
+    $accessLimit = Get-SelectedListLimit $ui.AccessXmlLimit
+    $traceLimitText = '全件'
+    if ($traceLimit -gt 0) { $traceLimitText = ('{0:N0} 行まで' -f $traceLimit) }
+    $accessLimitText = '全件'
+    if ($accessLimit -gt 0) { $accessLimitText = ('{0:N0} 行まで' -f $accessLimit) }
+    if ($ui.TraceXmlLimit.SelectedIndex -ge 0) { $traceLimitText = [string]$ui.TraceXmlLimit.SelectedItem }
+    if ($ui.AccessXmlLimit.SelectedIndex -ge 0) { $accessLimitText = [string]$ui.AccessXmlLimit.SelectedItem }
     return [pscustomobject]@{
         ZipPath = $zip; Containers = $contParam; Services = $svcParam; OutputDir = $out
+        MaxTraceXmlRows = $traceLimit; TraceLimitText = $traceLimitText
+        MaxAccessRows = $accessLimit; AccessLimitText = $accessLimitText
         ContainerText = $contText; ServiceText = $svcText; FileCount = $count
         Sections = $secParam; SectionText = $secText
         TraceSelected = $traceSelected; AccessSelected = $accessSelected
@@ -1138,8 +1270,8 @@ function Invoke-AnalysisRun {
     Write-Host ('  コンテナ         : {0}' -f $Request.ContainerText)
     Write-Host ('  ECS サービス     : {0}' -f $Request.ServiceText)
     Write-Host ('  出力内容         : {0}' -f $Request.SectionText)
-    if ($Request.TraceSelected) { Write-Host ('  tracelog XML     : {0}' -f $Request.TraceXmlText) }
-    if ($Request.AccessSelected) { Write-Host ('  accesslog XML    : {0}' -f $Request.AccessXmlText) }
+    if ($Request.TraceSelected) { Write-Host ('  tracelog XML     : {0} ／ 出力上限 {1}' -f $Request.TraceXmlText, $Request.TraceLimitText) }
+    if ($Request.AccessSelected) { Write-Host ('  accesslog XML    : {0} ／ 出力上限 {1}' -f $Request.AccessXmlText, $Request.AccessLimitText) }
     Write-Host ('  出力先フォルダー : {0}' -f $Request.OutputDir)
     Write-Host $line -ForegroundColor DarkCyan
     Set-ConsoleTitle ('{0} - 解析中: {1}' -f $AppTitle, [System.IO.Path]::GetFileName($Request.ZipPath))
@@ -1152,8 +1284,8 @@ function Invoke-AnalysisRun {
         OutputPath = $Request.OutputDir
         PassThru   = $true
     }
-    if ($Request.TraceSelected) { $params['TraceXmlMode'] = $Request.TraceXmlMode }
-    if ($Request.AccessSelected) { $params['AccessXmlMode'] = $Request.AccessXmlMode }
+    if ($Request.TraceSelected) { $params['TraceXmlMode'] = $Request.TraceXmlMode; $params['MaxTraceXmlRows'] = [int]$Request.MaxTraceXmlRows }
+    if ($Request.AccessSelected) { $params['AccessXmlMode'] = $Request.AccessXmlMode; $params['MaxAccessRows'] = [int]$Request.MaxAccessRows }
     $result = [pscustomobject]@{ Success = $false; Report = $null; Elapsed = [TimeSpan]::Zero; WarningCount = 0; Message = '' }
     $runWarnings = $null
     $watch = [System.Diagnostics.Stopwatch]::StartNew()

@@ -635,8 +635,11 @@ continuation NEEDLE
 10.0.0.1 - - [01/Jan/2026:00:00:00 +0900] "GET /a HTTP/1.1" 200 10
 '@
     }
-    Assert-Fails { & $analyzer -ZipPath $longTaskZip -OutputPath $report -TaskBucketMinutes 1 -WarningAction SilentlyContinue } 'Excel の行数の上限を超えます'
-    Assert-Equal $true ([IO.File]::Exists((Join-Path ($longTaskZip + '.work') '000001.ckpt'))) 'タスク負荷データの行数超過時も再開データを保持'
+    # タスク負荷データは終了日の 0:00 からのため、ログの期間が長くても 1 日分 (Excel の行数の上限を超えない)
+    [void](& $analyzer -ZipPath $longTaskZip -OutputPath $report -TaskBucketMinutes 1 -WarningAction SilentlyContinue)
+    $longTask = Read-Report $report
+    Assert-Equal ([datetime]'2026-01-01 00:00').ToOADate() ([double](Get-CellText $longTask['タスク負荷データ'] 'A11')) '長期間のログ: タスク負荷データは終了日の 0:00 から'
+    Assert-Equal $null (Get-CellText $longTask['タスク負荷データ'] 'A12') '長期間のログ: タスク負荷データは最終時刻を含む区間まで'
 
     # サービス名の大文字・小文字の統一 (サマリー / グラフデータ / タスク負荷分散) と検索専用ファイルの「時刻の範囲」除外
     $caseZip = Join-Path $caseDir 'case-service.zip'
@@ -653,13 +656,13 @@ continuation NEEDLE
     $timeRangeNote = ($caseSheets['サマリー'].row | Where-Object { $_.FirstChild.InnerText -eq '時刻の範囲' }).c[1].InnerText
     Assert-Equal $true ($timeRangeNote.Contains('4 / 4 です')) '時刻の範囲に検索専用ファイルを混ぜない'
     $graphSvcRow = ($caseSheets['グラフデータ'].row | Where-Object r -eq 6).c
-    Assert-Equal '2' $graphSvcRow[1].InnerText 'サービス名大小文字の統合 (グラフデータ すべて)'
+    Assert-Equal '2' $graphSvcRow[1].InnerText 'サービス名大小文字の統合 (グラフデータ 終了日)'
     $taskCaseRow = @((Get-SheetRows $caseSheets['タスク負荷分散']).ToArray() | Where-Object { $_['E'] -like 'access_log*' })[0]
     Assert-Equal '1' $taskCaseRow['F'] 'サービス名大小文字の統合 (同一タスクの統合)'
     Assert-Equal '2' $taskCaseRow['H'] 'サービス名大小文字の統合 (リクエスト数合計)'
 
-    # グラフ・グラフデータ・タスク負荷データの時間軸: 集計単位 1 時間 / 30 分 / 10 分 (既定 1 時間)、表示期間の既定はすべて、
-    # 開始はログの最初の日の 0:00 (最終日はログの最終日の 0:00)、終了はログの最終時刻を含む区間
+    # グラフ・グラフデータ・タスク負荷データの時間軸: 集計単位 1 時間 / 30 分 / 10 分 (既定 1 時間)、
+    # 開始はログの終了日 (最終時刻の日付) の 0:00、終了はログの最終時刻を含む区間 (終了日より前のログはグラフの対象外)
     $periodZip = Join-Path $caseDir 'graph-period.zip'
     $periodAcc = [Text.StringBuilder]::new()
     foreach ($ts in '02/Dec/2026:09:40:00', '02/Dec/2026:18:05:00', '03/Dec/2026:14:20:00') {
@@ -674,39 +677,42 @@ continuation NEEDLE
     $pSheets = Read-Report $report
     $pNames = Get-DefinedNames $report
     Assert-Equal '1 時間' (Get-CellText $pSheets['グラフ'] 'C3') 'グラフ: 集計単位の初期表示は 1 時間'
-    Assert-Equal 'すべて' (Get-CellText $pSheets['グラフ'] 'F3') 'グラフ: 表示期間の初期表示はすべて'
+    Assert-Equal '終了日 12/03 0:00 ～' (Get-CellText $pSheets['グラフ'] 'F3') 'グラフ: 表示期間は終了日の 0:00 から (選択なし)'
     Assert-Equal $true $pNames['GraphUnitNo'].Contains('{"1 時間","30 分","10 分"}') "グラフ: 集計単位の選択肢 (実際: $($pNames['GraphUnitNo']))"
-    Assert-Equal $true $pNames['GraphPeriodNo'].Contains('{"すべて","最終日","直近 3 日間","直近 7 日間","直近 14 日間"},0),1)') "グラフ: 表示期間の選択肢と既定 (実際: $($pNames['GraphPeriodNo']))"
-    # 最終日 (12/03 0:00) の開始行: 1 時間 = 25 行目、30 分 = 49 行目、10 分 = 145 行目 (いずれも表の中での位置)
-    Assert-Equal 'CHOOSE(GraphPeriodNo,1,25,1,1,1)' $pNames['GraphStart1'] 'グラフ: 最終日は最終日の 0:00 から (1 時間)'
-    Assert-Equal 'CHOOSE(GraphPeriodNo,1,49,1,1,1)' $pNames['GraphStart2'] 'グラフ: 最終日は最終日の 0:00 から (30 分)'
-    Assert-Equal 'CHOOSE(GraphPeriodNo,1,145,1,1,1)' $pNames['GraphStart3'] 'グラフ: 最終日は最終日の 0:00 から (10 分)'
+    Assert-Equal '1' $pNames['GraphPeriodNo'] 'グラフ: 表示期間は終了日の 1 つのみ'
+    Assert-Equal 'CHOOSE(GraphPeriodNo,1)' $pNames['GraphStart1'] 'グラフ: 1 時間の表は先頭 (終了日の 0:00) から'
+    Assert-Equal 'CHOOSE(GraphPeriodNo,1)' $pNames['GraphStart3'] 'グラフ: 10 分の表は先頭 (終了日の 0:00) から'
     $gd = $pSheets['グラフデータ']
-    Assert-Equal '■ ECS サービス別 発生件数 (すべて: 2026/12/02 00:00 ～)' (Get-CellText $gd 'A4') 'グラフデータ: すべての開始はログの最初の日の 0:00'
-    Assert-Equal '■ ECS サービス別 発生件数 (最終日: 2026/12/03 00:00 ～)' (Get-CellText $gd 'G4') 'グラフデータ: 最終日の開始は最終日の 0:00'
-    Assert-Equal '■ ECS サービス別 発生件数 (直近 3 日間: 2026/12/02 00:00 ～)' (Get-CellText $gd 'M4') 'グラフデータ: 直近 N 日間はログの最初の日より前にしない'
-    # 時間帯別の表 (見出し 10 行目、1 行目 = 11 行目): 1 時間 = A 列 39 区間、30 分 = G 列 77 区間、10 分 = M 列 231 区間
-    Assert-Equal '12/02 00:00' (Get-CellText $gd 'A11') 'グラフデータ: 1 時間の先頭は 0:00'
-    Assert-Equal '12/03 14:00' (Get-CellText $gd 'A49') 'グラフデータ: 1 時間の最後は最終時刻 14:20 を含む区間'
-    Assert-Equal $null (Get-CellText $gd 'A50') 'グラフデータ: 1 時間は最終時刻を含む区間で終わる'
-    Assert-Equal '12/02 00:00' (Get-CellText $gd 'G11') 'グラフデータ: 30 分の先頭は 0:00'
-    Assert-Equal '12/03 14:00' (Get-CellText $gd 'G87') 'グラフデータ: 30 分の最後'
-    Assert-Equal '12/02 00:00' (Get-CellText $gd 'M11') 'グラフデータ: 10 分の先頭は 0:00'
-    Assert-Equal '12/03 14:20' (Get-CellText $gd 'M241') 'グラフデータ: 10 分の最後'
-    Assert-Equal '1' (Get-CellText $gd 'B20') 'グラフデータ: 09:41 のエラーは 09:00 の区間'
+    Assert-Equal '■ ECS サービス別 発生件数 (終了日: 2026/12/03 00:00 ～)' (Get-CellText $gd 'A4') 'グラフデータ: 開始は終了日の 0:00'
+    Assert-Equal $true (Get-CellText $gd 'A3').Contains('ログの終了日 (2026/12/03) の 0:00 から') 'グラフデータ: 時間軸の説明'
+    # 時間帯別の表 (見出し 10 行目、1 行目 = 11 行目): 1 時間 = A 列 15 区間、30 分 = G 列 29 区間、10 分 = M 列 87 区間
+    Assert-Equal '00:00' (Get-CellText $gd 'A11') 'グラフデータ: 1 時間の先頭は終了日の 0:00'
+    Assert-Equal '14:00' (Get-CellText $gd 'A25') 'グラフデータ: 1 時間の最後は最終時刻 14:20 を含む区間'
+    Assert-Equal $null (Get-CellText $gd 'A26') 'グラフデータ: 1 時間は最終時刻を含む区間で終わる'
+    Assert-Equal '00:00' (Get-CellText $gd 'G11') 'グラフデータ: 30 分の先頭は終了日の 0:00'
+    Assert-Equal '14:00' (Get-CellText $gd 'G39') 'グラフデータ: 30 分の最後'
+    Assert-Equal '00:00' (Get-CellText $gd 'M11') 'グラフデータ: 10 分の先頭は終了日の 0:00'
+    Assert-Equal '14:20' (Get-CellText $gd 'M97') 'グラフデータ: 10 分の最後'
+    Assert-Equal $null (Get-CellText $gd 'M98') 'グラフデータ: 10 分は最終時刻を含む区間で終わる'
+    Assert-Equal '1' (Get-CellText $gd 'B25') 'グラフデータ: 14:17 のエラーは 14:00 の区間'
+    Assert-Equal '0' (Get-CellText $gd 'B20') 'グラフデータ: 前日 09:41 のエラーは含まない'
     $td = $pSheets['タスク負荷データ']
-    Assert-Equal $true (Get-CellText $td 'A2').Contains('時系列は 1 時間ごとに集計 (ログの最初の日の 0:00 から') 'タスク負荷データ: グラフと同じ 1 時間・0:00 起点'
-    Assert-Equal ([datetime]'2026-12-02 00:00').ToOADate() ([double](Get-CellText $td 'A11')) 'タスク負荷データ: 先頭はグラフと同じ 12/02 0:00'
-    Assert-Equal ([datetime]'2026-12-03 14:00').ToOADate() ([double](Get-CellText $td 'A49')) 'タスク負荷データ: 最後はグラフと同じ 12/03 14:00 の区間'
-    Assert-Equal $null (Get-CellText $td 'A50') 'タスク負荷データ: グラフと同じ区間数'
-    Assert-Equal '1' (Get-CellText $td 'B20') 'タスク負荷データ: 09:40 のリクエストは 09:00 の区間'
-    # 初期表示の変更: -BucketMinutes 10 -PeriodDays 1 (タスク負荷データも 10 分)
-    [void](& $analyzer -ZipPath $periodZip -OutputPath $report -BucketMinutes 10 -PeriodDays 1)
+    Assert-Equal $true (Get-CellText $td 'A2').Contains('時系列は 1 時間ごとに集計 (ログの終了日の 0:00 から') 'タスク負荷データ: グラフと同じ 1 時間・終了日の 0:00 起点'
+    Assert-Equal ([datetime]'2026-12-03 00:00').ToOADate() ([double](Get-CellText $td 'A11')) 'タスク負荷データ: 先頭はグラフと同じ 12/03 0:00'
+    Assert-Equal ([datetime]'2026-12-03 14:00').ToOADate() ([double](Get-CellText $td 'A25')) 'タスク負荷データ: 最後はグラフと同じ 12/03 14:00 の区間'
+    Assert-Equal $null (Get-CellText $td 'A26') 'タスク負荷データ: グラフと同じ区間数'
+    Assert-Equal '1' (Get-CellText $td 'B25') 'タスク負荷データ: 14:20 のリクエストは 14:00 の区間'
+    # タスク負荷時間帯シートは引き続きサービスの全期間 (前日を含む)
+    Assert-Equal ([datetime]'2026-12-02 00:00').ToOADate() ([double](Get-CellText $pSheets['タスク負荷時間帯'] 'A7')) 'タスク負荷時間帯: 前日 (ログの最初の日) の時間帯から表示'
+    # 初期表示の変更: -BucketMinutes 10 (タスク負荷データも 10 分)。-PeriodDays は廃止 (指定しても警告のみ)
+    $pdWarn = $null
+    [void](& $analyzer -ZipPath $periodZip -OutputPath $report -BucketMinutes 10 -PeriodDays 3 -WarningVariable pdWarn -WarningAction SilentlyContinue)
     $pSheets = Read-Report $report
     Assert-Equal '10 分' (Get-CellText $pSheets['グラフ'] 'C3') 'グラフ: -BucketMinutes 10 で初期表示 10 分'
-    Assert-Equal '最終日' (Get-CellText $pSheets['グラフ'] 'F3') 'グラフ: -PeriodDays 1 で初期表示 最終日'
-    Assert-Equal ([datetime]'2026-12-02 00:00').ToOADate() ([double](Get-CellText $pSheets['タスク負荷データ'] 'A11')) 'タスク負荷データ (10 分): 先頭は 0:00'
-    Assert-Equal ([datetime]'2026-12-03 14:20').ToOADate() ([double](Get-CellText $pSheets['タスク負荷データ'] 'A241')) 'タスク負荷データ (10 分): 最後は 14:20 の区間'
+    Assert-Equal '終了日 12/03 0:00 ～' (Get-CellText $pSheets['グラフ'] 'F3') 'グラフ: -PeriodDays を指定しても終了日の 0:00 から'
+    Assert-Equal $true (@($pdWarn | Where-Object { "$_".Contains('PeriodDays') }).Count -ge 1) '-PeriodDays の指定は警告'
+    Assert-Equal ([datetime]'2026-12-03 00:00').ToOADate() ([double](Get-CellText $pSheets['タスク負荷データ'] 'A11')) 'タスク負荷データ (10 分): 先頭は終了日の 0:00'
+    Assert-Equal ([datetime]'2026-12-03 14:20').ToOADate() ([double](Get-CellText $pSheets['タスク負荷データ'] 'A97')) 'タスク負荷データ (10 分): 最後は 14:20 の区間'
     # 互換: -BucketHours 6 は選択肢に加えて初期表示にする
     [void](& $analyzer -ZipPath $periodZip -OutputPath $report -BucketHours 6)
     Assert-Equal '6 時間' (Get-CellText (Read-Report $report)['グラフ'] 'C3') 'グラフ: -BucketHours 6 (互換) で初期表示 6 時間'
@@ -895,6 +901,125 @@ continuation NEEDLE
     Assert-Equal $true ($expSummaryText.Contains('<ErrorFlag>') -and $expSummaryText.Contains('<CA_ERRORFLG>')) 'サマリー総合評価に ErrorFlag / CA_ERRORFLG 異常を表示'
     Assert-Equal $true ($expSummaryText.Contains('ミドルウェア access_log リクエスト区分別件数')) 'サマリーに MW アクセス区分別サマリーを表示'
 
+    # 4) 一覧の出力上限 (-MaxTraceXmlRows / -MaxAccessRows、既定は全件) と概要シート (ErrorFlag / CA_ERRORFLG の時間帯別件数分布。常に全件で集計)
+    Assert-Equal 3 @($expSheets['tracelog_XML一覧'].row | Where-Object { [int]$_.r -gt 4 }).Count '既定 (全件): tracelog_XML一覧 は全 3 行'
+    Assert-Equal $false (Get-CellText $expSheets['tracelog_XML一覧'] 'A2').Contains('行のみ出力') '既定 (全件): 打ち切りの注意なし'
+    [void](& $analyzer -ZipPath $featZip -OutputPath $report -WorkPath $featWork -MaxTraceXmlRows 1 -MaxAccessRows 1)
+    Test-WorkbookStructure $report
+    $limSheets = Read-Report $report
+    $wbZip = [IO.Compression.ZipFile]::OpenRead($report)
+    try {
+        $wbReader = [IO.StreamReader]::new($wbZip.GetEntry('xl/workbook.xml').Open())
+        try { $wbXml = [xml]$wbReader.ReadToEnd() } finally { $wbReader.Dispose() }
+    }
+    finally { $wbZip.Dispose() }
+    $limOrder = @($wbXml.workbook.sheets.sheet | ForEach-Object { $_.GetAttribute('name') })
+    Assert-Equal ([array]::IndexOf($limOrder, 'tracelog_XML一覧') + 1) ([array]::IndexOf($limOrder, 'tracelog_XML概要')) 'tracelog_XML概要 は一覧の直後'
+    Assert-Equal ([array]::IndexOf($limOrder, 'accesslog一覧') + 1) ([array]::IndexOf($limOrder, 'accesslog概要')) 'accesslog概要 は一覧の直後'
+    Assert-Equal 1 @($limSheets['tracelog_XML一覧'].row | Where-Object { [int]$_.r -gt 4 }).Count '-MaxTraceXmlRows 1: 一覧は 1 行'
+    Assert-Equal $true (Get-CellText $limSheets['tracelog_XML一覧'] 'A2').Contains('3 行のうち 1 行のみ出力 (上限 -MaxTraceXmlRows)') '-MaxTraceXmlRows 1: 一覧の注意'
+    Assert-Equal 1 @($limSheets['accesslog一覧'].row | Where-Object { [int]$_.r -gt 4 }).Count '-MaxAccessRows 1: 一覧は 1 行'
+    $txOv = @((Get-SheetRows $limSheets['tracelog_XML概要']).ToArray())
+    Assert-Equal $true ((Get-CellText $limSheets['tracelog_XML概要'] 'A2').Contains('一覧シートへの出力は 1 行') -and (Get-CellText $limSheets['tracelog_XML概要'] 'A2').Contains('全 3 行を集計')) 'tracelog_XML概要: 件数を絞っても全件を集計'
+    $txVal = @{}
+    foreach ($row in ($txOv | Where-Object { $_['D'] -eq '正常' -or $_['D'] -eq '異常' })) { $txVal[$row['A']] = $row['B'] + '/' + $row['D'] }
+    Assert-Equal '1/正常' $txVal['0'] 'tracelog_XML概要: ErrorFlag=0 は 1 件・正常'
+    Assert-Equal '1/異常' $txVal['1'] 'tracelog_XML概要: ErrorFlag=1 は 1 件・異常'
+    Assert-Equal '1/異常' $txVal['true'] 'tracelog_XML概要: ErrorFlag=true は 1 件・異常'
+    $txHdrIdx = -1
+    for ($i = 0; $i -lt $txOv.Length; $i++) { if ($txOv[$i]['A'] -eq '時間帯 (開始)') { $txHdrIdx = $i } }
+    Assert-Equal $true ($txHdrIdx -ge 0) 'tracelog_XML概要: 時間帯別の表がある'
+    $txHdr = $txOv[$txHdrIdx]
+    Assert-Equal 'ErrorFlag=0' $txHdr['B'] 'tracelog_XML概要: 正常値の列が先'
+    $txH05 = $txOv[$txHdrIdx + 1]
+    Assert-Equal ([datetime]'2026-12-02 05:00').ToOADate() ([double]$txH05['A']) 'tracelog_XML概要: 05:00 の時間帯'
+    $txTotCol = @($txHdr.Keys | Where-Object { $txHdr[$_] -eq '合計' })[0]
+    $txErrCol = @($txHdr.Keys | Where-Object { $txHdr[$_] -like '異常*' })[0]
+    Assert-Equal '3' $txH05[$txTotCol] 'tracelog_XML概要: 05:00 の合計 3 件 (一覧に出力しなかった行を含む)'
+    Assert-Equal '2' $txH05[$txErrCol] 'tracelog_XML概要: 05:00 の異常 2 件'
+    $axOv = @((Get-SheetRows $limSheets['accesslog概要']).ToArray())
+    $axVal = @{}
+    foreach ($row in ($axOv | Where-Object { $_['D'] -eq '正常' -or $_['D'] -eq '異常' })) { $axVal[$row['A']] = $row['B'] + '/' + $row['D'] }
+    Assert-Equal '2/正常' $axVal['0'] 'accesslog概要: CA_ERRORFLG=0 は 2 件・正常 (全件)'
+    Assert-Equal '1/異常' $axVal['1'] 'accesslog概要: CA_ERRORFLG=1 は 1 件・異常'
+    $axH11 = @($axOv | Where-Object { $_['A'] -match '^[0-9.]+$' -and [double]$_['A'] -eq ([datetime]'2026-12-02 11:00').ToOADate() })
+    Assert-Equal 1 $axH11.Count 'accesslog概要: 11:00 の時間帯'
+    Assert-Equal $true ((Get-CellText $limSheets['accesslog一覧'] 'A3').Contains('accesslog概要')) 'accesslog一覧: 概要シートへの案内'
+    Assert-Fails { & $analyzer -ZipPath $featZip -OutputPath $report -MaxTraceXmlRows 1048573 } 'MaxTraceXmlRows'
+
+    # 時刻が分からない行は「時刻不明」にまとめる
+    $tuZip = Join-Path $caseDir 'time-unknown.zip'
+    New-LogZip $tuZip ([ordered]@{
+        'front/logs/esys/accesslog-10.3.193.122' = "<log><CA_ERRORFLG>1</CA_ERRORFLG></log>`n2026-12-02 10:00:04.000,<log><CA_ERRORFLG>0</CA_ERRORFLG></log>`n"
+        'front/logs/esys/tracelog-10.3.193.122' = "<CA><ErrorFlag>1</ErrorFlag></CA>`n2026-12-02 10:00:03,000,No MainBean,,c.e.I,CA Dump!!,<CA><InfraHeader><ErrorFlag>0</ErrorFlag></InfraHeader></CA>`n"
+    })
+    [void](& $analyzer -ZipPath $tuZip -OutputPath $report -Section trace, access)
+    Test-WorkbookStructure $report
+    $tuSheets = Read-Report $report
+    foreach ($ovName in 'tracelog_XML概要', 'accesslog概要') {
+        $tuRows = @((Get-SheetRows $tuSheets[$ovName]).ToArray())
+        $tuUnknown = @($tuRows | Where-Object { $_['A'] -eq '時刻不明' })
+        Assert-Equal 1 $tuUnknown.Count "${ovName}: 時刻不明の行"
+        Assert-Equal '1' $tuUnknown[0]['D'] "${ovName}: 時刻不明は 1 件"
+        Assert-Equal '1' $tuUnknown[0]['E'] "${ovName}: 時刻不明の 1 件は異常"
+        $tuTotal = @($tuRows | Where-Object { $_['A'] -eq '合計' }) | Select-Object -Last 1
+        Assert-Equal '2' $tuTotal['D'] "${ovName}: 時間帯別の合計は全 2 件"
+    }
+
+    # -EstimateListTime: 推定行数と出力上限ごとの処理時間の目安を表示して終了する (レポートは出力しない)
+    $estReport = Join-Path $caseDir 'estimate-should-not-exist.xlsx'
+    $estCal = Join-Path $caseDir 'calibration-none.json'
+    $estOut = (& $analyzer -ZipPath $featZip -OutputPath $estReport -EstimateListTime -CalibrationPath $estCal 6>&1 | Out-String)
+    Assert-Equal $false (Test-Path -LiteralPath $estReport) '-EstimateListTime はレポートを出力しない'
+    Assert-Equal $true $estOut.Contains('tracelog_XML一覧 (1 ファイル') "-EstimateListTime: tracelog_XML一覧 の対象ファイル (実際: $estOut)"
+    Assert-Equal $true $estOut.Contains('約 3 行 (実数)') "-EstimateListTime: 最後まで読んだファイルは実数 (List<String> の行は数えない) (実際: $estOut)"
+    Assert-Equal $true $estOut.Contains('accesslog一覧 (1 ファイル') '-EstimateListTime: accesslog一覧 の対象ファイル'
+    Assert-Equal $true $estOut.Contains('* -MaxTraceXmlRows 0 全件') '-EstimateListTime: 既定 (全件) に印'
+    Assert-Equal $true $estOut.Contains('既定値 (1 行あたり') '-EstimateListTime: 実測値がない場合は既定値'
+
+    # 処理時間の目安の計算 (LogArchive.ps1)
+    $calSample = @{ 'trace|Expand' = @{ Parse = 0.5; Out = 0.1; Rows = 5000; Measured = '2026/12/04 10:00'; PsVersion = '7.4.6' } }
+    $estBig = Get-ListTimeEstimate 'trace' 'Expand' 2000000 $calSample
+    Assert-Equal 7 $estBig.Items.Length '目安: 全行数が多い場合は全候補'
+    Assert-Equal ([long]1048572) $estBig.Items[0].OutRows '目安: 全件は Excel の上限 1,048,572 行で打ち切り'
+    Assert-Equal $true $estBig.Items[0].OverExcel '目安: 全件の Excel 上限超過'
+    Assert-Equal 1104.8572 ([Math]::Round($estBig.Items[0].Seconds, 4)) '目安: 全件 = 全行 × 解析 + 出力行 × 出力'
+    Assert-Equal 1001.0 ([Math]::Round(@($estBig.Items | Where-Object { $_.Limit -eq 10000 })[0].Seconds, 4)) '目安: 10,000 行まで'
+    Assert-Equal $true $estBig.Basis.Contains('2026/12/04 10:00 に実測') '目安の根拠: 実測値'
+    $estSmall = Get-ListTimeEstimate 'trace' 'Expand' 30000 $calSample
+    Assert-Equal '0,10000' (($estSmall.Items | ForEach-Object { $_.Limit }) -join ',') '目安: 全行数以上の上限は候補から省く'
+    Assert-Equal '1 秒未満' (Format-ListSeconds 0.4) '時間の表示: 1 秒未満'
+    Assert-Equal '約 45 秒' (Format-ListSeconds 45) '時間の表示: 秒'
+    Assert-Equal '約 3 分 10 秒' (Format-ListSeconds 190) '時間の表示: 分秒'
+    Assert-Equal '約 1 時間 5 分' (Format-ListSeconds 3900) '時間の表示: 時間'
+    $mr = Measure-ListRows @([pscustomobject]@{ Size = 1000.0; ReadBytes = 1000; Rows = 10; Eof = $true }, [pscustomobject]@{ Size = 10000.0; ReadBytes = 500; Rows = 5; Eof = $false })
+    Assert-Equal ([long]110) $mr.Rows '行数の推定: 実数 + 密度 × ファイルサイズ'
+    Assert-Equal $false $mr.Exact '行数の推定: 途中までのファイルがあれば推定'
+    $mrFb = Measure-ListRows @([pscustomobject]@{ Size = 2000.0; ReadBytes = 0; Rows = 0; Eof = $false }) 0.02
+    Assert-Equal ([long]40) $mrFb.Rows '行数の推定: 読めなかったファイルは他のファイルの密度'
+    $calFile = Join-Path $caseDir 'calibration.json'
+    Save-ListCalibration $calFile 'access|Raw' 0.25 0.05 1234
+    $calRead = Read-ListCalibration $calFile
+    Assert-Equal 0.25 $calRead['access|Raw'].Parse '実測値の保存と読み込み (解析)'
+    Assert-Equal ([long]1234) $calRead['access|Raw'].Rows '実測値の保存と読み込み (行数)'
+    Assert-Equal 0 (Read-ListCalibration (Join-Path $caseDir 'no-such.json')).Count '実測値がない場合は空'
+
+    # 1,000 行以上を出力した実行で 1 行あたりの時間を保存し、-EstimateListTime がその値を使う
+    $calZip = Join-Path $caseDir 'calibrate.zip'
+    $calSb = [Text.StringBuilder]::new()
+    for ($i = 0; $i -lt 1200; $i++) {
+        [void]$calSb.AppendLine(('2026-12-02 10:{0:D2}:{1:D2}.000,No MainBean,,c.e.I,CA Dump!!,<CA><InfraHeader><ErrorFlag>{2}</ErrorFlag><ReqId>R{3}</ReqId></InfraHeader></CA>' -f [int][Math]::Floor($i / 60), ($i % 60), [int]($i % 7 -eq 0), $i))
+    }
+    New-LogZip $calZip ([ordered]@{ 'front/logs/esys/tracelog-10.3.193.122' = $calSb.ToString() })
+    $calRun = Join-Path $caseDir 'calibration-run.json'
+    [void](& $analyzer -ZipPath $calZip -OutputPath $report -Section trace -CalibrationPath $calRun)
+    $calRunRead = Read-ListCalibration $calRun
+    Assert-Equal $true ($calRunRead.ContainsKey('trace|Expand') -and $calRunRead['trace|Expand'].Parse -gt 0 -and $calRunRead['trace|Expand'].Out -gt 0) '1,000 行以上の実行で実測値を保存'
+    Assert-Equal ([long]1200) $calRunRead['trace|Expand'].Rows '実測値の行数'
+    $calEst = (& $analyzer -ZipPath $calZip -OutputPath $report -Section trace -EstimateListTime -CalibrationPath $calRun 6>&1 | Out-String)
+    Assert-Equal $true $calEst.Contains('に実測した 1 行あたりの時間') '-EstimateListTime は実測値を使う'
+    Assert-Equal $true $calEst.Contains('約 1,200 行 (実数)') '-EstimateListTime: 1,200 行'
+
     # ------------------------------------------------------------------
     # 出力カテゴリ選択 (-Section) および GUI 選択・説明表示の検証
     # ------------------------------------------------------------------
@@ -1007,7 +1132,7 @@ continuation NEEDLE
     [void](& $analyzer -ZipPath $secZip -OutputPath $report -Section trace)
     Test-WorkbookStructure $report
     $sTrace = Read-Report $report
-    Assert-Equal 2 $sTrace.Count 'trace のみ: tracelog抽出 + tracelog_XML一覧'
+    Assert-Equal 3 $sTrace.Count 'trace のみ: tracelog抽出 + tracelog_XML一覧 + tracelog_XML概要'
     $trOnlyXmlRow = Get-TableRow $sTrace['tracelog_XML一覧']
     Assert-Equal '1' $trOnlyXmlRow['ErrorFlag(★重要)'] 'trace のみ: ErrorFlag 抽出'
     Assert-Equal '10.3.193.122' $trOnlyXmlRow['IP アドレス'] 'trace のみ: task 未選択でもファイル名から IP アドレスを保持'
@@ -1015,7 +1140,7 @@ continuation NEEDLE
     [void](& $analyzer -ZipPath $secZip -OutputPath $report -Section access)
     Test-WorkbookStructure $report
     $sAccess = Read-Report $report
-    Assert-Equal 1 $sAccess.Count 'access のみ: accesslog一覧のみ'
+    Assert-Equal 2 $sAccess.Count 'access のみ: accesslog一覧 + accesslog概要'
     Assert-Equal '1' (Get-TableRow $sAccess['accesslog一覧'])['CA_ERRORFLG'] 'access のみ: CA_ERRORFLG 抽出'
 
     [void](& $analyzer -ZipPath $secZip -OutputPath $report -Section core, mwaccess, access)
@@ -1099,6 +1224,14 @@ continuation NEEDLE
             if (-not $script:Ui.TraceXmlPanel.Enabled) { throw 'trace 再選択時に XML 形式パネルが有効化されていません' }
             $reqTrace = Get-RunRequest
             if ($reqTrace.TraceXmlMode -ne 'Raw') { throw "TraceXmlMode 不一致 ($($reqTrace.TraceXmlMode))" }
+            # 一覧の出力上限: 既定は全件 (0)。候補ごとに推定行数と処理時間の目安を表示する
+            if ($reqTrace.MaxTraceXmlRows -ne 0 -or $reqTrace.MaxAccessRows -ne 0) { throw "出力上限の既定が全件 (0) ではありません ($($reqTrace.MaxTraceXmlRows) / $($reqTrace.MaxAccessRows))" }
+            $limText = [string]$script:Ui.TraceXmlLimit.SelectedItem
+            if (-not $limText.StartsWith('全件 (約 1 行)')) { throw "tracelog_XML一覧 の出力上限の表示が想定外です ($limText)" }
+            if (-not $script:Ui.TraceXmlLimitNote.Text.Contains('対象 1 ファイル・約 1 行 (実数')) { throw "推定の説明が想定外です ($($script:Ui.TraceXmlLimitNote.Text))" }
+            Set-ListLimitItems $script:Ui.AccessXmlLimit @([pscustomobject]@{ Limit = [long]0; Text = '全件' }, [pscustomobject]@{ Limit = [long]10000; Text = '10,000 行まで' }) 10000
+            $reqLim = Get-RunRequest
+            if ($reqLim.MaxAccessRows -ne 10000) { throw "選んだ出力上限が Get-RunRequest に反映されていません ($($reqLim.MaxAccessRows))" }
         }
         finally {
             $form.Dispose()
