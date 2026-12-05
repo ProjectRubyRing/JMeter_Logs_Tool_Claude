@@ -966,6 +966,13 @@ function Update-TargetCount {
                 $cntLbl.Text = ('対象: {0:N0} ファイル (XML 対象 {1:N0})' -f $cn, $txn)
                 if ($cb.Checked) { $cntLbl.ForeColor = $ColorAccent } else { $cntLbl.ForeColor = $ColorMuted }
             }
+            elseif ($sec.Id -eq 'core') {
+                # ミドルウェアの access_log はエラー・警告の抽出の対象外 (基本レポートだけを選んだ場合は読み込まない)
+                $mn = Get-TargetFileCount $inv $conts $svcs 'mwaccess_'
+                $cntLbl.Text = ('対象: {0:N0} ファイル' -f $cn)
+                if ($mn -gt 0) { $cntLbl.Text = ('対象: {0:N0} ファイル (うち access_log {1:N0} はエラー抽出の対象外)' -f $cn, $mn) }
+                if ($cb.Checked) { $cntLbl.ForeColor = $ColorAccent } else { $cntLbl.ForeColor = $ColorMuted }
+            }
             else {
                 $cntLbl.Text = ('対象: {0:N0} ファイル' -f $cn)
                 if ($cb.Checked) { $cntLbl.ForeColor = $ColorAccent } else { $cntLbl.ForeColor = $ColorMuted }

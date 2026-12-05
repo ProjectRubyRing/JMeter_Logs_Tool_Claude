@@ -55,8 +55,8 @@ $OutputSections = @(
     [pscustomobject]@{
         Id          = 'access'
         Label       = 'accesslog 一覧'
-        Sheets      = 'accesslog一覧 / accesslog概要 (+ サマリーの HTTP 応答状況)'
-        Description = 'AP accesslog 内 XML を 1 件 1 行で出力し、<CA_ERRORFLG> 異常を強調表示します (サマリー HTTP 4xx/5xx 集計含む)。'
+        Sheets      = 'accesslog一覧 / accesslog概要 (HTTP 応答状況を含む)'
+        Description = 'AP accesslog 内 XML を 1 件 1 行で出力し、<CA_ERRORFLG> 異常を強調表示します。HTTP 4xx/5xx 集計は accesslog概要 (基本レポート選択時はサマリーにも) に出力します。'
         DefaultCli  = $true
         DefaultGui  = $true
     }

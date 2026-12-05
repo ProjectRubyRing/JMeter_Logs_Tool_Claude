@@ -1278,6 +1278,9 @@ continuation NEEDLE
                 $cntText = $script:Ui.SectionCounts[$sec.Id].Text
                 if (-not $cntText.Contains('対象:')) { throw "GUI ファイル件数未反映 ($($sec.Id): $cntText)" }
             }
+            # 基本レポートのファイル数は、エラー抽出の対象外の MW access_log の数を内訳で示す (件数の定義は変えない: 全 6 ファイル)
+            $coreCnt = $script:Ui.SectionCounts['core'].Text
+            if ($coreCnt -ne '対象: 6 ファイル (うち access_log 1 はエラー抽出の対象外)') { throw "GUI 基本レポートのファイル数の内訳が想定外です ($coreCnt)" }
             $reqAll = Get-RunRequest
             if (($reqAll.Sections -join ',') -ne 'all') { throw "全選択時の Sections が all ではありません ($($reqAll.Sections -join ','))" }
 
@@ -1433,7 +1436,16 @@ continuation NEEDLE
         ',List<String> <log><status>200</status></log>',
         ',<log><statusCode>abc</statusCode></log>',
         ',<log><r1 status="4041"/></log>',
-        ',plain text without xml'
+        ',plain text without xml',
+        # フラグの正常値 (0 を表す十進数・符号付きの 0) と異常値 (0 以外の小数・数字以外を含む値・不完全な小数)
+        ',<log><CA_ERRORFLG>0.0</CA_ERRORFLG></log>',
+        ',<log><CA_ERRORFLG>-0</CA_ERRORFLG></log>',
+        ',<log><CA_ERRORFLG>+0.00</CA_ERRORFLG></log>',
+        ',<log><CA_ERRORFLG>0.10</CA_ERRORFLG></log>',
+        ',<log><CA_ERRORFLG>00a</CA_ERRORFLG></log>',
+        ',<log><CA_ERRORFLG>.0</CA_ERRORFLG></log>',
+        ',<log><CA_ERRORFLG>0.</CA_ERRORFLG></log>',
+        ",<log><CA_ERRORFLG>0.0</CA_ERRORFLG><x><CA_ERRORFLG>0.5</CA_ERRORFLG></x></log>"
     )
     for ($i = 0; $i -lt $cases.Length; $i++) {
         $t = $ts.AddSeconds($i).ToString('yyyy-MM-dd HH:mm:ss.fff')
@@ -1468,10 +1480,19 @@ continuation NEEDLE
     for ($i = 0; $i -lt 400; $i++) {
         [void]$acc.AppendLine(('10.1.{0}.{1} - - [03/Dec/2026:{2:00}:{3:00}:{4:00} +0900] "GET /p{5} HTTP/1.1" {6} 1 "-" "Apache-HttpClient/4.5"' -f ($i % 7), ($i % 251), (11 + [int][Math]::Floor($i / 120)), ([int][Math]::Floor($i / 2) % 60), ($i % 60), ($i % 5), @(200, 200, 404, 500, 302)[$i % 5]))
     }
+    # XML の 1 件の上限: 閉じない XML は 3,000 行で区切り、200,000 文字を超えた時点で区切る (区切った後の XML の行は、それぞれ 1 件になる)
+    $limitSb = [Text.StringBuilder]::new()
+    [void]$limitSb.AppendLine('2026-12-03 10:30:00.000,No MainBean,,c.e.I,CA Dump!!,<log><open>')
+    for ($i = 0; $i -lt 3003; $i++) { [void]$limitSb.AppendLine('<item>' + $i + '</item>') }
+    [void]$limitSb.AppendLine('2026-12-03 10:31:00.000,No MainBean,,c.e.I,CA Dump!!,<log><big>' + ('y' * 210000) + '</big>')
+    [void]$limitSb.AppendLine('next line of the big entry <x>1</x>')
+    [void]$limitSb.AppendLine('2026-12-03 10:32:00.000,No MainBean,,c.e.I,CA Dump!!,<log><status>200</status></log>')
     $equivZip = Join-Path $caseDir 'equivalence.zip'
     New-LogZip $equivZip ([ordered]@{
         'front/logs/esys/accesslog-10.3.193.122' = $xmlLines.ToString()
         'front/logs/esys/tracelog-10.3.193.122' = $traceLines.ToString()
+        'front/logs/esys/accesslog-10.3.193.124' = $limitSb.ToString()
+        'front/logs/esys/tracelog-10.3.193.124' = $limitSb.ToString()
         'front/logs/esys/mid/0123456789abcdef0123456789abcdef/access_log.log' = $acc.ToString()
         'front/logs/esys/mid/fedcba9876543210fedcba9876543210/access_log.2026-12-03.log' = $acc.ToString().Replace('10.0.0.', '10.0.9.')
     })
@@ -1482,6 +1503,192 @@ continuation NEEDLE
     Invoke-BothModes $featZip 'C# と PowerShell の一致 (features.zip)' @{ Section = 'all' }
     Invoke-BothModes $taskZip 'C# と PowerShell の一致 (task.zip)'
     Invoke-BothModes $zipPath 'C# と PowerShell の一致 (logs.zip)' @{ GcLog = $true; SearchText = 'NEEDLE'; MaxDetailRows = 1 }
+    # 正規表現にできない複数の検索語 (大文字・小文字を区別せず、大文字・小文字のある全角文字を含む): C# は一致しない行を先に除き、PowerShell は全行で Write-HitRecord を呼ぶ
+    Invoke-BothModes $equivZip 'C# と PowerShell の一致 (全角英字を含む複数の検索語)' @{ SearchText = @('ＨＥＡＬＴＨＣＨＥＣＫ', 'ca_errorflg', 'ｖ６') }
+
+    # ------------------------------------------------------------------
+    # レビュー指摘の修正の確認
+    # ------------------------------------------------------------------
+    # (1) 対象期間の境界をまたぐ MW エラーの 1 行マージ: 終了日の 0:00 より前に始まったスタックトレースは、0:00 以降に続く at 行も含めて全体を除く
+    $mgZip = Join-Path $caseDir 'merge-window.zip'
+    New-LogZip $mgZip ([ordered]@{
+        'front/logs/api/mid/0123456789abcdef0123456789abcdef/server.log' = @'
+2026-12-02 23:59:59,900 ERROR [stderr] (default task-1) java.lang.IllegalStateException: boundary trace
+2026-12-03 00:00:00,000 ERROR [stderr] (default task-2) java.lang.IllegalArgumentException: midnight trace
+2026-12-03 00:00:00,100 ERROR [stderr] (default task-1)     at sample.Boundary.run(Boundary.java:1)
+2026-12-03 00:00:00,100 ERROR [stderr] (default task-2)     at sample.Midnight.run(Midnight.java:2)
+2026-12-03 00:00:00,100 ERROR [stderr] (default task-1)     at sample.Boundary.main(Boundary.java:9)
+2026-12-03 10:00:00,100 ERROR [stderr] (default task-3) java.lang.IllegalStateException: Order not found
+2026-12-03 10:00:00,100 ERROR [stderr] (default task-3)     at com.example.OrderService.find(OrderService.java:42)
+2026-12-03 10:00:00,101 ERROR [stderr] (default task-3)     at com.example.OrderController.get(OrderController.java:17)
+2026-12-03 10:00:00,101 ERROR [stderr] (default task-3) Caused by: java.sql.SQLException: ORA-00001: unique constraint violated
+2026-12-03 10:00:00,101 ERROR [stderr] (default task-3)     ... 45 more
+'@
+    })
+    [void](& $analyzer -ZipPath $mgZip -OutputPath $report -Section core)
+    $mg = Read-Report $report
+    $mgSum = $mg['サマリー']
+    Assert-Equal '2' ($mgSum.row | Where-Object { $_.FirstChild.InnerText -eq '合計' }).c[4].InnerText '期間境界の 1 行マージ: MW エラーは期間内に始まった 2 件 (前日に始まったトレースを件数に含めない)'
+    Assert-Equal 'MW エラー (マージ前の行) 3 件' ($mgSum.row | Where-Object { $_.FirstChild.InnerText -eq '対象期間外 (集計から除外)' }).c[1].InnerText '期間境界の 1 行マージ: 対象期間外は除いたトレースのマージ前の行数 (先頭行 + 0:00 以降の at 行 2 行)'
+    $mgMerged = Get-TableRows $mg['MW_エラー一覧(マージ後)']
+    Assert-Equal 2 $mgMerged.Length '期間境界の 1 行マージ: マージ後の一覧は 2 件'
+    Assert-Equal 0 @($mgMerged | Where-Object { $_['エラーの内容 (先頭行)'].TrimStart().StartsWith('at ') }).Count '期間境界の 1 行マージ: at 行で始まるエラーを作らない'
+    $mgMidnight = @($mgMerged | Where-Object { $_['エラーの内容 (先頭行)'].Contains('midnight trace') })
+    Assert-Equal 1 $mgMidnight.Count '期間境界の 1 行マージ: 終了日の 0:00 ちょうどに始まるトレースは残す'
+    Assert-Equal '2' $mgMidnight[0]['まとめた行数'] '期間境界の 1 行マージ: 0:00 ちょうどのトレースは 1 件 (2 行)'
+    Assert-Equal '5' (@($mgMerged | Where-Object { $_['エラーの内容 (先頭行)'].Contains('Order not found') })[0]['まとめた行数']) '期間をまたがない 5 行のスタックトレースは 1 件'
+    $mgAnalysisTotal = 0
+    foreach ($row in (Get-TableRows $mg['MW_エラー分析(マージ後)'])) { $mgAnalysisTotal += [int]$row['件数'] }
+    Assert-Equal 2 $mgAnalysisTotal '期間境界の 1 行マージ: サマリーの MW エラーと分析シートの件数の合計が一致'
+    $mgRaw = Get-TableRows $mg['MW_エラー一覧(マージ前)']
+    Assert-Equal 7 $mgRaw.Length '期間境界の 1 行マージ: マージ前の一覧は期間内に始まったトレースの 7 行'
+    Assert-Equal 0 @($mgRaw | Where-Object { $_['エラーの内容 (メッセージ)'].Contains('Boundary') -or $_['エラーの内容 (メッセージ)'].Contains('boundary') }).Count '期間境界の 1 行マージ: 除いたトレースの行はマージ前の一覧にも出さない'
+    Assert-Equal $true ((Get-CellText $mg['MW_エラー一覧(マージ前)'] 'A2').Contains('7 行')) '期間境界の 1 行マージ: マージ前の行数の注記とマージ前の一覧の行数が一致'
+    $mgFileRows = Get-TableRows $mg['対象ファイル']
+    $mgFile = @($mgFileRows | Where-Object { $_['zip 内のパス'].EndsWith('server.log') })[0]
+    Assert-Equal '2,7,3' (($mgFile['エラー件数'], $mgFile['エラー行数(マージ前)'], $mgFile['対象期間外(除外件数)']) -join ',') '期間境界の 1 行マージ: 対象ファイルのエラー件数・マージ前の行数・対象期間外'
+
+    # (2) <ErrorFlag> / <CA_ERRORFLG> の 0 を表す十進数 (0.0・-0 など) は正常、0 以外の小数 (0.1)・数字以外を含む値 (00a) は異常。
+    #     概要シートの「異常」列は一覧の赤強調と同じ判定 (false だけの時間帯は 0 件)。C# と PowerShell の判定は同じ
+    $flZip = Join-Path $caseDir 'flag-zero.zip'
+    $flTrace = @(
+        '2026-12-03 09:00:00,000,No MainBean,,c.e.I,CA Dump!!,<CA><InfraHeader><ErrorFlag>false</ErrorFlag></InfraHeader></CA>',
+        '2026-12-03 09:00:01,000,No MainBean,,c.e.I,CA Dump!!,<CA><InfraHeader><ErrorFlag>false</ErrorFlag></InfraHeader></CA>',
+        '2026-12-03 10:00:00,000,No MainBean,,c.e.I,CA Dump!!,<CA><InfraHeader><ErrorFlag>0.0</ErrorFlag></InfraHeader></CA>',
+        '2026-12-03 10:00:01,000,No MainBean,,c.e.I,CA Dump!!,<CA><InfraHeader><ErrorFlag>0.1</ErrorFlag></InfraHeader></CA>',
+        '2026-12-03 10:00:02,000,No MainBean,,c.e.I,CA Dump!!,<CA><InfraHeader><ErrorFlag>-0</ErrorFlag></InfraHeader></CA>',
+        '2026-12-03 10:00:03,000,No MainBean,,c.e.I,CA Dump!!,<CA><InfraHeader><ErrorFlag>00a</ErrorFlag></InfraHeader></CA>',
+        '2026-12-03 10:00:04,000,No MainBean,,c.e.I,CA Dump!!,<CA><InfraHeader><ErrorFlag>+0</ErrorFlag></InfraHeader></CA>',
+        '2026-12-03 10:00:05,000,No MainBean,,c.e.I,CA Dump!!,<CA><InfraHeader><ErrorFlag>00.0</ErrorFlag></InfraHeader></CA>'
+    ) -join "`n"
+    $flAccess = @(
+        '2026-12-03 10:00:00.000,<log><CA_ERRORFLG>0.00</CA_ERRORFLG></log>',
+        '2026-12-03 10:00:01.000,<log><CA_ERRORFLG>-0.0</CA_ERRORFLG></log>',
+        '2026-12-03 10:00:02.000,<log><CA_ERRORFLG>1</CA_ERRORFLG></log>',
+        '2026-12-03 10:00:03.000,<log><CA_ERRORFLG>true</CA_ERRORFLG></log>'
+    ) -join "`n"
+    New-LogZip $flZip ([ordered]@{ 'front/logs/esys/tracelog-10.3.193.122' = $flTrace; 'front/logs/esys/accesslog-10.3.193.122' = $flAccess })
+    foreach ($mode in 'Raw', 'Expand') {
+        [void](& $analyzer -ZipPath $flZip -OutputPath $report -Section trace, access -TraceXmlMode $mode -AccessXmlMode $mode)
+        $fl = Read-Report $report
+        $flTxStyles = @(5..12 | ForEach-Object { (Get-TableCellStyles $fl['tracelog_XML一覧'] $_)['ErrorFlag(★重要)'] }) -join ','
+        Assert-Equal '40,40,40,39,40,39,40,40' $flTxStyles "フラグ ($mode): ErrorFlag の false・0.0・-0・+0・00.0 は正常 (40)、0.1・00a は異常 (39)"
+        $flAxStyles = @(5..8 | ForEach-Object { (Get-TableCellStyles $fl['accesslog一覧'] $_)['CA_ERRORFLG'] }) -join ','
+        Assert-Equal '40,40,39,39' $flAxStyles "フラグ ($mode): CA_ERRORFLG の 0.00・-0.0 は正常 (40)、1・true は異常 (39)"
+        Assert-Equal $true ((Get-CellText $fl['tracelog_XML一覧'] 'A2').Contains('ErrorFlag 異常 (0・false・ok 等以外): 2 件')) "フラグ ($mode): 一覧の注記の異常件数"
+    }
+    $flOv = @((Get-SheetRows $fl['tracelog_XML概要']).ToArray())
+    $flVal = @{}
+    foreach ($row in ($flOv | Where-Object { $_['D'] -eq '正常' -or $_['D'] -eq '異常' })) { $flVal[$row['A']] = $row['B'] + '/' + $row['D'] }
+    Assert-Equal '1/正常,1/異常,1/正常,1/異常,2/正常' ((@('0.0', '0.1', '-0', '00a', 'false') | ForEach-Object { $flVal[$_] }) -join ',') 'フラグの概要: 値ごとの判定'
+    $flHdr = @($flOv | Where-Object { $_['A'] -eq '時間帯 (開始)' })[0]
+    $flCols = @{}
+    foreach ($k in $flHdr.Keys) { $flCols[$flHdr[$k].Replace("`n", '')] = $k }
+    Assert-Equal $true $flCols.ContainsKey('異常(0・false・ok 等以外)') ('フラグの概要: 異常の列の見出しは正常値の定義と同じ範囲 (実際: ' + (@($flCols.Keys) -join ' | ') + ')')
+    $flH09 = @($flOv | Where-Object { $_['A'] -match '^[0-9.]+$' -and [double]$_['A'] -eq ([datetime]'2026-12-03 09:00').ToOADate() })[0]
+    $flH10 = @($flOv | Where-Object { $_['A'] -match '^[0-9.]+$' -and [double]$_['A'] -eq ([datetime]'2026-12-03 10:00').ToOADate() })[0]
+    Assert-Equal '2' $flH09[$flCols['ErrorFlag=false']] 'フラグの概要: false だけの時間帯の ErrorFlag=false の件数'
+    Assert-Equal '0' $flH09[$flCols['異常(0・false・ok 等以外)']] 'フラグの概要: false だけの時間帯の異常は 0 件'
+    Assert-Equal '2' $flH10[$flCols['異常(0・false・ok 等以外)']] 'フラグの概要: 0.1・00a の時間帯の異常は 2 件'
+    Assert-Equal $true ((Get-CellText $fl['tracelog_XML概要'] 'A3').Contains('0・00・0.0・-0 など')) 'フラグの概要: 注記に正常値の定義'
+    Invoke-BothModes $flZip 'C# と PowerShell の一致 (フラグの正常値の判定)' @{ Section = @('trace', 'access') }
+
+    # (3) accesslog 一覧だけを選んだ場合も、HTTP 応答状況 (サマリーと同じ表・同じ数値) を accesslog概要シートに出力する
+    [void](& $analyzer -ZipPath $zipPath -OutputPath $report -Section access)
+    $httpAcc = Read-Report $report
+    Assert-Equal $false $httpAcc.ContainsKey('サマリー') 'access のみ: サマリーは出力しない'
+    Test-HttpSummary $httpAcc['accesslog概要']
+    [void](& $analyzer -ZipPath $zipPath -OutputPath $report -Section all -WarningAction SilentlyContinue)
+    $httpAll = Read-Report $report
+    Test-HttpSummary $httpAll['サマリー']
+    Test-HttpSummary $httpAll['accesslog概要']
+    [void](& $analyzer -ZipPath $zipPath -OutputPath $report -Section core)
+    $httpCore = Read-Report $report
+    Assert-Equal $false ($httpCore['サマリー'].InnerText.Contains('HTTP 合計') -or $httpCore.ContainsKey('accesslog概要')) 'core のみ: accesslog の XML は解析せず HTTP 応答状況を出さない'
+    Assert-Equal $true ($OutputSections | Where-Object { $_.Id -eq 'access' }).Sheets.Contains('accesslog概要 (HTTP 応答状況を含む)') 'access カテゴリの説明は実際に出るシートと一致'
+
+    # (4) タスク負荷: 偏りの比は均等配分 (各時刻の稼働タスクで均等に分けた件数) で割った値、タスク負荷時間帯は時間帯の最大 ÷ 平均。
+    #     稼働時間が違う 2 タスク (A: 10:00～10:59 に 150 件、B: 10:30～10:59 に 30 件) では、均等配分との比 (1.25 / 0.5) と単純平均との比 (1.67 / 0.33) が異なる。
+    #     5xx はヘルスチェック (ELB-HealthChecker・/healthcheck) を除き、JMeter の /healthcheck は含める
+    $taskA = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'; $taskB = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'; $taskC = 'cccccccccccccccccccccccccccccccc'
+    $trA = [Text.StringBuilder]::new(); $trB = [Text.StringBuilder]::new()
+    for ($m = 0; $m -lt 60; $m++) {
+        $na = 2; if ($m -ge 30) { $na = 3 }
+        for ($k = 0; $k -lt $na; $k++) { [void]$trA.AppendLine(('10.0.0.1 - - [03/Dec/2026:10:{0:00}:{1:00} +0900] "GET /api HTTP/1.1" 200 10 "-" "Apache-HttpClient/4.5"' -f $m, $k)) }
+        if ($m -ge 30) { [void]$trB.AppendLine(('10.0.0.2 - - [03/Dec/2026:10:{0:00}:00 +0900] "GET /api HTTP/1.1" 200 10 "-" "Apache-HttpClient/4.5"' -f $m)) }
+    }
+    $trC = @(
+        '10.0.0.9 - - [03/Dec/2026:10:00:00 +0900] "GET /health HTTP/1.1" 500 1 "-" "ELB-HealthChecker/2.0"',
+        '10.0.0.9 - - [03/Dec/2026:10:00:01 +0900] "GET /healthcheck HTTP/1.1" 500 1 "-" "curl/8.0"',
+        '10.0.0.9 - - [03/Dec/2026:10:00:02 +0900] "GET /healthcheck HTTP/1.1" 500 1 "-" "Apache-HttpClient/4.5"',
+        '10.0.0.9 - - [03/Dec/2026:10:00:03 +0900] "GET /api HTTP/1.1" 500 1 "-" "Mozilla/5.0"',
+        '10.0.0.9 - - [03/Dec/2026:10:00:04 +0900] "GET /api HTTP/1.1" 200 1 "-" "Mozilla/5.0"'
+    ) -join "`n"
+    $trZip = Join-Path $caseDir 'task-ratio.zip'
+    New-LogZip $trZip ([ordered]@{
+        "front/logs/api/mid/$taskA/access_log.log" = $trA.ToString()
+        "front/logs/api/mid/$taskB/access_log.log" = $trB.ToString()
+        "front/logs/web/mid/$taskC/access_log.log" = $trC
+    })
+    [void](& $analyzer -ZipPath $trZip -OutputPath $report)
+    $tr = Read-Report $report
+    $trSumRows = @((Get-SheetRows $tr['サマリー']).ToArray())
+    $trSumHdr = @($trSumRows | Where-Object { $_['C'] -eq '集計元' -and $_['D'] -eq 'タスク数' })[0]
+    Assert-Equal '偏り (最大 ÷ 均等配分)' $trSumHdr['G'].Replace("`n", '') 'サマリー: タスク負荷の偏りの見出しは均等配分との比'
+    $trSumApi = @($trSumRows | Where-Object { $_['B'] -eq 'api' -and "$($_['C'])".StartsWith('access_log') })[0]
+    Assert-Equal 1.25 ([math]::Round([double]$trSumApi['G'], 4)) 'サマリー: 偏りは均等配分との比の最大 (単純平均との比 1.67 ではない)'
+    $trAnRows = @((Get-SheetRows $tr['タスク負荷分散']).ToArray())
+    $trAnHdr = @($trAnRows | Where-Object { $_['A'] -eq 'No' -and $_['B'] -eq '判定' })[0]
+    Assert-Equal '偏り (最大 ÷ 均等配分)|偏り (最小 ÷ 均等配分)|5xx (access_log)ヘルスチェック除く' (($trAnHdr['M'], $trAnHdr['N'], $trAnHdr['P']) -join '|').Replace("`n", '') 'タスク負荷分散: 偏り・5xx の見出し'
+    $trAnApi = @($trAnRows | Where-Object { $_['D'] -eq 'api' -and "$($_['E'])".StartsWith('access_log') })[0]
+    Assert-Equal '90|1.25|0.5' ('{0}|{1}|{2}' -f $trAnApi['I'], [math]::Round([double]$trAnApi['M'], 4), [math]::Round([double]$trAnApi['N'], 4)) 'タスク負荷分散: 1 タスク平均 90 件に対し、偏りは均等配分との比 (1.25 / 0.5)'
+    $trHrRows = @((Get-SheetRows $tr['タスク負荷時間帯']).ToArray())
+    $trHrSec = [array]::IndexOf($trHrRows, @($trHrRows | Where-Object { "$($_['A'])".StartsWith('■ front / api') })[0])
+    $trHrHdr = $trHrRows[$trHrSec + 1]
+    $trHrCol = @($trHrHdr.Keys | Where-Object { $trHrHdr[$_].Replace("`n", '') -eq '偏り (最大 ÷ 時間帯の平均)' })
+    Assert-Equal 1 $trHrCol.Length 'タスク負荷時間帯: 偏りの見出しは時間帯の最大 ÷ 平均'
+    $trHr10 = @($trHrRows | Select-Object -Skip ($trHrSec + 2) | Where-Object { $_['A'] -match '^[0-9.]+$' -and [double]$_['A'] -eq ([datetime]'2026-12-03 10:00').ToOADate() })[0]
+    Assert-Equal 1.6667 ([math]::Round([double]$trHr10[$trHrCol[0]], 4)) 'タスク負荷時間帯: 10 時台は最大 150 件 ÷ 平均 90 件'
+    $trAnWeb = @($trAnRows | Where-Object { $_['D'] -eq 'web' -and "$($_['E'])".StartsWith('access_log') })[0]
+    Assert-Equal '3|2' ('{0}|{1}' -f $trAnWeb['H'], $trAnWeb['P']) 'タスク負荷分散: ELB と /healthcheck の 500 はリクエスト・5xx に含めず、JMeter の /healthcheck と通常リクエストの 500 は含める'
+    $trAnSec = "$(@($trAnRows | Where-Object { "$($_['A'])".StartsWith('■ サービス別の負荷分散の状況') })[0]['A'])"
+    Assert-Equal $true ($trAnSec.Contains('ヘルスチェックを除いた') -and $trAnSec.Contains('MWアクセス集計')) "タスク負荷分散: 5xx の列の直上の注記 (実際: $trAnSec)"
+    $trWebFinding = @($trAnRows | Where-Object { $_['D'] -eq 'web' -and "$($_['F'])".Contains('access_log のリクエスト数と 4xx・5xx は') })
+    Assert-Equal 1 $trWebFinding.Count 'タスク負荷分散: 所見に access_log の計数の基準'
+    Assert-Equal $true ($trWebFinding[0]['F'].Contains('/healthcheck の行は除く') -and $trWebFinding[0]['F'].Contains('JMeter の User-Agent の /healthcheck はリクエストに含める')) 'タスク負荷分散: 計数の基準に /healthcheck と JMeter の扱い'
+    $trMwHealth = @((Get-SheetRows $tr['MWアクセス集計']).ToArray() | Where-Object { $_['A'] -eq 'ヘルスチェック' })[0]
+    Assert-Equal '2' $trMwHealth['H'] 'MWアクセス集計: ヘルスチェックの区分の 5xx に ELB と /healthcheck の 500 が入る'
+
+    # (5) サマリー: 対象ファイル数のうち読み込んだファイル数・行数と、カテゴリの対象外で読み込みを省略したファイル数 (対象ファイルシートの注記と同じ)
+    $fcText = ($sCore['サマリー'].row | Where-Object { $_.FirstChild.InnerText -eq '対象ファイル数 / 総行数' }).c[1].InnerText
+    Assert-Equal '6 ファイル (読み込み 5 ファイル・9 行、選択したカテゴリの対象外のため読み込みを省略 1 ファイル (処理区分「スキップ」))' $fcText 'サマリー: 対象ファイル数の内訳 (core のみでは MW の access_log を読み込まない)'
+    Assert-Equal $true ((Get-CellText $sCore['対象ファイル'] 'A2').Contains($fcText)) '対象ファイルシートの注記とサマリーのファイル数が一致'
+
+    # (6) サマリーの GC の状況: 所見の列は所見の件数 (1 JVM に重大の所見が 2 件 → 重大 2 件。総合評価の「重大 N 個」は JVM の個数)
+    $gcCritZip = Join-Path $caseDir 'gc-crit.zip'
+    New-LogZip $gcCritZip @{
+        'front/logs/api/mid/0123456789abcdef0123456789abcdef/gc.log' = @'
+[2026-12-03T10:00:00.000+0900][0.000s][info][gc] Using G1
+[2026-12-03T10:00:01.000+0900][1.000s][info][gc] GC(1) Pause Young (Normal) (G1 Evacuation Pause) 80M->64M(100M) 1500.0ms
+[2026-12-03T10:00:30.000+0900][30.000s][info][gc] GC(2) Pause Full (G1 Compaction Pause) 95M->70M(100M) 300.0ms
+[2026-12-03T10:10:00.000+0900][600.000s][info][gc] GC(3) Pause Young (Normal) (G1 Evacuation Pause) 80M->60M(100M) 10.0ms
+'@
+    }
+    [void](& $analyzer -ZipPath $gcCritZip -OutputPath $report -Section core, gc)
+    $gcCrit = Read-Report $report
+    $gcSumRows = @((Get-SheetRows $gcCrit['サマリー']).ToArray())
+    $gcHdrIdx = [array]::IndexOf($gcSumRows, @($gcSumRows | Where-Object { $_['C'] -eq 'JVM 数' })[0])
+    Assert-Equal '所見の件数(重大 / 警告)' $gcSumRows[$gcHdrIdx]['H'].Replace("`n", '') 'サマリーの GC の状況: 見出しは所見の件数'
+    Assert-Equal '2 / 0' $gcSumRows[$gcHdrIdx + 1]['H'] 'サマリーの GC の状況: 重大の所見 2 件 (長い停止・Full GC)'
+    Assert-Equal $true ((Get-OverviewText $gcCrit['サマリー'] 'GC').Contains('重大 1 個')) 'サマリーの総合評価: 重大の JVM は 1 個 (所見の件数とは単位が違う)'
+
+    # (7) 正規表現にできない複数の検索語: 全角英字を大文字・小文字を区別せずに検索し、一致した文字列は今と同じ
+    $fwZip = Join-Path $caseDir 'search-fullwidth.zip'
+    New-LogZip $fwZip @{ 'front/logs/api/app.log' = "2026-12-03 10:00:00,000 INFO [app] (t) ｈｅａｌｔｈ ok`n2026-12-03 10:00:01,000 INFO [app] (t) other line`n2026-12-03 10:00:02,000 INFO [app] (t) ZZZ marker`n" }
+    [void](& $analyzer -ZipPath $fwZip -OutputPath $report -Section core -SearchText 'ＨＥＡＬＴＨ', 'zzz')
+    $fwHits = Get-TableRows (Read-Report $report)['検索結果']
+    Assert-Equal 'ＨＥＡＬＴＨ|zzz' (($fwHits | ForEach-Object { $_['一致した検索文字列'] }) -join '|') '全角英字を含む複数の検索語: 一致した行と一致した文字列'
+    Invoke-BothModes $fwZip 'C# と PowerShell の一致 (全角英字の検索語)' @{ Section = 'core'; SearchText = @('ＨＥＡＬＴＨ', 'zzz') }
 
     # 配置スクリプトの構文・PowerShell 5.1 互換性・文字コード (UTF-8 BOM / bat の ASCII+CRLF) を検証する
     $ps7AstTypes = @('TernaryExpressionAst', 'PipelineChainAst')
