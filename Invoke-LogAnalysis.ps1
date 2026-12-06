@@ -4401,21 +4401,30 @@ $SevInfo = 0; $SevNote = 1; $SevWarn = 2; $SevCrit = 3
 $SevLabels = @('情報', '注意', '警告', '重大')
 $SevAssess = @('良好', '注意', '警告', '重大')       # JVM ごとの総合評価 (所見の最も高い重要度)
 
+function Get-GcLevelText {
+    # 評価レベル (-1 = 評価不可 / 0 = 良好 / 1 = 注意 / 2 = 警告 / 3 = 重大) を表示文字列へ変換する (PS の負添字 [-1] を避ける)
+    param([int]$Level)
+    if ($Level -lt 0) { return '評価不可' }
+    if ($Level -ge $script:SevAssess.Length) { return $script:SevAssess[$script:SevAssess.Length - 1] }
+    return $script:SevAssess[$Level]
+}
+
+function Get-GcLevelStyle {
+    param([int]$Level)
+    if ($Level -lt 0) { return $script:S_SEV_INFO }
+    if ($Level -ge $script:SevStyles.Length) { return $script:SevStyles[$script:SevStyles.Length - 1] }
+    return $script:SevStyles[$Level]
+}
+
 function Get-GcAssessText {
     # Severity = -1 (対象期間内に測定記録なし・指摘なし) を安全に「評価不可」へ写す (PS の負添字 [-1] を避ける)
     param($Jvm)
-    $s = [int]$Jvm.Severity
-    if ($s -lt 0) { return '評価不可' }
-    if ($s -ge $script:SevAssess.Length) { return $script:SevAssess[$script:SevAssess.Length - 1] }
-    return $script:SevAssess[$s]
+    return (Get-GcLevelText ([int]$Jvm.Severity))
 }
 
 function Get-GcAssessStyle {
     param($Jvm)
-    $s = [int]$Jvm.Severity
-    if ($s -lt 0) { return $script:S_SEV_INFO }
-    if ($s -ge $script:SevStyles.Length) { return $script:SevStyles[$script:SevStyles.Length - 1] }
-    return $script:SevStyles[$s]
+    return (Get-GcLevelStyle ([int]$Jvm.Severity))
 }
 
 # GC一覧の列 (行データ内の位置): GN_* の値をそのまま出力する列
@@ -4752,6 +4761,7 @@ function Complete-GcJvm {
     $cnt = New-Object int[] 8
     $pauses = New-Object System.Collections.Generic.List[double]
     $pauseSum = 0.0
+    $pauseGe200 = 0; $pauseGe500 = 0; $pauseGe1000 = 0
     $maxP = [double]::NaN; $maxPTicks = [long]0; $maxPType = ''; $maxPCause = ''
     $maxNF = [double]::NaN; $maxNFTicks = [long]0; $maxNFType = ''; $maxNFCause = ''
     $haMin = [double]::NaN; $haMax = [double]::NaN; $haSum = 0.0; $haCnt = 0
@@ -4873,6 +4883,9 @@ function Complete-GcJvm {
         if (-not [double]::IsNaN($p)) {
             $pauses.Add($p)
             $pauseSum += $p
+            if ($p -ge 200.0) { $pauseGe200++ }
+            if ($p -ge 500.0) { $pauseGe500++ }
+            if ($p -ge 1000.0) { $pauseGe1000++ }
             $agg[$script:GA_PSUM] += $p
             if ([double]::IsNaN($agg[$script:GA_PMAX]) -or $p -gt $agg[$script:GA_PMAX]) { $agg[$script:GA_PMAX] = $p }
             if ([double]::IsNaN($maxP) -or $p -gt $maxP) { $maxP = $p; $maxPTicks = $ticks; $maxPType = $type; $maxPCause = $cause }
@@ -5115,6 +5128,7 @@ function Complete-GcJvm {
 
     $st = @{
         Cnt = $cnt; PauseCount = $pauses.Count; PauseSum = $pauseSum; ElapsedMs = $elapsedMs
+        PauseGe200 = $pauseGe200; PauseGe500 = $pauseGe500; PauseGe1000 = $pauseGe1000
         PauseAvg = $(if ($pauses.Count -gt 0) { $pauseSum / $pauses.Count } else { [double]::NaN })
         P50 = (Get-GcPercentile $sorted 50); P95 = (Get-GcPercentile $sorted 95); P99 = (Get-GcPercentile $sorted 99)
         MaxP = $maxP; MaxPTicks = $maxPTicks; MaxPType = $maxPType; MaxPCause = $maxPCause
@@ -5154,6 +5168,41 @@ function Complete-GcJvm {
     $Jvm.Safepoints = $null
 }
 
+function Get-GcFullGcSummary {
+    # Full GC の停止時間・原因内訳・直後ヒープ最大・重要度を算出する (GC所見・GCグラフ評価で共通利用)
+    param($Jvm)
+    $st = $Jvm.Stats
+    $fs = $st.Fulls
+    $nFull = $st.Cnt[$script:GcCatFull]
+    $hours = $st.ElapsedMs / 3600000
+    $isConc = -not $Jvm.FullIsNormal
+    $fSum = 0.0; $fMax = [double]::NaN; $fMaxTicks = [long]0
+    $byCause = [ordered]@{}
+    $liveAfter = [double]::NaN
+    $explicitOnly = $true
+    foreach ($f in $fs) {
+        $fp = [double]$f[1]
+        if (-not [double]::IsNaN($fp)) {
+            $fSum += $fp
+            if ([double]::IsNaN($fMax) -or $fp -gt $fMax) { $fMax = $fp; $fMaxTicks = [long]$f[0] }
+        }
+        $fc = [string]$f[2]
+        if ($fc.Length -eq 0) { $fc = '(原因の出力なし)' }
+        if ($byCause.Contains($fc)) { $byCause[$fc]++ } else { $byCause[$fc] = 1 }
+        if ($fc -notmatch 'System\.gc|Heap Dump|Heap Inspection|Diagnostic Command|jcmd') { $explicitOnly = $false }
+        $fha = [double]$f[4]
+        if (-not [double]::IsNaN($fha) -and ([double]::IsNaN($liveAfter) -or $fha -gt $liveAfter)) { $liveAfter = $fha }
+    }
+    $sev = $script:SevNote
+    if ($explicitOnly) { $sev = $script:SevNote }
+    elseif ($isConc) { $sev = $script:SevCrit }
+    elseif ((-not [double]::IsNaN($fMax) -and $fMax -ge 1000) -or ($nFull -ge 2 -and $hours -gt 0 -and ($hours * 60 / $nFull) -lt 10)) { $sev = $script:SevWarn }
+    return @{
+        Count = $nFull; Sum = $fSum; Max = $fMax; MaxTicks = $fMaxTicks
+        ByCause = $byCause; LiveAfter = $liveAfter; ExplicitOnly = $explicitOnly; Severity = $sev
+    }
+}
+
 function Get-GcFindings {
     # JVM の GC の状況を判定し、所見 (重要度, 項目, 状況, 考えられる原因, 推奨対応, 関連する時刻) の一覧を返す
     param($Jvm)
@@ -5172,28 +5221,11 @@ function Get-GcFindings {
     # --- Full GC ---
     if ($nFull -gt 0) {
         $fs = $st.Fulls
-        $fSum = 0.0; $fMax = [double]::NaN; $fMaxTicks = [long]0
-        $byCause = [ordered]@{}
-        $liveAfter = [double]::NaN
-        $explicitOnly = $true
-        foreach ($f in $fs) {
-            $fp = [double]$f[1]
-            if (-not [double]::IsNaN($fp)) {
-                $fSum += $fp
-                if ([double]::IsNaN($fMax) -or $fp -gt $fMax) { $fMax = $fp; $fMaxTicks = [long]$f[0] }
-            }
-            $fc = [string]$f[2]
-            if ($fc.Length -eq 0) { $fc = '(原因の出力なし)' }
-            if ($byCause.Contains($fc)) { $byCause[$fc]++ } else { $byCause[$fc] = 1 }
-            if ($fc -notmatch 'System\.gc|Heap Dump|Heap Inspection|Diagnostic Command|jcmd') { $explicitOnly = $false }
-            $fha = [double]$f[4]
-            if (-not [double]::IsNaN($fha) -and ([double]::IsNaN($liveAfter) -or $fha -gt $liveAfter)) { $liveAfter = $fha }
-        }
+        $fi = Get-GcFullGcSummary $Jvm
+        $fSum = $fi.Sum; $fMax = $fi.Max; $fMaxTicks = $fi.MaxTicks
+        $byCause = $fi.ByCause; $liveAfter = $fi.LiveAfter; $explicitOnly = $fi.ExplicitOnly
         $causeParts = @($byCause.Keys | ForEach-Object { '{0} {1} 回' -f $_, $byCause[$_] })
-        $sev = $script:SevNote
-        if ($explicitOnly) { $sev = $script:SevNote }
-        elseif ($isConc) { $sev = $script:SevCrit }
-        elseif ((-not [double]::IsNaN($fMax) -and $fMax -ge 1000) -or ($nFull -ge 2 -and $hours -gt 0 -and ($hours * 60 / $nFull) -lt 10)) { $sev = $script:SevWarn }
+        $sev = $fi.Severity
         $sit = ('Full GC が {0:N0} 回発生しています (停止時間の合計 {1} 秒、最大 {2} ms: {3})。原因の内訳: {4}。' -f $nFull, (Format-GcNum ($fSum / 1000) 2), (Format-GcNum $fMax 1), (Format-GcTime $fMaxTicks), ($causeParts -join '、'))
         if ($isConc -and -not $explicitOnly) {
             $sit += (' {0} では通常、Full GC は発生しません。Full GC の間はアプリケーションのすべてのスレッドが停止するため、その間のリクエストの応答時間が大きく悪化します。' -f $gc)
@@ -5592,6 +5624,740 @@ function Get-GcSeriesRows {
         }
     }
     return , $rows
+}
+
+function Get-GcChartSummaries {
+    # GCグラフシートの 8 つのグラフそれぞれについて、「読み取れること」と「評価」を算出する。
+    # 評価基準は Get-GcFindings / GC解説 と完全に同一のしきい値を用い、測定値がないグラフは「評価不可」とする。
+    param($Jvm, $SeriesRows, [int]$UnitMinutes, [string]$UnitText)
+    $st = $Jvm.Stats
+    $c = $st.Cnt
+    $nYoung = $c[$script:GcCatYoung]
+    $nMixed = $c[$script:GcCatMixed]
+    $nFull = $c[$script:GcCatFull]
+    $nConcP = $c[$script:GcCatConcPause]
+    $nOther = $c[$script:GcCatOther]
+    $stopTotal = $nYoung + $nMixed + $nFull + $nConcP + $nOther
+    $heapMax = $Jvm.HeapMax
+    $hasHeapMax = (-not [double]::IsNaN($heapMax) -and $heapMax -gt 0)
+    $estTag = ''
+    if ($Jvm.HeapMaxEstimated) { $estTag = ' (推定)' }
+    $hours = $st.ElapsedMs / 3600000.0
+    $isNum = { param($v) ($null -ne $v) -and (-not [double]::IsNaN([double]$v)) }
+    $fmtBk = {
+        param($dt)
+        if ($null -eq $dt) { return '' }
+        if ($UnitMinutes -ge 1440) { return ([datetime]$dt).ToString('yyyy/MM/dd') }
+        return ([datetime]$dt).ToString('MM/dd HH:mm')
+    }
+    $mkItem = {
+        param([int]$Level, [string]$Reading, [string]$Evaluation)
+        return @{ Level = $Level; Badge = (Get-GcLevelText $Level); Reading = $Reading; Evaluation = $Evaluation }
+    }
+
+    # GC時系列 (グラフに実際にプロットされる区間値) を 1 パスで走査する
+    $s0 = $Jvm.SeriesFirst
+    $sn = $Jvm.SeriesCount
+    $hcMin = [double]::NaN; $hcMaxS = [double]::NaN
+    $yMin = [double]::NaN; $yMax = [double]::NaN; $yCnt = 0
+    $oMin = [double]::NaN; $oMax = [double]::NaN; $oRunFirst = [double]::NaN; $oLast = [double]::NaN; $oCnt = 0; $oRunCnt = 0
+    $huMaxS = [double]::NaN; $huCnt = 0
+    $areaMax = [double]::NaN; $areaMaxDt = $null
+    $hbPeakDt = $null; $hbPeakVal = [double]::NaN
+    $pSumPeak = 0.0; $pSumPeakDt = $null
+    $cntPeak = 0; $cntPeakDt = $null
+    $tpMin = [double]::NaN; $tpMinDt = $null; $tpCnt = 0
+    $allocBMax = [double]::NaN; $allocBMaxDt = $null; $allocBCnt = 0
+    $promoBMax = [double]::NaN; $promoBMaxDt = $null; $promoBCnt = 0
+    $mcMin = [double]::NaN; $mcMaxS = [double]::NaN; $mcCnt = 0
+    $realBMax = 0.0; $realBMaxDt = $null
+    $hasRestart = ($Jvm.Restarts.Count -gt 0)
+    for ($b = 0; $b -lt $sn; $b++) {
+        $row = $SeriesRows[$s0 + $b]
+        $dt = $row[4]
+        $rem = $row[39]
+        if ($null -ne $rem -and ([string]$rem).IndexOf('再起動', [System.StringComparison]::Ordinal) -ge 0) {
+            $oRunFirst = [double]::NaN; $oRunCnt = 0
+        }
+        if (& $isNum $row[16]) {
+            $v = [double]$row[16]
+            if ([double]::IsNaN($hbPeakVal) -or $v -gt $hbPeakVal) { $hbPeakVal = $v; $hbPeakDt = $dt }
+        }
+        if (& $isNum $row[20]) {
+            $v = [double]$row[20]
+            if ([double]::IsNaN($hcMin) -or $v -lt $hcMin) { $hcMin = $v }
+            if ([double]::IsNaN($hcMaxS) -or $v -gt $hcMaxS) { $hcMaxS = $v }
+        }
+        $aSum = 0.0; $aAny = $false
+        if (& $isNum $row[22]) {
+            $v = [double]$row[22]; $yCnt++; $aSum += $v; $aAny = $true
+            if ([double]::IsNaN($yMin) -or $v -lt $yMin) { $yMin = $v }
+            if ([double]::IsNaN($yMax) -or $v -gt $yMax) { $yMax = $v }
+        }
+        if (& $isNum $row[23]) {
+            $v = [double]$row[23]; $oCnt++; $oRunCnt++; $aSum += $v; $aAny = $true
+            if ([double]::IsNaN($oMin) -or $v -lt $oMin) { $oMin = $v }
+            if ([double]::IsNaN($oMax) -or $v -gt $oMax) { $oMax = $v }
+            if ([double]::IsNaN($oRunFirst)) { $oRunFirst = $v }
+            $oLast = $v
+        }
+        if (& $isNum $row[24]) {
+            $v = [double]$row[24]; $huCnt++; $aSum += $v; $aAny = $true
+            if ([double]::IsNaN($huMaxS) -or $v -gt $huMaxS) { $huMaxS = $v }
+        }
+        if ($aAny -and ([double]::IsNaN($areaMax) -or $aSum -gt $areaMax)) { $areaMax = $aSum; $areaMaxDt = $dt }
+        if (& $isNum $row[12]) {
+            $v = [double]$row[12]
+            if ($v -gt $pSumPeak) { $pSumPeak = $v; $pSumPeakDt = $dt }
+        }
+        if ($null -ne $row[5]) {
+            $iv = [int]$row[5]
+            if ($iv -gt $cntPeak) { $cntPeak = $iv; $cntPeakDt = $dt }
+        }
+        if (& $isNum $row[15]) {
+            $v = [double]$row[15]; $tpCnt++
+            if ([double]::IsNaN($tpMin) -or $v -lt $tpMin) { $tpMin = $v; $tpMinDt = $dt }
+        }
+        if (& $isNum $row[28]) {
+            $v = [double]$row[28]; $allocBCnt++
+            if ([double]::IsNaN($allocBMax) -or $v -gt $allocBMax) { $allocBMax = $v; $allocBMaxDt = $dt }
+        }
+        if (& $isNum $row[30]) {
+            $v = [double]$row[30]; $promoBCnt++
+            if ([double]::IsNaN($promoBMax) -or $v -gt $promoBMax) { $promoBMax = $v; $promoBMaxDt = $dt }
+        }
+        if (& $isNum $row[26]) {
+            $v = [double]$row[26]; $mcCnt++
+            if ([double]::IsNaN($mcMin) -or $v -lt $mcMin) { $mcMin = $v }
+            if ([double]::IsNaN($mcMaxS) -or $v -gt $mcMaxS) { $mcMaxS = $v }
+        }
+        if (& $isNum $row[33]) {
+            $v = [double]$row[33]
+            if ($v -gt $realBMax) { $realBMax = $v; $realBMaxDt = $dt }
+        }
+    }
+
+    # 共通判定フラグ (Get-GcFindings と同一しきい値)
+    $liveRatio = [double]::NaN
+    if ($hasHeapMax -and -not [double]::IsNaN($st.LiveMax)) { $liveRatio = $st.LiveMax / $heapMax * 100.0 }
+    $hasLeak = $false; $leakSev = $script:SevInfo; $leakInc = [double]::NaN; $leakRemain = [double]::NaN
+    if (-not [double]::IsNaN($st.Slope) -and $st.Slope -gt 0 -and -not [double]::IsNaN($st.R2) -and $st.R2 -ge 0.6) {
+        $leakInc = $st.TrendTo - $st.TrendFrom
+        $minInc = 20.0
+        if ($hasHeapMax) { $minInc = [Math]::Max(20.0, $heapMax * 0.05) }
+        if ($leakInc -ge $minInc) {
+            $hasLeak = $true
+            $leakSev = $script:SevWarn
+            if ($hasHeapMax) {
+                $leakRemain = ($heapMax * 0.9 - $st.TrendTo) / $st.Slope
+                if ($leakRemain -lt 24) { $leakSev = $script:SevCrit }
+            }
+        }
+    }
+    $failTotal = $st.Evac + $st.PromoFail + $st.CmFail + $st.MarkAbort
+    $fullInfo = $null
+    if ($nFull -gt 0) { $fullInfo = Get-GcFullGcSummary $Jvm }
+    $humRatio = [double]::NaN
+    if ($hasHeapMax -and -not [double]::IsNaN($st.HumMax)) { $humRatio = $st.HumMax / $heapMax * 100.0 }
+    $humByCount = ($st.HumGc -gt 0 -and ($st.HumGc -ge 10 -or $st.HumGc -ge ($nYoung * 0.05)))
+    $humByRatio = (-not [double]::IsNaN($humRatio) -and $humRatio -ge 10)
+    $humSev = $script:SevInfo
+    if (-not [double]::IsNaN($humRatio) -and $humRatio -ge 25) { $humSev = $script:SevWarn }
+    elseif ($humByCount -or $humByRatio) { $humSev = $script:SevNote }
+    $out = New-Object object[] 8
+
+    # 0. ヒープ使用量 (MB)
+    $hasAnyHeap = (-not [double]::IsNaN($st.HbMax) -or -not [double]::IsNaN($st.HaMax) -or -not [double]::IsNaN($st.HcMax))
+    if (-not $hasAnyHeap) {
+        $rText = '対象期間内にヒープ使用量の記録がないため、グラフに推移は表示されていません。'
+        if ($hasHeapMax) { $rText += (' 最大ヒープ: {0} MB{1}。' -f (Format-GcNum $heapMax 0), $estTag) }
+        if ($hasRestart) { $rText += (' JVM 再起動を {0:N0} 回検出しています。' -f $Jvm.Restarts.Count) }
+        if ($failTotal -gt 0) {
+            $eText = ('退避失敗・昇格失敗・並行マーキング中止等が計 {0:N0} 回発生しています。ヒープ使用量の推移は未記録ですが、空き領域不足のため重大です。' -f $failTotal)
+            $out[0] = & $mkItem $script:SevCrit $rText $eText
+        }
+        else {
+            $eText = 'ヒープ使用量の測定記録がないため評価できません。'
+            if ($hasRestart) { $eText += ' (JVM 再起動の詳細は GC所見シートを確認してください。)' }
+            $out[0] = & $mkItem -1 $rText $eText
+        }
+    }
+    else {
+        $rp = New-Object System.Collections.Generic.List[string]
+        if (-not [double]::IsNaN($st.HbMax)) {
+            $s = ('GC 前最大 {0} MB' -f (Format-GcNum $st.HbMax 1))
+            if ($hasHeapMax) { $s += (' ({0}%)' -f (Format-GcNum ($st.HbMax / $heapMax * 100.0) 1)) }
+            if ($null -ne $hbPeakDt) { $s += (' [{0} 頃]' -f (& $fmtBk $hbPeakDt)) }
+            $rp.Add($s)
+        }
+        if (-not [double]::IsNaN($st.HaMax)) {
+            $rp.Add(('GC 後 {0}～{1} MB (平均 {2} MB)' -f (Format-GcNum $st.HaMin 1), (Format-GcNum $st.HaMax 1), (Format-GcNum $st.HaAvg 1)))
+        }
+        else { $rp.Add('GC 後ヒープの記録なし') }
+        if (-not [double]::IsNaN($hcMin) -and -not [double]::IsNaN($hcMaxS)) {
+            if ([Math]::Abs($hcMaxS - $hcMin) -lt 0.1) { $rp.Add(('確保済み容量 {0} MB (一定)' -f (Format-GcNum $hcMaxS 0))) }
+            else { $rp.Add(('確保済み容量 {0}～{1} MB (拡張あり)' -f (Format-GcNum $hcMin 0), (Format-GcNum $hcMaxS 0))) }
+        }
+        if ($hasHeapMax) { $rp.Add(('最大ヒープ {0} MB{1}' -f (Format-GcNum $heapMax 0), $estTag)) }
+        else { $rp.Add('最大ヒープ 不明') }
+        $rText = ($rp.ToArray() -join ' ／ ') + '。'
+        if (-not [double]::IsNaN($st.LiveMax)) {
+            $ls = (' 生存データ量 (10 分ごとの GC 後最小値の最大) は {0} MB' -f (Format-GcNum $st.LiveMax 1))
+            if (-not [double]::IsNaN($liveRatio)) { $ls += (' (最大ヒープの {0}%)' -f (Format-GcNum $liveRatio 1)) }
+            if ($st.LiveMaxTicks -gt 0) { $ls += (' [{0} 頃]' -f (Format-GcTime $st.LiveMaxTicks)) }
+            $rText += $ls + '。'
+        }
+        if ($hasLeak) {
+            $rText += (' 増加傾向: 約 {0} MB/時 (R²={1}、{2}→{3} MB、{4} 時間)。' -f (Format-GcNum $st.Slope 1), (Format-GcNum $st.R2 2), (Format-GcNum $st.TrendFrom 1), (Format-GcNum $st.TrendTo 1), (Format-GcNum $st.TrendSpan 1))
+        }
+        elseif (-not [double]::IsNaN($st.Slope)) {
+            $rText += (' 増加傾向 (回帰): 傾き {0} MB/時 (R²={1}) で顕著な上昇なし。' -f (Format-GcNum $st.Slope 1), (Format-GcNum $st.R2 2))
+        }
+        elseif (-not [double]::IsNaN($st.HaMax)) {
+            $rText += ' 増加傾向は 2 時間以上・8 点未満のため算出対象外。'
+        }
+        if ($failTotal -gt 0) { $rText += (' 退避失敗・昇格失敗等 {0:N0} 回あり。' -f $failTotal) }
+        if ($hasRestart) { $rText += (' JVM 再起動 {0:N0} 回 (生存データ量・傾向は最終起動以降で算出)。' -f $Jvm.Restarts.Count) }
+
+        $lv = $script:SevInfo
+        $ep = New-Object System.Collections.Generic.List[string]
+        if ($failTotal -gt 0) {
+            $lv = [Math]::Max($lv, $script:SevCrit)
+            $ep.Add(('退避失敗・昇格失敗・並行マーキング中止等が {0:N0} 回発生しており、空き領域が枯渇しています。ヒープ拡大や G1 設定見直しが必要です。' -f $failTotal))
+        }
+        if (-not [double]::IsNaN($liveRatio) -and $liveRatio -ge 70) {
+            $sLv = $script:SevWarn; if ($liveRatio -ge 85) { $sLv = $script:SevCrit }
+            $lv = [Math]::Max($lv, $sLv)
+            $ep.Add(('生存データ量が最大ヒープの {0}% と高く (基準: 70% 警告 / 85% 重大)、空きが少ない状態です。ヒープダンプ確認や -Xmx 拡大を検討してください。' -f (Format-GcNum $liveRatio 1)))
+        }
+        if ($hasLeak) {
+            $lv = [Math]::Max($lv, $leakSev)
+            $lkMsg = ('GC 後ヒープが約 {0} MB/時で増加しており、メモリリークの可能性があります。' -f (Format-GcNum $st.Slope 1))
+            if (-not [double]::IsNaN($leakRemain)) {
+                if ($leakRemain -gt 0) { $lkMsg += ('(継続すると約 {0} 時間後に最大ヒープの 90% に到達見込み)' -f (Format-GcNum $leakRemain 1)) }
+                else { $lkMsg += '(すでに最大ヒープの 90% に到達しています)' }
+            }
+            $ep.Add($lkMsg)
+        }
+        if ($ep.Count -gt 0) {
+            $eText = $ep.ToArray() -join ' '
+            if ($Jvm.HeapMaxEstimated) { $eText += ' ※最大ヒープは確保済み容量からの推定値のため -Xmx の確認を推奨します。' }
+            if ($hasRestart) { $eText += ' ※再起動直前のヒープ推移もあわせて確認してください。' }
+            $out[0] = & $mkItem $lv $rText $eText
+        }
+        elseif ([double]::IsNaN($st.LiveMax)) {
+            $out[0] = & $mkItem -1 $rText 'GC 後のヒープ使用量が記録されていないため、生存データ量・増加傾向を評価できません。'
+        }
+        elseif (-not $hasHeapMax) {
+            $out[0] = & $mkItem -1 $rText '最大ヒープが不明のため、使用率の基準 (70% / 85%) による評価ができません。起動オプション (-Xmx) を確認してください。'
+        }
+        else {
+            $eText = ('生存データ量は最大ヒープの {0}% で基準 (70% 未満) に収まり、空き容量に余裕があります。' -f (Format-GcNum $liveRatio 1))
+            if (-not [double]::IsNaN($st.Slope)) { $eText += ' メモリリークを疑う継続的な増加傾向も見られません。' }
+            if (-not [double]::IsNaN($st.HbMax) -and ($st.HbMax / $heapMax * 100.0) -ge 90) {
+                $eText += (' (GC 前は一時的に {0}% まで上昇していますが、GC 後に回収されています。)' -f (Format-GcNum ($st.HbMax / $heapMax * 100.0) 1))
+            }
+            if ($Jvm.HeapMaxEstimated) { $eText += ' ※最大ヒープは確保済み容量からの推定値です。' }
+            if ($hasRestart) { $eText += ' ※JVM 再起動を検出しているため、再起動直前の推移も確認してください。' }
+            $out[0] = & $mkItem $script:SevInfo $rText $eText
+        }
+    }
+
+    # 1. GC 後の領域別の使用量 (MB) (積み上げ面グラフ)
+    if ($yCnt -eq 0 -and $oCnt -eq 0 -and $huCnt -eq 0) {
+        $rText = 'GC ログに領域別 (Young / Old / Humongous) の使用量が出力されていないため、グラフは空です (-Xlog:gc+heap=info / -XX:+PrintGCDetails なし、または非世代別形式)。'
+        if ($st.HumGc -gt 0) { $rText += (' Humongous 割り当て起因の GC は {0:N0} 回記録されています。' -f $st.HumGc) }
+        if ($humSev -ge $script:SevNote) {
+            $eText = ('領域別の使用量グラフは空ですが、Humongous 割り当て起因の GC が {0:N0} 回発生しています (目安: 10 回以上または Young GC の 5% 以上)。巨大オブジェクトの分割や -XX:G1HeapRegionSize の見直しを検討してください。' -f $st.HumGc)
+            $out[1] = & $mkItem $humSev $rText $eText
+        }
+        else {
+            $out[1] = & $mkItem -1 $rText '領域別の使用量データが記録されていないため評価できません。'
+        }
+    }
+    else {
+        $rp = New-Object System.Collections.Generic.List[string]
+        $fmtRange = {
+            param([double]$mn, [double]$mx, [int]$cnt)
+            if ($cnt -le 1) { return ('{0} MB' -f (Format-GcNum $mx 1)) }
+            if ([Math]::Abs($mx - $mn) -lt 0.05) { return ('{0} MB (一定)' -f (Format-GcNum $mx 1)) }
+            return ('{0}～{1} MB' -f (Format-GcNum $mn 1), (Format-GcNum $mx 1))
+        }
+        if ($yCnt -gt 0) { $rp.Add(('Young (GC 後) {0}' -f (& $fmtRange $yMin $yMax $yCnt))) }
+        if ($oCnt -gt 0) {
+            $os = ('Old (GC 後) {0}' -f (& $fmtRange $oMin $oMax $oCnt))
+            if ($hasHeapMax) { $os += (' (最大は最大ヒープの {0}%)' -f (Format-GcNum ($oMax / $heapMax * 100.0) 1)) }
+            if ($oRunCnt -ge 2 -and -not [double]::IsNaN($oRunFirst) -and -not [double]::IsNaN($oLast)) {
+                $prefix = ''; if ($hasRestart) { $prefix = '最終起動後 ' }
+                $os += (' [{0}{1}→{2} MB]' -f $prefix, (Format-GcNum $oRunFirst 1), (Format-GcNum $oLast 1))
+            }
+            $rp.Add($os)
+        }
+        if (-not [double]::IsNaN($st.HumMax)) {
+            $hs = ('Humongous 最大 {0} MB' -f (Format-GcNum $st.HumMax 1))
+            if (-not [double]::IsNaN($humRatio)) { $hs += (' ({0}%)' -f (Format-GcNum $humRatio 1)) }
+            if ($st.HumGc -gt 0) { $hs += ('・起因 GC {0:N0} 回' -f $st.HumGc) }
+            $rp.Add($hs)
+        }
+        elseif ($st.HumGc -gt 0) { $rp.Add(('Humongous 起因 GC {0:N0} 回' -f $st.HumGc)) }
+        elseif ($Jvm.IsG1) { $rp.Add('Humongous 記録なし') }
+        if (-not [double]::IsNaN($areaMax)) {
+            $as = ('積み上げ合計最大 {0} MB' -f (Format-GcNum $areaMax 1))
+            if ($null -ne $areaMaxDt) { $as += (' [{0} 頃]' -f (& $fmtBk $areaMaxDt)) }
+            $rp.Add($as)
+        }
+        $rText = ($rp.ToArray() -join ' ／ ') + '。'
+
+        $lv = $script:SevInfo
+        $ep = New-Object System.Collections.Generic.List[string]
+        if ($humSev -ge $script:SevNote) {
+            $lv = [Math]::Max($lv, $humSev)
+            $hp = New-Object System.Collections.Generic.List[string]
+            if ($humByRatio) { $hp.Add(('最大ヒープの {0}% (基準: 10% 注意 / 25% 警告)' -f (Format-GcNum $humRatio 1))) }
+            if ($humByCount) { $hp.Add(('起因 GC {0:N0} 回' -f $st.HumGc)) }
+            $ep.Add(('巨大オブジェクト (Humongous) が多く ({0})、断片化や Full GC の原因になります。データ分割や -XX:G1HeapRegionSize の見直しを検討してください。' -f ($hp.ToArray() -join '、')))
+        }
+        if ($oCnt -gt 0 -and $hasHeapMax -and -not [double]::IsNaN($liveRatio) -and $liveRatio -ge 70 -and ($oMax / $heapMax) -ge 0.5) {
+            $sLv = $script:SevWarn; if ($liveRatio -ge 85) { $sLv = $script:SevCrit }
+            $lv = [Math]::Max($lv, $sLv)
+            $ep.Add(('Old 領域が最大 {0} MB (最大ヒープの {1}%) と大半を占めており、生存データ量の基準 (70% / 85%) を超えています。' -f (Format-GcNum $oMax 1), (Format-GcNum ($oMax / $heapMax * 100.0) 1)))
+        }
+        if ($hasLeak -and $oRunCnt -ge 2 -and -not [double]::IsNaN($oRunFirst) -and -not [double]::IsNaN($oLast) -and $oLast -gt $oRunFirst) {
+            $lv = [Math]::Max($lv, $leakSev)
+            $ep.Add(('Old 領域が {0}→{1} MB と増加しており、ヒープ全体の増加傾向 (約 {2} MB/時) と一致します。' -f (Format-GcNum $oRunFirst 1), (Format-GcNum $oLast 1), (Format-GcNum $st.Slope 1)))
+        }
+        if ($ep.Count -gt 0) {
+            $eText = $ep.ToArray() -join ' '
+            if ($Jvm.HeapMaxEstimated) { $eText += ' ※最大ヒープは推定値です。' }
+            $out[1] = & $mkItem $lv $rText $eText
+        }
+        elseif (-not $hasHeapMax) {
+            $out[1] = & $mkItem -1 $rText '最大ヒープが不明のため、領域占有率の基準 (Humongous 10% / 25%、生存データ量 70% / 85%) による評価ができません。'
+        }
+        else {
+            $eText = '各領域とも過度な圧迫や Humongous の異常 (最大ヒープの 10% 以上 / 起因 GC 多発) は見られません。'
+            if ($oCnt -gt 0 -and $yCnt -gt 0 -and $oMax -gt ($yMax * 2)) { $eText += ' GC 後の残存は主に Old 領域です (通常の世代別挙動)。' }
+            if ($Jvm.HeapMaxEstimated) { $eText += ' ※最大ヒープは推定値です。' }
+            $out[1] = & $mkItem $script:SevInfo $rText $eText
+        }
+    }
+
+    # 2. GC の停止時間 (ms)
+    if ($st.PauseCount -eq 0) {
+        if (-not $Jvm.HasMeasure) {
+            $out[2] = & $mkItem -1 '対象期間内に GC 停止の測定記録がないため、グラフは空です。' '測定記録がないため評価できません。'
+        }
+        elseif ($stopTotal -gt 0) {
+            $rText = ('停止を伴う GC が {0:N0} 回ありますが、停止時間 (ms) がログから読み取れないためグラフは空です。' -f $stopTotal)
+            if ($null -ne $fullInfo) {
+                $out[2] = & $mkItem $fullInfo.Severity $rText ('停止時間は未記録ですが、Full GC が {0:N0} 回発生しています。ログ形式を確認してください。' -f $nFull)
+            }
+            else {
+                $out[2] = & $mkItem -1 $rText '停止時間 (ms) が未記録のため評価できません。'
+            }
+        }
+        else {
+            $extra = New-Object System.Collections.Generic.List[string]
+            if ($st.ConcCnt -gt 0) { $extra.Add(('並行サイクル {0:N0} 回' -f $st.ConcCnt)) }
+            if ($st.SpCnt -gt 0) { $extra.Add(('安全点停止 {0:N0} 回' -f $st.SpCnt)) }
+            $rText = '対象期間内に GC による停止 (STW) の記録はありません'
+            if ($extra.Count -gt 0) { $rText += (' (' + ($extra.ToArray() -join '、') + ')') }
+            $rText += '。'
+            $out[2] = & $mkItem $script:SevInfo $rText 'GC によるアプリ停止 (STW) は発生しておらず良好です。'
+        }
+    }
+    else {
+        $maxDesc = ($st.MaxPType + ' ' + $st.MaxPCause).Trim()
+        $maxTail = ''
+        if ($st.MaxPTicks -gt 0) { $maxTail = Format-GcTime $st.MaxPTicks }
+        if ($maxDesc.Length -gt 0) { if ($maxTail.Length -gt 0) { $maxTail += ' / ' + $maxDesc } else { $maxTail = $maxDesc } }
+        $rText = ('停止 {0:N0} 回・合計 {1} 秒 ／ 平均 {2} ms・P95 {3} ms・P99 {4} ms・最大 {5} ms' -f $st.PauseCount, (Format-GcNum ($st.PauseSum / 1000.0) 2), (Format-GcNum $st.PauseAvg 1), (Format-GcNum $st.P95 1), (Format-GcNum $st.P99 1), (Format-GcNum $st.MaxP 1))
+        if ($maxTail.Length -gt 0) { $rText += (' [{0}]' -f $maxTail) }
+        $rText += '。'
+        if ($nFull -gt 0 -and -not [double]::IsNaN($st.MaxNF)) {
+            $nfTime = ''; if ($st.MaxNFTicks -gt 0) { $nfTime = (' [{0}]' -f (Format-GcTime $st.MaxNFTicks)) }
+            $rText += (' Full GC 以外の最大は {0} ms{1}。' -f (Format-GcNum $st.MaxNF 1), $nfTime)
+        }
+        if ($pSumPeak -gt 0 -and $null -ne $pSumPeakDt) {
+            $rText += (' {0}区間の停止合計最大 {1} ms [{2} 頃]。' -f $UnitText, (Format-GcNum $pSumPeak 1), (& $fmtBk $pSumPeakDt))
+        }
+        if ($st.PauseGe200 -gt 0) {
+            $spSub = New-Object System.Collections.Generic.List[string]
+            if ($st.PauseGe500 -gt 0) { $spSub.Add(('500 ms 以上 {0:N0} 回' -f $st.PauseGe500)) }
+            if ($st.PauseGe1000 -gt 0) { $spSub.Add(('1,000 ms 以上 {0:N0} 回' -f $st.PauseGe1000)) }
+            $rText += (' 200 ms 以上: {0:N0} 回' -f $st.PauseGe200)
+            if ($spSub.Count -gt 0) { $rText += (' (うち {0})' -f ($spSub.ToArray() -join '、')) }
+            $rText += '。'
+        }
+
+        $lv = $script:SevInfo
+        $ep = New-Object System.Collections.Generic.List[string]
+        if ($null -ne $fullInfo) {
+            $lv = [Math]::Max($lv, $fullInfo.Severity)
+            $fMaxStr = ''
+            if (-not [double]::IsNaN($fullInfo.Max)) { $fMaxStr = (' (最大 {0} ms、合計 {1} 秒)' -f (Format-GcNum $fullInfo.Max 1), (Format-GcNum ($fullInfo.Sum / 1000.0) 2)) }
+            if ($fullInfo.ExplicitOnly) {
+                $ep.Add(('明示的/診断操作による Full GC が {0:N0} 回発生しています{1}。' -f $nFull, $fMaxStr))
+            }
+            elseif (-not $Jvm.FullIsNormal) {
+                $ep.Add(('{0} では通常発生しない Full GC が {1:N0} 回発生しており{2}、応答時間への影響が大きい状態です。' -f $Jvm.Gc, $nFull, $fMaxStr))
+            }
+            else {
+                $ep.Add(('{0} で Full GC が {1:N0} 回発生しています{2}。' -f $Jvm.Gc, $nFull, $fMaxStr))
+            }
+        }
+        if (-not [double]::IsNaN($st.MaxNF) -and $st.MaxNF -ge 200) {
+            $nfLv = $script:SevNote
+            if ($st.MaxNF -ge 1000) { $nfLv = $script:SevCrit } elseif ($st.MaxNF -ge 500) { $nfLv = $script:SevWarn }
+            $lv = [Math]::Max($lv, $nfLv)
+            $g1Note = ''; if ($Jvm.IsG1) { $g1Note = ' (G1 既定目標 200 ms 超過)' }
+            $ep.Add(('Full GC 以外の最大停止が {0} ms で目安 (200 注意 / 500 警告 / 1,000 ms 重大) を超えています{1}。' -f (Format-GcNum $st.MaxNF 1), $g1Note))
+            if ($st.Starved -gt 0) { $ep.Add(('CPU 待ちの疑いがある停止が {0:N0} 回あります。' -f $st.Starved)) }
+        }
+        if ($ep.Count -eq 0) {
+            $g1Note = ''; if ($Jvm.IsG1) { $g1Note = ' (G1 既定目標) ' }
+            $eText = ('最大停止 {0} ms (P95: {1} ms) と目安の 200 ms{2}未満に収まっており、停止時間による応答遅延は軽微です。' -f (Format-GcNum $st.MaxP 1), (Format-GcNum $st.P95 1), $g1Note)
+            $out[2] = & $mkItem $script:SevInfo $rText $eText
+        }
+        else {
+            $out[2] = & $mkItem $lv $rText ($ep.ToArray() -join ' ')
+        }
+    }
+
+    # 3. GC の回数 (区分別) (積み上げ縦棒グラフ)
+    if ($stopTotal -eq 0 -and $st.ConcCnt -eq 0) {
+        if ($Jvm.HasMeasure) {
+            $out[3] = & $mkItem $script:SevInfo '対象期間内に GC の発生記録はありません (安全点停止のみ記録)。' 'GC は発生しておらず良好です。'
+        }
+        else {
+            $out[3] = & $mkItem -1 '対象期間内に GC の発生記録がないため、グラフは空です。' '測定記録がないため評価できません。'
+        }
+    }
+    elseif ($stopTotal -eq 0) {
+        $rText = ('停止を伴う GC は 0 回です (並行サイクル [停止なし・グラフ外] {0:N0} 回)。' -f $st.ConcCnt)
+        if ($st.MarkAbort -gt 0) {
+            $out[3] = & $mkItem $script:SevCrit $rText ('並行マーキングの中止が {0:N0} 回発生しています。ヒープ不足の兆候のため重大です。' -f $st.MarkAbort)
+        }
+        else {
+            $out[3] = & $mkItem $script:SevInfo $rText '停止を伴う GC は発生しておらず良好です。'
+        }
+    }
+    else {
+        $bkParts = New-Object System.Collections.Generic.List[string]
+        $bkParts.Add(('Young {0:N0}' -f $nYoung))
+        $bkParts.Add(('Mixed {0:N0}' -f $nMixed))
+        $bkParts.Add(('Full {0:N0}' -f $nFull))
+        if ($nConcP -gt 0) { $bkParts.Add(('Remark・Cleanup 等 {0:N0}' -f $nConcP)) }
+        if ($nOther -gt 0) { $bkParts.Add(('その他 {0:N0}' -f $nOther)) }
+        $rText = ('停止 GC 計 {0:N0} 回 ({1})' -f $stopTotal, ($bkParts.ToArray() -join ' / '))
+        if ($st.ConcCnt -gt 0) { $rText += (' ／ 並行サイクル {0:N0} 回 (グラフ外)' -f $st.ConcCnt) }
+        $rText += '。'
+        if ($cntPeak -gt 0 -and $null -ne $cntPeakDt) {
+            $rText += (' {0}区間最多 {1:N0} 回 [{2} 頃]。' -f $UnitText, $cntPeak, (& $fmtBk $cntPeakDt))
+        }
+        if (-not [double]::IsNaN($st.YoungInterval)) {
+            $rText += (' Young / Mixed 平均間隔 {0} 秒。' -f (Format-GcNum $st.YoungInterval 2))
+        }
+        $notable = New-Object System.Collections.Generic.List[string]
+        if ($null -ne $fullInfo) {
+            $fcList = @($fullInfo.ByCause.Keys | Select-Object -First 2 | ForEach-Object { '{0} {1} 回' -f $_, $fullInfo.ByCause[$_] })
+            $notable.Add(('Full 原因: {0}' -f ($fcList -join '・')))
+        }
+        if ($st.SysGc -gt 0) { $notable.Add(('System.gc() {0:N0} 回' -f $st.SysGc)) }
+        if ($st.HumGc -gt 0) { $notable.Add(('Humongous 起因 {0:N0} 回' -f $st.HumGc)) }
+        if ($st.MetaGc -gt 0) { $notable.Add(('Metadata GC Threshold {0:N0} 回' -f $st.MetaGc)) }
+        if ($st.LastDitch -gt 0 -and ($null -eq $fullInfo -or @($fullInfo.ByCause.Keys | Where-Object { $_ -match 'Last ditch' }).Count -eq 0)) { $notable.Add(('Last ditch {0:N0} 回' -f $st.LastDitch)) }
+        if ($notable.Count -gt 0) { $rText += (' 主な要因: {0}。' -f ($notable.ToArray() -join '、')) }
+
+        $lv = $script:SevInfo
+        $ep = New-Object System.Collections.Generic.List[string]
+        if ($null -ne $fullInfo) {
+            $lv = [Math]::Max($lv, $fullInfo.Severity)
+            if ($fullInfo.ExplicitOnly) {
+                $ep.Add(('明示的/診断操作による Full GC が {0:N0} 回あります (実施時刻や -XX:+ExplicitGCInvokesConcurrent 等を確認)。' -f $nFull))
+            }
+            elseif (-not $Jvm.FullIsNormal) {
+                $ep.Add(('{0} で Full GC が {1:N0} 回発生しています (通常は 0 回が望ましい)。GC原因別・GC所見で原因を確認してください。' -f $Jvm.Gc, $nFull))
+            }
+            else {
+                $ep.Add(('{0} で Full GC が {1:N0} 回発生しています (基準: 1 秒以上または 10 分に 1 回以上で警告)。' -f $Jvm.Gc, $nFull))
+            }
+        }
+        if ($st.MarkAbort -gt 0) {
+            $lv = [Math]::Max($lv, $script:SevCrit)
+            $ep.Add(('並行マーキングの中止が {0:N0} 回発生しています (ヒープ満杯の兆候)。' -f $st.MarkAbort))
+        }
+        if ($st.LastDitch -gt 0) {
+            $lv = [Math]::Max($lv, $script:SevCrit)
+            $ep.Add(('メタスペース不足による Last ditch collection が {0:N0} 回発生しています。' -f $st.LastDitch))
+        }
+        $nYoungMixed = $nYoung + $nMixed
+        if (-not [double]::IsNaN($st.YoungInterval) -and $st.YoungInterval -lt 1 -and $nYoungMixed -ge 100) {
+            $lv = [Math]::Max($lv, $script:SevNote)
+            $ep.Add(('Young / Mixed GC が平均 {0} 秒ごとと高頻度です (基準: 1 秒未満かつ 100 回以上)。Young 領域の拡大を検討してください。' -f (Format-GcNum $st.YoungInterval 2)))
+        }
+        if ($st.SysGc -gt 0) {
+            $lv = [Math]::Max($lv, $script:SevNote)
+            $ep.Add(('System.gc() が {0:N0} 回呼ばれています (-XX:+DisableExplicitGC / +ExplicitGCInvokesConcurrent を検討)。' -f $st.SysGc))
+        }
+        if ($humByCount) {
+            $lv = [Math]::Max($lv, $script:SevNote)
+            $humSub = ''
+            if ($st.HumGc -lt 10 -and $nYoung -gt 0) { $humSub = (' (Young GC の {0}%)' -f (Format-GcNum ($st.HumGc / $nYoung * 100.0) 1)) }
+            $ep.Add(('Humongous 起因の GC が {0:N0} 回{1}発生しています (基準: 10 回以上または Young GC の 5% 以上)。' -f $st.HumGc, $humSub))
+        }
+        if ($st.LastDitch -eq 0 -and $st.MetaGc -ge 3) {
+            $lv = [Math]::Max($lv, $script:SevNote)
+            $ep.Add(('Metadata GC Threshold が {0:N0} 回発生しています (基準: 3 回以上)。' -f $st.MetaGc))
+        }
+        if ($ep.Count -eq 0) {
+            $kindDesc = 'Young GC'
+            if ($nYoung -gt 0 -and $nMixed -gt 0) { $kindDesc = 'Young / Mixed GC' }
+            elseif ($nYoung -eq 0 -and $nMixed -gt 0) { $kindDesc = 'Mixed GC' }
+            elseif ($nYoung -eq 0 -and $nConcP -gt 0) { $kindDesc = '並行サイクルの短い停止' }
+            elseif ($nYoung -eq 0) { $kindDesc = 'その他の停止' }
+            $out[3] = & $mkItem $script:SevInfo $rText ('Full GC は 0 回で、{0} を中心とした通常の発生パターンです。過度な頻発や異常要因も見られません。' -f $kindDesc)
+        }
+        else {
+            $out[3] = & $mkItem $lv $rText ($ep.ToArray() -join ' ')
+        }
+    }
+
+    # 4. GC スループット (%)
+    if (-not $Jvm.HasMeasure) {
+        $out[4] = & $mkItem -1 '対象期間内に GC の測定記録がないため、スループットを算出できません。' '測定記録がないため評価できません。'
+    }
+    elseif ($stopTotal -gt 0 -and $st.PauseCount -eq 0) {
+        $out[4] = & $mkItem -1 ('停止 GC が {0:N0} 回ありますが停止時間 (ms) が未記録のため、正確なスループットを算出できません。' -f $stopTotal) '停止時間 (ms) が未記録のため評価できません。'
+    }
+    elseif ([double]::IsNaN($st.Throughput)) {
+        $out[4] = & $mkItem -1 '記録が 1 時点のみ (経過時間 0 秒) のため、GC スループットを算出できません。' '経過時間がないため評価できません。'
+    }
+    else {
+        $spanText = ('{0} 時間' -f (Format-GcNum $hours 1))
+        if ($st.ElapsedMs -lt 60000) { $spanText = ('{0} 秒' -f (Format-GcNum ($st.ElapsedMs / 1000.0) 1)) }
+        elseif ($st.ElapsedMs -lt 600000) { $spanText = ('{0} 分' -f (Format-GcNum ($st.ElapsedMs / 60000.0) 1)) }
+        $rText = ('全体 {0}% (期間 {1}・停止合計 {2} 秒)' -f (Format-GcNum $st.Throughput 2), $spanText, (Format-GcNum ($st.PauseSum / 1000.0) 2))
+        if (-not [double]::IsNaN($st.WorstTp)) {
+            $wtTail = ''; if ($st.WorstTpTicks -gt 0) { $wtTail = (' [{0}～]' -f (Format-GcTime $st.WorstTpTicks)) }
+            $rText += (' ／ 最低 10 分間 {0}%{1}' -f (Format-GcNum $st.WorstTp 2), $wtTail)
+        }
+        else { $rText += ' ／ 10 分間評価は稼働 5 分以上の区間がないため対象外' }
+        if ($tpCnt -gt 0 -and -not [double]::IsNaN($tpMin)) {
+            $rText += (' ／ {0}区間最小 {1}% [{2} 頃]' -f $UnitText, (Format-GcNum $tpMin 2), (& $fmtBk $tpMinDt))
+        }
+        $rText += '。'
+
+        if ($st.Throughput -lt 95) {
+            $lv = $script:SevWarn; if ($st.Throughput -lt 90) { $lv = $script:SevCrit }
+            $eText = ('全体スループットが {0}% と低く (基準: 95% 未満警告 / 90% 未満重大)、処理時間の多くが GC 停止に消費されています。ヒープ設計やオブジェクト生成量の見直しが必要です。' -f (Format-GcNum $st.Throughput 2))
+            $out[4] = & $mkItem $lv $rText $eText
+        }
+        elseif (-not [double]::IsNaN($st.WorstTp) -and $st.WorstTp -lt 90) {
+            $lv = $script:SevNote; if ($st.WorstTp -lt 80) { $lv = $script:SevWarn }
+            $eText = ('全体は {0}% ですが、10 分間の最低値が {1}% まで低下しています (基準: 90% 未満注意 / 80% 未満警告)。該当時間帯の負荷集中・アクセス状況を確認してください。' -f (Format-GcNum $st.Throughput 2), (Format-GcNum $st.WorstTp 2))
+            $out[4] = & $mkItem $lv $rText $eText
+        }
+        else {
+            $eText = ('全体 {0}% で基準 (95% 以上) を維持' -f (Format-GcNum $st.Throughput 2))
+            if (-not [double]::IsNaN($st.WorstTp)) { $eText += ('し、最低 10 分間も {0}% (基準 90% 以上) と安定しています。' -f (Format-GcNum $st.WorstTp 2)) }
+            else { $eText += 'しています。' }
+            if ($tpCnt -gt 0 -and -not [double]::IsNaN($tpMin) -and $tpMin -lt 90 -and $UnitMinutes -ne 10) {
+                $eText += (' ※{0}単位では一時的に {1}% まで低下した区間があります。' -f $UnitText, (Format-GcNum $tpMin 2))
+            }
+            $out[4] = & $mkItem $script:SevInfo $rText $eText
+        }
+    }
+
+    # 5. 割り当て速度・昇格速度 (MB/秒)
+    $promoShare = [double]::NaN
+    if ($st.AllocSum -gt 0) { $promoShare = $st.PromoSum / $st.AllocSum * 100.0 }
+    if ([double]::IsNaN($st.AllocRate) -and [double]::IsNaN($st.PromoRate)) {
+        $out[5] = & $mkItem -1 '前後ヒープを測定できた連続 GC (2 回以上) がないため、割り当て速度・昇格速度のグラフは空です。' '連続したヒープ測定記録がないため評価できません。'
+    }
+    else {
+        $rp = New-Object System.Collections.Generic.List[string]
+        if (-not [double]::IsNaN($st.AllocRate)) {
+            $as = ('割り当て速度 平均 {0} MB/秒 (総量 {1} MB)' -f (Format-GcNum $st.AllocRate 1), (Format-GcNum $st.AllocSum 0))
+            if (-not [double]::IsNaN($st.AllocPeak)) {
+                $pt = ''; if ($st.AllocPeakTicks -gt 0) { $pt = (' [{0} 頃]' -f (Format-GcTime $st.AllocPeakTicks)) }
+                $as += ('・1 分最大 {0} MB/秒{1}' -f (Format-GcNum $st.AllocPeak 1), $pt)
+            }
+            if ($UnitMinutes -gt 1 -and $allocBCnt -gt 0 -and -not [double]::IsNaN($allocBMax)) {
+                $as += ('・{0}区間最大 {1} MB/秒 [{2} 頃]' -f $UnitText, (Format-GcNum $allocBMax 1), (& $fmtBk $allocBMaxDt))
+            }
+            $rp.Add($as)
+        }
+        if (-not [double]::IsNaN($st.PromoRate)) {
+            $ps = ('昇格速度 平均 {0} MB/秒 (総量 {1} MB' -f (Format-GcNum $st.PromoRate 2), (Format-GcNum $st.PromoSum 0))
+            if (-not [double]::IsNaN($promoShare)) { $ps += (' / 割り当て量の {0}%' -f (Format-GcNum $promoShare 1)) }
+            $ps += ')'
+            if ($promoBCnt -gt 0 -and -not [double]::IsNaN($promoBMax)) {
+                $ps += ('・{0}区間最大 {1} MB/秒 [{2} 頃]' -f $UnitText, (Format-GcNum $promoBMax 2), (& $fmtBk $promoBMaxDt))
+            }
+            $rp.Add($ps)
+        }
+        else { $rp.Add('昇格速度は世代別の前後値がないため未算出') }
+        $rText = ($rp.ToArray() -join ' ／ ') + '。'
+
+        $hasHighAlloc = (-not [double]::IsNaN($st.AllocRate) -and $st.AllocRate -ge 1000)
+        $hasHighPromo = (-not [double]::IsNaN($st.PromoRate) -and -not [double]::IsNaN($st.AllocRate) -and $st.AllocRate -ge 1 -and $st.PromoSum -ge 100 -and -not [double]::IsNaN($promoShare) -and $promoShare -ge 20)
+        $ep = New-Object System.Collections.Generic.List[string]
+        if ($hasHighAlloc) {
+            $ep.Add(('割り当て速度が平均 {0} MB/秒と高めです (目安: 1,000 MB/秒以上で注意)。一時オブジェクトの大量生成がないか確認してください。' -f (Format-GcNum $st.AllocRate 0)))
+        }
+        if ($hasHighPromo) {
+            $ep.Add(('割り当て量に対する Old 領域への昇格割合が {0}% と高めです (目安: 20% 以上かつ昇格量 100 MB 以上で注意)。Young / Survivor 領域の見直しを検討してください。' -f (Format-GcNum $promoShare 1)))
+        }
+        if ($ep.Count -gt 0) {
+            $out[5] = & $mkItem $script:SevNote $rText ($ep.ToArray() -join ' ')
+        }
+        else {
+            $eText = ('割り当て速度は平均 {0} MB/秒で目安 (1,000 MB/秒未満) に収まっています。' -f (Format-GcNum $st.AllocRate 1))
+            if (-not [double]::IsNaN($st.PromoRate)) {
+                if (-not [double]::IsNaN($promoShare)) {
+                    if ($promoShare -ge 20) {
+                        $eText += (' 昇格割合は {0}% ですが、昇格量 ({1} MB) または割り当て速度が注意条件 (100 MB 以上・1 MB/秒以上) 未満です。' -f (Format-GcNum $promoShare 1), (Format-GcNum $st.PromoSum 0))
+                    }
+                    else {
+                        $eText += (' 昇格割合も {0}% (目安 20% 未満) と良好です。' -f (Format-GcNum $promoShare 1))
+                    }
+                }
+            }
+            else { $eText += ' ※昇格速度は未記録のため未評価です。' }
+            $out[5] = & $mkItem $script:SevInfo $rText $eText
+        }
+    }
+
+    # 6. メタスペース (MB)
+    $hasMetaGrowth = (-not [double]::IsNaN($st.MetaFirst) -and -not [double]::IsNaN($st.MetaLast) -and $st.MetaFirst -gt 0 -and ($st.MetaLast - $st.MetaFirst) -ge 32 -and ($st.MetaLast / $st.MetaFirst) -ge 1.2 -and -not $hasRestart)
+    if (-not $Jvm.HasMeta -and $mcCnt -eq 0) {
+        $rText = 'GC ログにメタスペースの使用量が出力されていないため、グラフは空です (-Xlog:gc+metaspace=info 等なし)。'
+        if ($st.LastDitch -gt 0 -or $st.MetaGc -gt 0) {
+            $mp = New-Object System.Collections.Generic.List[string]
+            if ($st.LastDitch -gt 0) { $mp.Add(('Last ditch {0:N0} 回' -f $st.LastDitch)) }
+            if ($st.MetaGc -gt 0) { $mp.Add(('Metadata GC Threshold {0:N0} 回' -f $st.MetaGc)) }
+            $rText += (' 関連 GC: {0}。' -f ($mp.ToArray() -join '、'))
+        }
+        if ($st.LastDitch -gt 0) {
+            $out[6] = & $mkItem $script:SevCrit $rText ('使用量は未記録ですが、メタスペース不足による Last ditch collection が {0:N0} 回発生しています (OOM: Metaspace 直前)。' -f $st.LastDitch)
+        }
+        elseif ($st.MetaGc -ge 3) {
+            $out[6] = & $mkItem $script:SevNote $rText ('使用量は未記録ですが、Metadata GC Threshold が {0:N0} 回発生しています (基準: 3 回以上)。-XX:MetaspaceSize 等を確認してください。' -f $st.MetaGc)
+        }
+        else {
+            $out[6] = & $mkItem -1 $rText 'メタスペース使用量の測定記録がないため評価できません。'
+        }
+    }
+    else {
+        $rp = New-Object System.Collections.Generic.List[string]
+        if ($Jvm.HasMeta) {
+            $diff = $st.MetaLast - $st.MetaFirst
+            $sign = '+'
+            if ([Math]::Abs($diff) -lt 0.05) { $sign = '±'; $diff = 0.0 }
+            elseif ($diff -lt 0) { $sign = '' }
+            $pctStr = ''
+            if ($st.MetaFirst -gt 0) {
+                $pctVal = ($st.MetaLast - $st.MetaFirst) / $st.MetaFirst * 100.0
+                if ([Math]::Abs($pctVal) -lt 0.05) { $pctStr = ' / ±0.0%' }
+                else {
+                    $pSign = '+'; if ($pctVal -lt 0) { $pSign = '' }
+                    $pctStr = (' / {0}{1}%' -f $pSign, (Format-GcNum $pctVal 1))
+                }
+            }
+            $rp.Add(('使用量 初回 {0}→最終 {1} MB ({2}{3} MB{4}、最大 {5} MB)' -f (Format-GcNum $st.MetaFirst 1), (Format-GcNum $st.MetaLast 1), $sign, (Format-GcNum $diff 1), $pctStr, (Format-GcNum $st.MetaMax 1)))
+        }
+        else { $rp.Add('使用量の記録なし') }
+        if ($mcCnt -gt 0) {
+            if ([Math]::Abs($mcMaxS - $mcMin) -lt 0.1) { $rp.Add(('コミット {0} MB (一定)' -f (Format-GcNum $mcMaxS 1))) }
+            else { $rp.Add(('コミット {0}～{1} MB' -f (Format-GcNum $mcMin 1), (Format-GcNum $mcMaxS 1))) }
+        }
+        if ($st.MetaGc -gt 0) { $rp.Add(('Metadata GC Threshold {0:N0} 回' -f $st.MetaGc)) }
+        if ($st.LastDitch -gt 0) { $rp.Add(('Last ditch {0:N0} 回' -f $st.LastDitch)) }
+        $rText = ($rp.ToArray() -join ' ／ ') + '。'
+        if ($hasRestart) { $rText += (' JVM 再起動 {0:N0} 回あり (初回→最終の増加判定は対象外)。' -f $Jvm.Restarts.Count) }
+
+        $lv = $script:SevInfo
+        $ep = New-Object System.Collections.Generic.List[string]
+        if ($st.LastDitch -gt 0) {
+            $lv = [Math]::Max($lv, $script:SevCrit)
+            $ep.Add(('メタスペース不足による Last ditch collection が {0:N0} 回発生しており、OutOfMemoryError: Metaspace 直前の状態です。' -f $st.LastDitch))
+        }
+        elseif ($st.MetaGc -ge 3) {
+            $lv = [Math]::Max($lv, $script:SevNote)
+            $ep.Add(('Metadata GC Threshold が {0:N0} 回発生しています (目安: 3 回以上)。-XX:MetaspaceSize の調整やクラス読み込み増加の有無を確認してください。' -f $st.MetaGc))
+        }
+        if ($hasMetaGrowth) {
+            $lv = [Math]::Max($lv, $script:SevNote)
+            $ep.Add(('使用量が {0}→{1} MB へ増加しています (目安: 20% 以上かつ 32 MB 以上)。起動直後以降も続く場合はクラスローダーリークを確認してください。' -f (Format-GcNum $st.MetaFirst 1), (Format-GcNum $st.MetaLast 1)))
+        }
+        if ($ep.Count -gt 0) {
+            $out[6] = & $mkItem $lv $rText ($ep.ToArray() -join ' ')
+        }
+        elseif (-not $Jvm.HasMeta) {
+            $out[6] = & $mkItem -1 $rText 'コミット値のみでメタスペース使用量が未記録のため評価できません。'
+        }
+        else {
+            $eText = ('使用量は最大 {0} MB で安定しており、メタスペース不足や顕著な増加 (20% 以上かつ 32 MB 以上) は見られません。' -f (Format-GcNum $st.MetaMax 1))
+            if ($st.MetaGc -gt 0) { $eText += (' ※しきい値 GC が {0:N0} 回ありますが目安 (3 回以上) 未満です。' -f $st.MetaGc) }
+            if ($hasRestart) { $eText += ' ※再起動があるため初回→最終の増加傾向判定は対象外です。' }
+            $out[6] = & $mkItem $script:SevInfo $rText $eText
+        }
+    }
+
+    # 7. GC の CPU 時間 (秒)
+    if (-not $st.HasCpu) {
+        $out[7] = & $mkItem -1 'GC ログに CPU 時間 (User / Sys / Real) が出力されていないため、グラフは空です (-Xlog:gc+cpu=info 等なし)。' 'CPU 時間の測定記録がないため評価できません。'
+    }
+    else {
+        $rp = New-Object System.Collections.Generic.List[string]
+        $rp.Add(('合計 User {0} 秒 / Sys {1} 秒 / Real {2} 秒' -f (Format-GcNum $st.UserSum 2), (Format-GcNum $st.SysSum 2), (Format-GcNum $st.RealSum 2)))
+        $parRatio = [double]::NaN
+        if ($st.RealSum -gt 0) {
+            $parRatio = ($st.UserSum + $st.SysSum) / $st.RealSum
+            $rp.Add(('並列度 (User+Sys)/Real 約 {0} 倍' -f (Format-GcNum $parRatio 2)))
+        }
+        $sysRatio = [double]::NaN
+        if ($st.UserSum -gt 0) {
+            $sysRatio = $st.SysSum / $st.UserSum * 100.0
+            $rp.Add(('Sys/User {0}%' -f (Format-GcNum $sysRatio 1)))
+        }
+        if ($st.LongPauses -gt 0) {
+            $rp.Add(('50 ms 以上停止 {0:N0} 回中 CPU 待ち疑い {1:N0} 回' -f $st.LongPauses, $st.Starved))
+        }
+        if ($realBMax -gt 0 -and $null -ne $realBMaxDt) {
+            $rp.Add(('{0}区間 Real 最大 {1} 秒 [{2} 頃]' -f $UnitText, (Format-GcNum $realBMax 2), (& $fmtBk $realBMaxDt)))
+        }
+        $rText = ($rp.ToArray() -join ' ／ ') + '。'
+
+        $hasCpuStarved = ($st.Starved -ge 3 -and $st.LongPauses -gt 0 -and ($st.Starved / $st.LongPauses) -ge 0.1)
+        $hasHighSys = (($st.UserSum + $st.SysSum) -ge 1 -and $st.UserSum -gt 0 -and ($st.SysSum / $st.UserSum) -ge 0.3)
+        $lv = $script:SevInfo
+        $ep = New-Object System.Collections.Generic.List[string]
+        if ($hasCpuStarved) {
+            $lv = [Math]::Max($lv, $script:SevWarn)
+            $ep.Add(('50 ms 以上停止の {0}% ({1:N0}/{2:N0} 回) で User+Sys < Real×0.9 となっており、CPU 不足 (ECS の CPU スロットリング・競合・I/O 待ち等) の可能性があります。' -f (Format-GcNum ($st.Starved / $st.LongPauses * 100.0) 0), $st.Starved, $st.LongPauses))
+        }
+        if ($hasHighSys) {
+            $lv = [Math]::Max($lv, $script:SevNote)
+            $ep.Add(('カーネル時間 (Sys) が User の {0}% と大きめです (基準: 30% 以上)。ページフォルト・スワップ・THP の影響を確認し、-XX:+AlwaysPreTouch 等を検討してください。' -f (Format-GcNum $sysRatio 0)))
+        }
+        if ($ep.Count -gt 0) {
+            $out[7] = & $mkItem $lv $rText ($ep.ToArray() -join ' ')
+        }
+        else {
+            $head = 'GC の CPU 消費は小さく、'
+            if (-not [double]::IsNaN($parRatio)) {
+                if ($parRatio -ge 1.0) { $head = ('User+Sys は Real の約 {0} 倍で並列処理できており、' -f (Format-GcNum $parRatio 2)) }
+                else { $head = ('User+Sys は Real の約 {0} 倍ですが、' -f (Format-GcNum $parRatio 2)) }
+            }
+            $eText = $head + 'CPU 不足 (50 ms 以上停止の 10% 以上かつ 3 回以上) やカーネル時間過多 (Sys/User 30% 以上) は見られません。'
+            if ($st.Starved -gt 0) { $eText += (' ※CPU 待ち疑いの停止が {0:N0} 回ありますが基準未満です。' -f $st.Starved) }
+            $out[7] = & $mkItem $script:SevInfo $rText $eText
+        }
+    }
+
+    return , $out
 }
 
 #endregion
@@ -6206,7 +6972,13 @@ function Get-StylesXml {
     [void]$sb.Append((& $xf 0 0 7 1 'horizontal="center" vertical="top" wrapText="1"'))     # 40 フラグ通常値 (淡黄背景・中央)
     [void]$sb.Append('</cellXfs>')
     [void]$sb.Append('<cellStyles count="1"><cellStyle name="標準" xfId="0" builtinId="0"/></cellStyles>')
-    [void]$sb.Append('<dxfs count="0"/><tableStyles count="0" defaultTableStyle="TableStyleMedium2" defaultPivotStyle="PivotStyleLight16"/>')
+    # 条件付き書式 (GCグラフの各グラフ直下の「評価」セル用: 0 重大 / 1 警告 / 2 注意 / 3 良好・評価不可)
+    [void]$sb.Append('<dxfs count="4">')
+    [void]$sb.Append('<dxf><font><b/><color rgb="FF' + $w + '"/></font></dxf>')
+    [void]$sb.Append('<dxf><font><b val="0"/><color rgb="FF' + $w + '"/></font></dxf>')
+    [void]$sb.Append('<dxf><font><b val="0"/><color rgb="FF' + $t + '"/></font></dxf>')
+    [void]$sb.Append('<dxf><font><b val="0"/><color rgb="FF7F7F7F"/></font></dxf>')
+    [void]$sb.Append('</dxfs><tableStyles count="0" defaultTableStyle="TableStyleMedium2" defaultPivotStyle="PivotStyleLight16"/>')
     [void]$sb.Append('</styleSheet>')
     return $sb.ToString()
 }
@@ -12605,7 +13377,7 @@ function Write-LogWorkbook {
     if ($script:optGc) {
         $sheetGuide += , @($GcSheetAnalysis, 'GC ログ: JVM (ECS タスク) ごとの総合評価と、GC の回数・停止時間 (平均・P95・P99・最大)・GC スループット・ヒープ使用量・割り当て速度などの統計値・JVM の設定')
         $sheetGuide += , @($GcSheetFindings, 'GC ログ: JVM ごとの状況の説明 (所見)。重要度・状況・考えられる原因・推奨対応')
-        $sheetGuide += , @($GcSheetChart, ('GC ログ: JVM をプルダウンで選んで表示する時系列グラフ (ヒープ使用量・領域別使用量・停止時間・GC 回数・GC スループット・割り当て速度/昇格速度・メタスペース・CPU 時間。{0})' -f $gcUnitPhrase).Replace('。)', ')'))
+        $sheetGuide += , @($GcSheetChart, ('GC ログ: JVM をプルダウンで選んで表示する時系列グラフと各グラフの読み取り・評価 (ヒープ使用量・領域別使用量・停止時間・GC 回数・GC スループット・割り当て速度/昇格速度・メタスペース・CPU 時間。{0})' -f $gcUnitPhrase).Replace('。)', ')'))
         $sheetGuide += , @($GcSheetSeries, ('GC ログ: JVM ごと・{0}の集計表 (GCグラフの元データ)' -f $gcUnitPhrase).Replace('・の', 'の'))
         $sheetGuide += , @($GcSheetList, 'GC ログ: GC 1 回ごとの詳細 (発生時刻・種別・原因・停止時間・GC 前後のヒープ/世代/メタスペース・CPU 時間・割り当て量・昇格量。時刻順)')
         $sheetGuide += , @($GcSheetCause, 'GC ログ: JVM ごとの GC の種別・原因別の回数・停止時間と、原因の説明')
@@ -13111,7 +13883,7 @@ function Write-LogWorkbook {
             for ($q = 1; $q -lt $nJ; $q++) { if ($gcJvmsTimed[$q].Severity -gt $gcJvmsTimed[$initIdx].Severity) { $initIdx = $q } }
             $initJvm = $gcJvmsTimed[$initIdx]
             $chartH = 18                                      # グラフ 1 つの高さ (行)
-            $chartStep = $chartH + 1
+            $chartStep = $chartH + 3                          # グラフ + 「読み取れること」行 + 「評価」行 + 空行
             $listSecRow = 5 + 4 * $chartStep + 1              # JVM 一覧の見出し
             $listHdrRow = $listSecRow + 1
             $jr1 = $listHdrRow + 1
@@ -13190,7 +13962,7 @@ function Write-LogWorkbook {
             for ($i = 0; $i -lt 13; $i++) { $stl[$i] = -1 }
             $vals[0] = '対象 JVM'; $stl[0] = $S_UNIT_LABEL
             $vals[2] = $initJvm.Label; for ($i = 2; $i -le 11; $i++) { $stl[$i] = $S_UNIT_INPUT }
-            $vals[12] = '← ▼ から JVM (コンテナ / ECS サービス / ECS タスクID) を選ぶと、すべてのグラフが切り替わります'; $stl[12] = $S_NOTE
+            $vals[12] = '← ▼ から JVM (コンテナ / ECS サービス / ECS タスクID) を選ぶと、すべてのグラフと各グラフ直下の読み取り・評価が切り替わります'; $stl[12] = $S_NOTE
             Write-XlsxRow $sheet 3 $vals $stl 24
             $gMerges.Add('A3:B3')
             $gMerges.Add('C3:L3')
@@ -13202,6 +13974,72 @@ function Write-LogWorkbook {
             $topText = { param($j) $t = @($j.Findings | Where-Object { $_[0] -ge $SevNote } | Sort-Object @{ Expression = { $_[0] }; Descending = $true } | Select-Object -First 2 | ForEach-Object { $_[1] }); if ($t.Length -eq 0) { 'なし' } else { $t -join ' / ' } }
             $infoV = ('GC 方式: {0}　最大ヒープ: {1}　ログ期間: {2}　総合評価: {3}　主な所見: {4}' -f $initJvm.Gc, (& $heapText $initJvm), (& $periodText $initJvm), (Get-GcAssessText $initJvm), (& $topText $initJvm))
             Write-XlsxRow $sheet 4 @(@{ F = $infoF; V = $infoV }) @($S_UNIT_LABEL) 20
+
+            # 全 JVM × 8 グラフの「読み取れること」「評価」を算出し、各グラフ直下へ INDEX 数式で配置する
+            $nCharts = $gcChartDefs.Length
+            $gcChartSummaries = New-Object object[] $nJ
+            for ($q = 0; $q -lt $nJ; $q++) {
+                $gcChartSummaries[$q] = Get-GcChartSummaries $gcJvmsTimed[$q] $gcSeriesRows $gcUnit $gcUnitText
+            }
+            $initSummaries = $gcChartSummaries[$initIdx]
+            $evalSecRow = $jrN + 2
+            $evalHdrRow = $evalSecRow + 1
+            $er1 = $evalHdrRow + 1
+            $erN = $er1 + $nJ * $nCharts - 1
+            $badgeRefs = New-Object System.Collections.Generic.List[string]
+            for ($p = 0; $p -lt 4; $p++) {
+                $kL = $p * 2
+                $kR = $kL + 1
+                $readRow = 4 + $p * $chartStep + $chartH + 1   # グラフ直下 (1 起点)
+                $evalRow = $readRow + 1
+                $readH = 20.0
+                $evalH = 20.0
+                # プルダウンで別 JVM に切り替えても折り返しが切れないよう、全 JVM の最大高さを確保する
+                for ($q = 0; $q -lt $nJ; $q++) {
+                    $smL = $gcChartSummaries[$q][$kL]
+                    $smR = $gcChartSummaries[$q][$kR]
+                    $readH = [Math]::Max($readH, (Get-NoteHeight $smL.Reading 92.0))
+                    $readH = [Math]::Max($readH, (Get-NoteHeight $smR.Reading 92.0))
+                    $evalH = [Math]::Max($evalH, (Get-NoteHeight $smL.Evaluation 83.0))
+                    $evalH = [Math]::Max($evalH, (Get-NoteHeight $smR.Evaluation 83.0))
+                }
+                $idxL = ('(GcJvmNo-1)*{0}+{1}' -f $nCharts, ($kL + 1))
+                $idxR = ('(GcJvmNo-1)*{0}+{1}' -f $nCharts, ($kR + 1))
+
+                # 「読み取れること」行 (左: A:B ラベル / C:L 本文、右: M:N ラベル / O:X 本文)
+                $rv = New-Object object[] 24
+                $rs = New-Object int[] 24
+                for ($i = 0; $i -lt 24; $i++) { $rs[$i] = $S_WRAP }
+                $rv[0] = '読み取れること'; $rs[0] = $S_LABEL; $rs[1] = $S_LABEL
+                $rv[2] = @{ F = ('INDEX($J${0}:$J${1},{2})' -f $er1, $erN, $idxL); V = $initSummaries[$kL].Reading }
+                $rv[12] = '読み取れること'; $rs[12] = $S_LABEL; $rs[13] = $S_LABEL
+                $rv[14] = @{ F = ('INDEX($J${0}:$J${1},{2})' -f $er1, $erN, $idxR); V = $initSummaries[$kR].Reading }
+                Write-XlsxRow $sheet $readRow $rv $rs $readH
+                $gMerges.Add(('A{0}:B{0}' -f $readRow))
+                $gMerges.Add(('C{0}:L{0}' -f $readRow))
+                $gMerges.Add(('M{0}:N{0}' -f $readRow))
+                $gMerges.Add(('O{0}:X{0}' -f $readRow))
+
+                # 「評価」行 (左: A:B ラベル / C 判定 / D:L 詳細、右: M:N ラベル / O 判定 / P:X 詳細)
+                $ev = New-Object object[] 24
+                $es = New-Object int[] 24
+                for ($i = 0; $i -lt 24; $i++) { $es[$i] = $S_WRAP }
+                $ev[0] = '評価'; $es[0] = $S_LABEL; $es[1] = $S_LABEL
+                $ev[2] = @{ F = ('INDEX($I${0}:$I${1},{2})' -f $er1, $erN, $idxL); V = $initSummaries[$kL].Badge }
+                $es[2] = (Get-GcLevelStyle $initSummaries[$kL].Level)
+                $ev[3] = @{ F = ('INDEX($R${0}:$R${1},{2})' -f $er1, $erN, $idxL); V = $initSummaries[$kL].Evaluation }
+                $ev[12] = '評価'; $es[12] = $S_LABEL; $es[13] = $S_LABEL
+                $ev[14] = @{ F = ('INDEX($I${0}:$I${1},{2})' -f $er1, $erN, $idxR); V = $initSummaries[$kR].Badge }
+                $es[14] = (Get-GcLevelStyle $initSummaries[$kR].Level)
+                $ev[15] = @{ F = ('INDEX($R${0}:$R${1},{2})' -f $er1, $erN, $idxR); V = $initSummaries[$kR].Evaluation }
+                Write-XlsxRow $sheet $evalRow $ev $es $evalH
+                $gMerges.Add(('A{0}:B{0}' -f $evalRow))
+                $gMerges.Add(('D{0}:L{0}' -f $evalRow))
+                $gMerges.Add(('M{0}:N{0}' -f $evalRow))
+                $gMerges.Add(('P{0}:X{0}' -f $evalRow))
+                $badgeRefs.Add(('C{0}' -f $evalRow))
+                $badgeRefs.Add(('O{0}' -f $evalRow))
+            }
 
             # JVM 一覧 (プルダウンの選択肢。グラフはこの表の 時系列の開始行・終了行 で GC時系列シートの範囲を参照する)
             $secVals = New-Object object[] 24
@@ -13234,8 +14072,49 @@ function Write-LogWorkbook {
                 Write-XlsxRow $sheet $rr $rv $rs
                 foreach ($mm in @('B{0}:H{0}', 'I{0}:J{0}', 'K{0}:L{0}', 'M{0}:P{0}', 'T{0}:X{0}')) { $gMerges.Add(($mm -f $rr)) }
             }
-            $dv = ('<dataValidations count="1"><dataValidation type="list" allowBlank="1" showInputMessage="1" showErrorMessage="1" errorTitle="対象 JVM" error="一覧から選択してください。" promptTitle="対象 JVM" prompt="▼ から選ぶと、GC のグラフが選んだ JVM (ECS タスク) に切り替わります。" sqref="C3:L3"><formula1>$B${0}:$B${1}</formula1></dataValidation></dataValidations>' -f $jr1, $jrN)
-            Close-XlsxSheet $sheet $null $gMerges.ToArray() 2 -ValidationXml $dv
+
+            # グラフ別の読み取り・評価一覧 (全 JVM。上の各グラフ直下の INDEX 数式がこの表を参照する)
+            $secVals = New-Object object[] 24
+            $secVals[0] = '■ グラフ別の読み取り・評価一覧 (全 JVM ／ 各グラフ直下の欄の参照元)'
+            Write-XlsxRow $sheet $evalSecRow $secVals $secStl 22
+            $ehv = New-Object object[] 24
+            $ehv[0] = 'No'; $ehv[1] = '表示名 (コンテナ / ECS サービス / ECS タスクID)'; $ehv[5] = 'グラフ'; $ehv[8] = '評価'; $ehv[9] = '読み取れること'; $ehv[17] = '評価の詳細'
+            Write-XlsxRow $sheet $evalHdrRow $ehv $hs 24
+            foreach ($mm in @('B{0}:E{0}', 'F{0}:H{0}', 'J{0}:Q{0}', 'R{0}:X{0}')) { $gMerges.Add(($mm -f $evalHdrRow)) }
+            for ($q = 0; $q -lt $nJ; $q++) {
+                $j = $gcJvmsTimed[$q]
+                $sums = $gcChartSummaries[$q]
+                for ($k = 0; $k -lt $nCharts; $k++) {
+                    $er = $er1 + $q * $nCharts + $k
+                    $sm = $sums[$k]
+                    $cTitle = $gcChartDefs[$k].Title
+                    $erv = New-Object object[] 24
+                    $ers = New-Object int[] 24
+                    for ($i = 0; $i -lt 24; $i++) { $ers[$i] = $S_WRAP }
+                    $erv[0] = $q + 1; $ers[0] = $S_INT
+                    $erv[1] = $j.Label
+                    $erv[5] = $cTitle
+                    $erv[8] = $sm.Badge; $ers[8] = (Get-GcLevelStyle $sm.Level)
+                    $erv[9] = $sm.Reading
+                    $erv[17] = $sm.Evaluation
+                    $eh = [Math]::Max((Get-NoteHeight $sm.Reading 73.0), (Get-NoteHeight $sm.Evaluation 64.0))
+                    $eh = [Math]::Max($eh, (Get-NoteHeight $j.Label 36.0))
+                    $eh = [Math]::Max($eh, (Get-NoteHeight $cTitle 27.0))
+                    Write-XlsxRow $sheet $er $erv $ers $eh
+                    foreach ($mm in @('B{0}:E{0}', 'F{0}:H{0}', 'J{0}:Q{0}', 'R{0}:X{0}')) { $gMerges.Add(($mm -f $er)) }
+                }
+            }
+
+            $cfSq = ($badgeRefs.ToArray() -join ' ')
+            $gcCfXml = ('<conditionalFormatting sqref="{0}">' +
+                '<cfRule type="cellIs" dxfId="0" priority="1" operator="equal"><formula>"重大"</formula></cfRule>' +
+                '<cfRule type="cellIs" dxfId="1" priority="2" operator="equal"><formula>"警告"</formula></cfRule>' +
+                '<cfRule type="cellIs" dxfId="2" priority="3" operator="equal"><formula>"注意"</formula></cfRule>' +
+                '<cfRule type="cellIs" dxfId="3" priority="4" operator="equal"><formula>"良好"</formula></cfRule>' +
+                '<cfRule type="cellIs" dxfId="3" priority="5" operator="equal"><formula>"評価不可"</formula></cfRule>' +
+                '</conditionalFormatting>') -f $cfSq
+            $dv = ('<dataValidations count="1"><dataValidation type="list" allowBlank="1" showInputMessage="1" showErrorMessage="1" errorTitle="対象 JVM" error="一覧から選択してください。" promptTitle="対象 JVM" prompt="▼ から選ぶと、GC のグラフと各グラフ直下の読み取り・評価が選んだ JVM (ECS タスク) に切り替わります。" sqref="C3:L3"><formula1>$B${0}:$B${1}</formula1></dataValidation></dataValidations>' -f $jr1, $jrN)
+            Close-XlsxSheet $sheet $null $gMerges.ToArray() 2 -ValidationXml $dv -CondFormatXml $gcCfXml
         }
 
         # --- GC時系列: JVM ごと・集計単位ごとの表 (GCグラフの元データ) ---

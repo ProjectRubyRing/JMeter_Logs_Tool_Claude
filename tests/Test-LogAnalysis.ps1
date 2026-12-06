@@ -2130,6 +2130,176 @@ continuation NEEDLE
     $r7ChText = $tr['タスク負荷グラフ'].InnerText
     Assert-Equal $true $r7ChText.Contains("均等配分`nとの比") 'E4: タスク負荷グラフ の見出しも「均等配分との比」'
 
+    # GCグラフ: 各グラフ直下に「読み取れること」「評価」を配置し、プルダウン連動 (INDEX)・条件付き書式・しきい値整合・欠測時の評価不可を検証する
+    $leakLines = [System.Collections.Generic.List[string]]::new()
+    $leakLines.Add('[2026-12-03T06:00:00.000+0900][0.000s][info][gc] Using G1')
+    $leakLines.Add('[2026-12-03T06:00:00.001+0900][0.001s][info][gc,init] Heap Max Capacity: 1024M')
+    for ($li = 0; $li -lt 15; $li++) {
+        $lt = ([datetime]'2026-12-03T06:00:00').AddMinutes($li * 15).ToString('yyyy-MM-ddTHH:mm:ss.000')
+        $oldA = 100 + $li * 30
+        $oldB = $oldA - 20
+        $totA = $oldA + 10
+        $totB = $totA + 80
+        $upS = $li * 900 + 1
+        $leakLines.Add("[$lt+0900][${upS}.000s][info][gc,start] GC($li) Pause Young (Normal) (G1 Evacuation Pause)")
+        $leakLines.Add("[$lt+0900][${upS}.005s][info][gc,heap ] GC($li) Eden regions: 80->0(100)")
+        $leakLines.Add("[$lt+0900][${upS}.006s][info][gc,heap ] GC($li) Survivor regions: 10->10(20)")
+        $leakLines.Add("[$lt+0900][${upS}.007s][info][gc,heap ] GC($li) Old regions: ${oldB}->${oldA}")
+        $leakLines.Add("[$lt+0900][${upS}.008s][info][gc,heap ] GC($li) Humongous regions: 0->0")
+        $leakLines.Add("[$lt+0900][${upS}.010s][info][gc      ] GC($li) Pause Young (Normal) (G1 Evacuation Pause) ${totB}M->${totA}M(1024M) 10.0ms")
+    }
+    $gcChartZip = Join-Path $caseDir 'gc-chart-eval.zip'
+    New-LogZip $gcChartZip ([ordered]@{
+        'front/logs/api/mid/task-crit/gc.log' = (@(
+            '[2026-12-03T10:00:00.000+0900][0.000s][info][gc] Using G1'
+            '[2026-12-03T10:00:00.001+0900][0.001s][info][gc,init] Heap Region Size: 1M'
+            '[2026-12-03T10:00:00.002+0900][0.002s][info][gc,init] Heap Max Capacity: 1000M'
+            '[2026-12-03T10:00:01.000+0900][1.000s][info][gc,start] GC(0) Pause Young (Normal) (G1 Humongous Allocation)'
+            '[2026-12-03T10:00:01.050+0900][1.050s][info][gc,heap ] GC(0) Eden regions: 80->0(100)'
+            '[2026-12-03T10:00:01.051+0900][1.051s][info][gc,heap ] GC(0) Survivor regions: 10->10(20)'
+            '[2026-12-03T10:00:01.052+0900][1.052s][info][gc,heap ] GC(0) Old regions: 580->600'
+            '[2026-12-03T10:00:01.053+0900][1.053s][info][gc,heap ] GC(0) Humongous regions: 260->260'
+            '[2026-12-03T10:00:01.054+0900][1.054s][info][gc,metaspace] GC(0) Metaspace: 50000K(60000K)->50000K(60000K) NonClass: 45000K(50000K)->45000K(50000K) Class: 5000K(10000K)->5000K(10000K)'
+            '[2026-12-03T10:00:01.060+0900][1.060s][info][gc      ] GC(0) Pause Young (Normal) (G1 Humongous Allocation) 950M->870M(1000M) 60.0ms'
+            '[2026-12-03T10:00:01.061+0900][1.061s][info][gc,cpu  ] GC(0) User=0.02s Sys=0.01s Real=0.06s'
+            '[2026-12-03T10:00:02.000+0900][2.000s][info][gc,start] GC(1) Pause Young (Normal) (G1 Evacuation Pause)'
+            '[2026-12-03T10:00:02.060+0900][2.060s][info][gc      ] GC(1) Pause Young (Normal) (G1 Evacuation Pause) 960M->880M(1000M) 80.0ms'
+            '[2026-12-03T10:00:02.061+0900][2.061s][info][gc,cpu  ] GC(1) User=0.02s Sys=0.01s Real=0.08s'
+            '[2026-12-03T10:00:05.000+0900][5.000s][info][gc,start] GC(2) Pause Full (Last ditch collection)'
+            '[2026-12-03T10:00:06.200+0900][6.200s][info][gc,metaspace] GC(2) Metaspace: 95000K(100000K)->95000K(100000K) NonClass: 85000K(90000K)->85000K(90000K) Class: 10000K(10000K)->10000K(10000K)'
+            '[2026-12-03T10:00:06.201+0900][6.201s][info][gc      ] GC(2) Pause Full (Last ditch collection) 990M->890M(1000M) 1200.0ms'
+            '[2026-12-03T10:00:06.202+0900][6.202s][info][gc,cpu  ] GC(2) User=0.50s Sys=0.30s Real=1.20s'
+        ) -join "`n") + "`n"
+        'front/logs/api/mid/task-good/gc.log' = (@(
+            '[2026-12-03T10:00:00.000+0900][0.000s][info][gc] Using G1'
+            '[2026-12-03T10:00:00.001+0900][0.001s][info][gc,init] Heap Region Size: 1M'
+            '[2026-12-03T10:00:00.002+0900][0.002s][info][gc,init] Heap Max Capacity: 1000M'
+            '[2026-12-03T10:00:01.000+0900][1.000s][info][gc,start] GC(0) Pause Young (Normal) (G1 Evacuation Pause)'
+            '[2026-12-03T10:00:01.005+0900][1.005s][info][gc,heap ] GC(0) Eden regions: 100->0(200)'
+            '[2026-12-03T10:00:01.006+0900][1.006s][info][gc,heap ] GC(0) Survivor regions: 10->10(20)'
+            '[2026-12-03T10:00:01.007+0900][1.007s][info][gc,heap ] GC(0) Old regions: 100->105'
+            '[2026-12-03T10:00:01.008+0900][1.008s][info][gc,heap ] GC(0) Humongous regions: 0->0'
+            '[2026-12-03T10:00:01.009+0900][1.009s][info][gc,metaspace] GC(0) Metaspace: 40000K(48000K)->40000K(48000K) NonClass: 35000K(42000K)->35000K(42000K) Class: 5000K(6000K)->5000K(6000K)'
+            '[2026-12-03T10:00:01.010+0900][1.010s][info][gc      ] GC(0) Pause Young (Normal) (G1 Evacuation Pause) 210M->115M(1000M) 10.0ms'
+            '[2026-12-03T10:00:01.011+0900][1.011s][info][gc,cpu  ] GC(0) User=0.03s Sys=0.00s Real=0.01s'
+            '[2026-12-03T10:06:01.000+0900][361.000s][info][gc,start] GC(1) Pause Young (Normal) (G1 Evacuation Pause)'
+            '[2026-12-03T10:06:01.005+0900][361.005s][info][gc,heap ] GC(1) Eden regions: 110->0(200)'
+            '[2026-12-03T10:06:01.006+0900][361.006s][info][gc,heap ] GC(1) Survivor regions: 10->10(20)'
+            '[2026-12-03T10:06:01.007+0900][361.007s][info][gc,heap ] GC(1) Old regions: 105->108'
+            '[2026-12-03T10:06:01.008+0900][361.008s][info][gc,heap ] GC(1) Humongous regions: 0->0'
+            '[2026-12-03T10:06:01.009+0900][361.009s][info][gc,metaspace] GC(1) Metaspace: 40000K(48000K)->40000K(48000K) NonClass: 35000K(42000K)->35000K(42000K) Class: 5000K(6000K)->5000K(6000K)'
+            '[2026-12-03T10:06:01.010+0900][361.010s][info][gc      ] GC(1) Pause Young (Normal) (G1 Evacuation Pause) 225M->118M(1000M) 12.0ms'
+            '[2026-12-03T10:06:01.011+0900][361.011s][info][gc,cpu  ] GC(1) User=0.04s Sys=0.00s Real=0.01s'
+        ) -join "`n") + "`n"
+        'front/logs/api/mid/task-minimal/gc.log' = "[2026-12-03T10:00:01.000+0900][1.000s][info][gc] GC(0) Pause Young (Normal) (G1 Evacuation Pause) 50M->20M(200M) 5.0ms`n"
+        'front/logs/api/mid/task-restart/gc.log' = "[2026-12-03T10:00:00.000+0900][100.000s][info][gc] Using G1`n[2026-12-03T10:05:00.000+0900][1.000s][info][gc] Using G1`n"
+        'front/logs/api/mid/task-parallel/gc.log' = (@(
+            '[2026-12-03T10:00:00.000+0900][0.000s][info][gc] Using Parallel'
+            '[2026-12-03T10:00:01.000+0900][1.000s][info][gc] GC(0) Pause Full (Ergonomics) 120M->60M(500M) 150.0ms'
+            '[2026-12-03T10:20:01.000+0900][1201.000s][info][gc] GC(1) Pause Young (Allocation Failure) 180M->70M(500M) 15.0ms'
+        ) -join "`n") + "`n"
+        'front/logs/api/mid/task-leak/gc.log' = ($leakLines.ToArray() -join "`n") + "`n"
+    })
+    $gcChartOut = Join-Path $caseDir 'gc-chart-eval.xlsx'
+    [void](& $analyzer -ZipPath $gcChartZip -OutputPath $gcChartOut -Section gc)
+    Test-WorkbookStructure $gcChartOut
+    $gcZipRead = [IO.Compression.ZipFile]::OpenRead($gcChartOut)
+    try {
+        $gcParts = @{}
+        foreach ($ent in $gcZipRead.Entries) {
+            $stR = $ent.Open()
+            try { $xd = [xml]::new(); $xd.Load($stR); $gcParts[$ent.FullName] = $xd } finally { $stR.Dispose() }
+        }
+    }
+    finally { $gcZipRead.Dispose() }
+    $gcChartSheetDef = @($gcParts['xl/workbook.xml'].workbook.sheets.sheet | Where-Object { $_.GetAttribute('name') -eq 'GCグラフ' })[0]
+    $gcWsXml = $gcParts["xl/worksheets/sheet$($gcChartSheetDef.GetAttribute('sheetId')).xml"].worksheet
+    $gcSd = $gcWsXml.sheetData
+    $gcDrwXml = $gcParts['xl/drawings/drawing1.xml']
+    $gcAnchNodes = @($gcDrwXml.SelectNodes('//*[local-name()="twoCellAnchor"]'))
+    Assert-Equal 8 $gcAnchNodes.Count 'GCグラフ: 8 つのグラフアンカーが存在'
+    $gcMergeSet = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($mc in @($gcWsXml.mergeCells.mergeCell)) { [void]$gcMergeSet.Add($mc.GetAttribute('ref')) }
+    for ($gk = 0; $gk -lt 8; $gk++) {
+        $an = $gcAnchNodes[$gk]
+        $toRow = [int]$an.SelectSingleNode('*[local-name()="to"]/*[local-name()="row"]').InnerText
+        $fromCol = [int]$an.SelectSingleNode('*[local-name()="from"]/*[local-name()="col"]').InnerText
+        $readRow = $toRow + 1
+        $evalRow = $toRow + 2
+        $isRight = ($fromCol -eq 12)
+        $lblCol = if ($isRight) { 'M' } else { 'A' }
+        $lblEnd = if ($isRight) { 'N' } else { 'B' }
+        $valCol = if ($isRight) { 'O' } else { 'C' }
+        $detCol = if ($isRight) { 'P' } else { 'D' }
+        $endCol = if ($isRight) { 'X' } else { 'L' }
+        Assert-Equal '読み取れること' (Get-CellText $gcSd "$lblCol$readRow") "GCグラフ[$gk]: グラフ直下に読み取れることラベル"
+        Assert-Equal '評価' (Get-CellText $gcSd "$lblCol$evalRow") "GCグラフ[$gk]: グラフ直下に評価ラベル"
+        Assert-Equal $true $gcMergeSet.Contains("${lblCol}${readRow}:${lblEnd}${readRow}") "GCグラフ[$gk]: 読み取りラベル結合"
+        Assert-Equal $true $gcMergeSet.Contains("${valCol}${readRow}:${endCol}${readRow}") "GCグラフ[$gk]: 読み取り本文結合"
+        Assert-Equal $true $gcMergeSet.Contains("${lblCol}${evalRow}:${lblEnd}${evalRow}") "GCグラフ[$gk]: 評価ラベル結合"
+        Assert-Equal $true $gcMergeSet.Contains("${detCol}${evalRow}:${endCol}${evalRow}") "GCグラフ[$gk]: 評価詳細結合"
+        $readRowNode = @($gcSd.row | Where-Object { $_.r -eq [string]$readRow })[0]
+        $evalRowNode = @($gcSd.row | Where-Object { $_.r -eq [string]$evalRow })[0]
+        Assert-Equal '1' $readRowNode.GetAttribute('customHeight') "GCグラフ[$gk]: 読み取り行 customHeight=1"
+        Assert-Equal '1' $evalRowNode.GetAttribute('customHeight') "GCグラフ[$gk]: 評価行 customHeight=1"
+        Assert-Equal $true ([double]$readRowNode.GetAttribute('ht') -ge 20.0) "GCグラフ[$gk]: 読み取り行高さ >= 20pt"
+        Assert-Equal $true ([double]$evalRowNode.GetAttribute('ht') -ge 20.0) "GCグラフ[$gk]: 評価行高さ >= 20pt"
+        $readCell = @($readRowNode.c | Where-Object { $_.r -eq "$valCol$readRow" })[0]
+        $badgeCell = @($evalRowNode.c | Where-Object { $_.r -eq "$valCol$evalRow" })[0]
+        $detCell = @($evalRowNode.c | Where-Object { $_.r -eq "$detCol$evalRow" })[0]
+        $readF = $readCell.SelectSingleNode('*[local-name()="f"]').InnerText
+        $readV = $readCell.SelectSingleNode('*[local-name()="v"]').InnerText
+        $badgeF = $badgeCell.SelectSingleNode('*[local-name()="f"]').InnerText
+        $badgeV = $badgeCell.SelectSingleNode('*[local-name()="v"]').InnerText
+        $detF = $detCell.SelectSingleNode('*[local-name()="f"]').InnerText
+        $detV = $detCell.SelectSingleNode('*[local-name()="v"]').InnerText
+        Assert-Equal $true ($readF -like "*INDEX(*GcJvmNo-1)*8+$($gk + 1))*") "GCグラフ[$gk]: 読み取り INDEX 数式 ($readF)"
+        Assert-Equal $true ($badgeF -like "*INDEX(*GcJvmNo-1)*8+$($gk + 1))*") "GCグラフ[$gk]: 評価バッジ INDEX 数式 ($badgeF)"
+        Assert-Equal $true ($detF -like "*INDEX(*GcJvmNo-1)*8+$($gk + 1))*") "GCグラフ[$gk]: 評価詳細 INDEX 数式 ($detF)"
+        Assert-Equal $true ($readV.Length -gt 0 -and $badgeV.Length -gt 0 -and $detV.Length -gt 0) "GCグラフ[$gk]: キャッシュ値あり"
+    }
+    Assert-Equal '4' $gcParts['xl/styles.xml'].styleSheet.dxfs.GetAttribute('count') 'GCグラフ: styles.xml に dxf 4 件'
+    $gcCfNode = $gcWsXml.SelectSingleNode('*[local-name()="conditionalFormatting"]')
+    Assert-Equal $true ($null -ne $gcCfNode -and $gcCfNode.GetAttribute('sqref') -eq 'C24 O24 C45 O45 C66 O66 C87 O87') 'GCグラフ: 8 つの評価バッジに条件付き書式'
+
+    # 参照表 (■ グラフ別の読み取り・評価一覧) の全 JVM × 8 グラフを検証
+    $gcAnMap = @{}
+    $gcRepSheets = Read-Report $gcChartOut
+    foreach ($rw in (Get-TableRows $gcRepSheets['GC分析'])) { $gcAnMap[$rw['ECS タスクID']] = $rw['総合評価'] }
+    $rankMap = @{ '評価不可' = -1; '良好' = 0; '注意' = 1; '警告' = 2; '重大' = 3 }
+    $evalMap = @{}
+    $inEvalTbl = $false
+    foreach ($xr in $gcSd.row) {
+        $aTxt = if ($null -ne $xr.FirstChild) { $xr.FirstChild.InnerText } else { '' }
+        if ($aTxt -like '■ グラフ別の読み取り・評価一覧*') { $inEvalTbl = $true; continue }
+        if (-not $inEvalTbl -or $aTxt -eq 'No') { continue }
+        $byCol = @{}
+        foreach ($cc in $xr.c) { $byCol[($cc.r -replace '\d+$')] = $cc.InnerText }
+        $taskKey = ($byCol['B'] -split ' / ')[-1]
+        if (-not $evalMap.ContainsKey($taskKey)) { $evalMap[$taskKey] = [System.Collections.Generic.List[object]]::new() }
+        $evalMap[$taskKey].Add([pscustomobject]@{ Title = $byCol['F']; Badge = $byCol['I']; Reading = $byCol['J']; Eval = $byCol['R'] })
+        foreach ($txt in @($byCol['J'], $byCol['R'])) {
+            Assert-Equal $false ($txt.Contains('- ms') -or $txt.Contains('-%') -or $txt.Contains('- MB') -or $txt.Contains('- 秒') -or $txt.Contains('-0.0')) "GCグラフ[$taskKey / $($byCol['F'])]: 欠測記号・-0.0 なし ($txt)"
+        }
+        Assert-Equal $true ($rankMap[$byCol['I']] -le $rankMap[$gcAnMap[$taskKey]]) "GCグラフ[$taskKey / $($byCol['F'])]: 評価 ($($byCol['I'])) <= 総合評価 ($($gcAnMap[$taskKey]))"
+    }
+    Assert-Equal 6 $evalMap.Count 'GCグラフ: 参照表に 6 JVM 分を出力'
+    Assert-Equal '重大,重大,重大,重大,重大,良好,重大,警告' ((@($evalMap['task-crit'] | ForEach-Object { $_.Badge })) -join ',') 'GCグラフ: task-crit の 8 グラフ評価'
+    Assert-Equal '良好,良好,良好,良好,良好,良好,良好,良好' ((@($evalMap['task-good'] | ForEach-Object { $_.Badge })) -join ',') 'GCグラフ: task-good の 8 グラフ評価'
+    Assert-Equal '良好,評価不可,良好,良好,評価不可,評価不可,評価不可,評価不可' ((@($evalMap['task-minimal'] | ForEach-Object { $_.Badge })) -join ',') 'GCグラフ: task-minimal (単発・最小ログ) の 8 グラフ評価'
+    Assert-Equal '評価不可,評価不可,評価不可,評価不可,評価不可,評価不可,評価不可,評価不可' ((@($evalMap['task-restart'] | ForEach-Object { $_.Badge })) -join ',') 'GCグラフ: task-restart (再起動のみ) は全 8 グラフ評価不可'
+    Assert-Equal $true $evalMap['task-restart'][0].Reading.Contains('再起動') 'GCグラフ: task-restart のヒープ欄に再起動の注記'
+    Assert-Equal '注意' $evalMap['task-parallel'][2].Badge 'GCグラフ: Parallel GC 短期 Full GC の停止時間評価は注意'
+    Assert-Equal '注意' $evalMap['task-parallel'][3].Badge 'GCグラフ: Parallel GC 短期 Full GC の回数評価は注意'
+    Assert-Equal '重大' $evalMap['task-leak'][0].Badge 'GCグラフ: task-leak のヒープ使用量で増加傾向 (24h 以内 90% 到達) を重大判定'
+    Assert-Equal '重大' $evalMap['task-leak'][1].Badge 'GCグラフ: task-leak の領域別使用量で Old 増加傾向を連動判定'
+    # 初期表示 JVM (task-crit) のキャッシュ値が参照表と一致する
+    $c24Node = $gcSd.SelectSingleNode('*[local-name()="row" and @r="24"]/*[local-name()="c" and @r="C24"]/*[local-name()="v"]')
+    $c23Node = $gcSd.SelectSingleNode('*[local-name()="row" and @r="23"]/*[local-name()="c" and @r="C23"]/*[local-name()="v"]')
+    Assert-Equal '重大' $c24Node.InnerText 'GCグラフ: 初期表示 C24 バッジが task-crit (重大)'
+    Assert-Equal $evalMap['task-crit'][0].Reading $c23Node.InnerText 'GCグラフ: 初期表示 C23 読み取り値が参照表と一致'
+    Invoke-BothModes $gcChartZip 'GCグラフ評価 C#/PS 一致' @{ Section = @('gc') }
+
     # 配置スクリプトの構文・PowerShell 5.1 互換性・文字コード (UTF-8 BOM / bat の ASCII+CRLF) を検証する
     $ps7AstTypes = @('TernaryExpressionAst', 'PipelineChainAst')
     foreach ($rel in 'Invoke-LogAnalysis.ps1', 'Invoke-LogAnalysisGui.ps1', 'LogArchive.ps1', 'tests/Test-LogAnalysis.ps1') {
