@@ -380,7 +380,9 @@ function Update-ListEstimate {
         }
         $all = @($script:State.ListSamples | Where-Object { $_.Kind -eq $k.Kind })
         $sel = @($all | Where-Object { $conts -contains $_.Container -and $svcs -contains $_.Service })
-        $fallback = (Measure-ListRows @($all | ForEach-Object { $_.Sample })).Density
+        $allM = Measure-ListRows @($all | ForEach-Object { $_.Sample })
+        $fallback = -1.0
+        if ($allM.HasDensity) { $fallback = $allM.Density }
         $m = Measure-ListRows @($sel | ForEach-Object { $_.Sample }) $fallback
         $est = Get-ListTimeEstimate $k.Kind $mode $m.Rows $cal
         Set-ListLimitItems $combo $est.Items $prev
@@ -388,9 +390,8 @@ function Update-ListEstimate {
             $noteLbl.Text = '出力対象に該当するファイルがありません。'
             continue
         }
-        $rowsText = '推定'
-        if ($m.Exact) { $rowsText = '実数' }
-        $text = ('対象 {0:N0} ファイル・約 {1:N0} 行 ({2}: 各ファイルの先頭部分の行の密度 × ファイルサイズ)。' -f $m.Files, $m.Rows, $rowsText)
+        $basis = Format-ListRowBasis $m
+        $text = ('対象 {0:N0} ファイル・約 {1:N0} 行 ({2}: {3})。' -f $m.Files, $m.Rows, $basis.Label, $basis.Detail)
         $text += ('処理時間の目安 = 全行の読み込み・解析 + 出力する行の一覧への出力 (その他のログの解析時間は含みません)。根拠: {0}。' -f $est.Basis)
         if ($m.Rows -gt $ListExcelMaxRows) { $text += ('Excel の上限により {0:N0} 行を超える分は出力しません。' -f $ListExcelMaxRows) }
         $noteLbl.Text = $text

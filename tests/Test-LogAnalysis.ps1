@@ -1021,7 +1021,7 @@ continuation NEEDLE
     $estOut = (& $analyzer -ZipPath $featZip -OutputPath $estReport -EstimateListTime -CalibrationPath $estCal 6>&1 | Out-String)
     Assert-Equal $false (Test-Path -LiteralPath $estReport) '-EstimateListTime はレポートを出力しない'
     Assert-Equal $true $estOut.Contains('tracelog_XML一覧 (1 ファイル') "-EstimateListTime: tracelog_XML一覧 の対象ファイル (実際: $estOut)"
-    Assert-Equal $true $estOut.Contains('約 3 行 (実数)') "-EstimateListTime: 最後まで読んだファイルは実数 (List<String> の行は数えない) (実際: $estOut)"
+    Assert-Equal $true $estOut.Contains('約 3 行 (全ファイル走査済みの候補行数)') "-EstimateListTime: 最後まで読んだファイルは全ファイル走査済みの候補行数 (List<String> の行は数えない) (実際: $estOut)"
     Assert-Equal $true $estOut.Contains('accesslog一覧 (1 ファイル') '-EstimateListTime: accesslog一覧 の対象ファイル'
     Assert-Equal $true $estOut.Contains('* -MaxTraceXmlRows 0 全件') '-EstimateListTime: 既定 (全件) に印'
     Assert-Equal $true $estOut.Contains('既定値 (1 行あたり') '-EstimateListTime: 実測値がない場合は既定値'
@@ -1089,7 +1089,7 @@ continuation NEEDLE
     Assert-Equal ([long]1200) $calRunRead['trace|Expand'].Rows '実測値の行数'
     $calEst = (& $analyzer -ZipPath $calZip -OutputPath $report -Section trace -EstimateListTime -CalibrationPath $calRun 6>&1 | Out-String)
     Assert-Equal $true $calEst.Contains('に実測した 1 行あたりの時間') '-EstimateListTime は実測値を使う'
-    Assert-Equal $true $calEst.Contains('約 1,200 行 (実数)') '-EstimateListTime: 1,200 行'
+    Assert-Equal $true $calEst.Contains('約 1,200 行 (全ファイル走査済みの候補行数)') '-EstimateListTime: 1,200 行'
 
     # ------------------------------------------------------------------
     # 出力カテゴリ選択 (-Section) および GUI 選択・説明表示の検証
@@ -1302,7 +1302,7 @@ continuation NEEDLE
             if ($reqTrace.MaxTraceXmlRows -ne 0 -or $reqTrace.MaxAccessRows -ne 0) { throw "出力上限の既定が全件 (0) ではありません ($($reqTrace.MaxTraceXmlRows) / $($reqTrace.MaxAccessRows))" }
             $limText = [string]$script:Ui.TraceXmlLimit.SelectedItem
             if (-not $limText.StartsWith('全件 (約 1 行)')) { throw "tracelog_XML一覧 の出力上限の表示が想定外です ($limText)" }
-            if (-not $script:Ui.TraceXmlLimitNote.Text.Contains('対象 1 ファイル・約 1 行 (実数')) { throw "推定の説明が想定外です ($($script:Ui.TraceXmlLimitNote.Text))" }
+            if (-not $script:Ui.TraceXmlLimitNote.Text.Contains('対象 1 ファイル・約 1 行 (全ファイル走査済みの候補行数')) { throw "推定の説明が想定外です ($($script:Ui.TraceXmlLimitNote.Text))" }
             Set-ListLimitItems $script:Ui.AccessXmlLimit @([pscustomobject]@{ Limit = [long]0; Text = '全件' }, [pscustomobject]@{ Limit = [long]10000; Text = '10,000 行まで' }) 10000
             $reqLim = Get-RunRequest
             if ($reqLim.MaxAccessRows -ne 10000) { throw "選んだ出力上限が Get-RunRequest に反映されていません ($($reqLim.MaxAccessRows))" }
@@ -1399,13 +1399,23 @@ continuation NEEDLE
     function Invoke-BothModes([string]$Zip, [string]$Label, [hashtable]$Extra = @{}) {
         $fastOut = Join-Path $caseDir ('equiv-fast-' + [guid]::NewGuid().ToString('N') + '.xlsx')
         $slowOut = Join-Path $caseDir ('equiv-slow-' + [guid]::NewGuid().ToString('N') + '.xlsx')
-        $p1 = @{ ZipPath = $Zip; OutputPath = $fastOut; WarningAction = 'SilentlyContinue' } + $Extra
-        $p2 = @{ ZipPath = $Zip; OutputPath = $slowOut; WarningAction = 'SilentlyContinue' } + $Extra
-        $hostText = (& $analyzer @p1 6>&1 | Out-String)
-        Assert-Equal $false $hostText.Contains('高速化の処理 (C#) を使用できない') "$Label (C#): 高速化の処理を使用 ($hostText)"
-        $env:LOGANALYSIS_DISABLE_FAST = '1'
-        try { [void](& $analyzer @p2) }
-        finally { Remove-Item Env:\LOGANALYSIS_DISABLE_FAST -ErrorAction SilentlyContinue }
+        $p1 = @{ ZipPath = $Zip; OutputPath = $fastOut; WarningAction = 'SilentlyContinue'; Verbose = $true } + $Extra
+        $p2 = @{ ZipPath = $Zip; OutputPath = $slowOut; WarningAction = 'SilentlyContinue'; Verbose = $true } + $Extra
+        $hadPrevFastEnv = Test-Path Env:\LOGANALYSIS_DISABLE_FAST
+        $prevFastEnv = if ($hadPrevFastEnv) { $env:LOGANALYSIS_DISABLE_FAST } else { $null }
+        try {
+            Remove-Item Env:\LOGANALYSIS_DISABLE_FAST -ErrorAction SilentlyContinue
+            $out1 = (& $analyzer @p1 4>&1 6>&1 | Out-String)
+            Assert-Equal $false $out1.Contains('高速化の処理 (C#) を使用できない') "$Label (C#): 高速化の処理を使用 ($out1)"
+            Assert-Equal $true $out1.Contains('FastPath: enabled (') "$Label (C#): Verbose で C# 経路の有効化を確認 ($out1)"
+            $env:LOGANALYSIS_DISABLE_FAST = '1'
+            $out2 = (& $analyzer @p2 4>&1 6>&1 | Out-String)
+            Assert-Equal $true $out2.Contains('FastPath: disabled (') "$Label (PS): Verbose で PowerShell 経路への切替を確認 ($out2)"
+        }
+        finally {
+            if ($hadPrevFastEnv) { $env:LOGANALYSIS_DISABLE_FAST = $prevFastEnv }
+            else { Remove-Item Env:\LOGANALYSIS_DISABLE_FAST -ErrorAction SilentlyContinue }
+        }
         Assert-SameReport $fastOut $slowOut $Label
     }
 
@@ -1575,7 +1585,7 @@ continuation NEEDLE
         Assert-Equal '40,40,40,39,40,39,40,40' $flTxStyles "フラグ ($mode): ErrorFlag の false・0.0・-0・+0・00.0 は正常 (40)、0.1・00a は異常 (39)"
         $flAxStyles = @(5..8 | ForEach-Object { (Get-TableCellStyles $fl['accesslog一覧'] $_)['CA_ERRORFLG'] }) -join ','
         Assert-Equal '40,40,39,39' $flAxStyles "フラグ ($mode): CA_ERRORFLG の 0.00・-0.0 は正常 (40)、1・true は異常 (39)"
-        Assert-Equal $true ((Get-CellText $fl['tracelog_XML一覧'] 'A2').Contains('ErrorFlag 異常 (0・false・ok 等以外): 2 件')) "フラグ ($mode): 一覧の注記の異常件数"
+        Assert-Equal $true ((Get-CellText $fl['tracelog_XML一覧'] 'A2').Contains('ErrorFlag 異常 (正常値以外): 2 件')) "フラグ ($mode): 一覧の注記の異常件数"
     }
     $flOv = @((Get-SheetRows $fl['tracelog_XML概要']).ToArray())
     $flVal = @{}
@@ -1584,12 +1594,12 @@ continuation NEEDLE
     $flHdr = @($flOv | Where-Object { $_['A'] -eq '時間帯 (開始)' })[0]
     $flCols = @{}
     foreach ($k in $flHdr.Keys) { $flCols[$flHdr[$k].Replace("`n", '')] = $k }
-    Assert-Equal $true $flCols.ContainsKey('異常(0・false・ok 等以外)') ('フラグの概要: 異常の列の見出しは正常値の定義と同じ範囲 (実際: ' + (@($flCols.Keys) -join ' | ') + ')')
+    Assert-Equal $true $flCols.ContainsKey('異常(正常値以外)') ('フラグの概要: 異常の列の見出しは正常値の定義と同じ範囲 (実際: ' + (@($flCols.Keys) -join ' | ') + ')')
     $flH09 = @($flOv | Where-Object { $_['A'] -match '^[0-9.]+$' -and [double]$_['A'] -eq ([datetime]'2026-12-03 09:00').ToOADate() })[0]
     $flH10 = @($flOv | Where-Object { $_['A'] -match '^[0-9.]+$' -and [double]$_['A'] -eq ([datetime]'2026-12-03 10:00').ToOADate() })[0]
     Assert-Equal '2' $flH09[$flCols['ErrorFlag=false']] 'フラグの概要: false だけの時間帯の ErrorFlag=false の件数'
-    Assert-Equal '0' $flH09[$flCols['異常(0・false・ok 等以外)']] 'フラグの概要: false だけの時間帯の異常は 0 件'
-    Assert-Equal '2' $flH10[$flCols['異常(0・false・ok 等以外)']] 'フラグの概要: 0.1・00a の時間帯の異常は 2 件'
+    Assert-Equal '0' $flH09[$flCols['異常(正常値以外)']] 'フラグの概要: false だけの時間帯の異常は 0 件'
+    Assert-Equal '2' $flH10[$flCols['異常(正常値以外)']] 'フラグの概要: 0.1・00a の時間帯の異常は 2 件'
     Assert-Equal $true ((Get-CellText $fl['tracelog_XML概要'] 'A3').Contains('0・00・0.0・-0 など')) 'フラグの概要: 注記に正常値の定義'
     Invoke-BothModes $flZip 'C# と PowerShell の一致 (フラグの正常値の判定)' @{ Section = @('trace', 'access') }
 
@@ -1689,6 +1699,436 @@ continuation NEEDLE
     $fwHits = Get-TableRows (Read-Report $report)['検索結果']
     Assert-Equal 'ＨＥＡＬＴＨ|zzz' (($fwHits | ForEach-Object { $_['一致した検索文字列'] }) -join '|') '全角英字を含む複数の検索語: 一致した行と一致した文字列'
     Invoke-BothModes $fwZip 'C# と PowerShell の一致 (全角英字の検索語)' @{ Section = 'core'; SearchText = @('ＨＥＡＬＴＨ', 'zzz') }
+
+    # ------------------------------------------------------------------
+    # (8) B1〜B8 / E1〜E4 / I1〜I3 / P1〜P3 / R1〜R9 追加回帰テスト
+    # ------------------------------------------------------------------
+    function Assert-MustThrow([scriptblock]$Action, [string]$Label, [string]$ExpectedSubstr = '') {
+        $thrown = $null
+        try { & $Action } catch { $thrown = $_.Exception.Message }
+        Assert-Equal $true ($null -ne $thrown) "$Label : 例外が発生すること"
+        if ($ExpectedSubstr.Length -gt 0) {
+            Assert-Equal $true $thrown.Contains($ExpectedSubstr) "$Label : 例外メッセージに '$ExpectedSubstr' を含む (実際: $thrown)"
+        }
+    }
+
+    # B1: -CalibrationPath と ZIP / 出力レポート (明示・相対・暗黙 .xlsx) / 作業フォルダー / 管理ファイル / 既存ディレクトリの衝突を無条件拒否
+    $b1Dir = Join-Path $caseDir 'b1'
+    [void][IO.Directory]::CreateDirectory($b1Dir)
+    $b1Zip999 = Join-Path $b1Dir 'b1-999.zip'
+    $b1Zip1000 = Join-Path $b1Dir 'b1-1000.zip'
+    $b1Sb = [Text.StringBuilder]::new()
+    for ($i = 0; $i -lt 999; $i++) { [void]$b1Sb.AppendLine(('2026-12-03 10:00:{0:D2}.000,<log><CA_ERRORFLG>0</CA_ERRORFLG><id>{1}</id></log>' -f ($i % 60), $i)) }
+    New-LogZip $b1Zip999 @{ 'front/logs/api/accesslog-1' = $b1Sb.ToString() }
+    [void]$b1Sb.AppendLine('2026-12-03 10:00:59.000,<log><CA_ERRORFLG>0</CA_ERRORFLG><id>999</id></log>')
+    New-LogZip $b1Zip1000 @{ 'front/logs/api/accesslog-1' = $b1Sb.ToString() }
+    $b1Hash999 = (Get-FileHash -LiteralPath $b1Zip999 -Algorithm SHA256).Hash
+    $b1Hash1000 = (Get-FileHash -LiteralPath $b1Zip1000 -Algorithm SHA256).Hash
+    $b1Out = Join-Path $b1Dir 'rep.xlsx'
+    $b1OutNoExt = Join-Path $b1Dir 'rep'
+    $b1Work = Join-Path $b1Dir 'wk'
+    [IO.File]::WriteAllText($b1Out, 'KEEP-OUT', [Text.Encoding]::UTF8)
+    $b1OutHash = (Get-FileHash -LiteralPath $b1Out -Algorithm SHA256).Hash
+    foreach ($pair in @(@($b1Zip999, $b1Hash999, '999行'), @($b1Zip1000, $b1Hash1000, '1000行'))) {
+        $zp = $pair[0]; $zh = $pair[1]; $tag = $pair[2]
+        Assert-MustThrow { & $analyzer -ZipPath $zp -OutputPath $b1Out -WorkPath $b1Work -Section access -CalibrationPath $zp } "B1 ($tag): Cal==Zip" '-CalibrationPath'
+        Assert-MustThrow { & $analyzer -ZipPath $zp -OutputPath $b1Out -WorkPath $b1Work -Section access -CalibrationPath $b1Out } "B1 ($tag): Cal==Out" '-CalibrationPath'
+        Assert-MustThrow { & $analyzer -ZipPath $zp -OutputPath $b1OutNoExt -WorkPath $b1Work -Section access -CalibrationPath $b1Out } "B1 ($tag): Cal==Out(暗黙.xlsx)" '-CalibrationPath'
+        Assert-MustThrow { & $analyzer -ZipPath $zp -OutputPath $b1Out -WorkPath $b1Work -Section access -CalibrationPath $b1Dir } "B1 ($tag): Cal==Dir" '-CalibrationPath'
+        Assert-MustThrow { & $analyzer -ZipPath $zp -OutputPath $b1Out -WorkPath $b1Work -Section access -CalibrationPath $b1Work } "B1 ($tag): Cal==WorkDir" '-CalibrationPath'
+        Assert-MustThrow { & $analyzer -ZipPath $zp -OutputPath $b1Out -WorkPath $b1Work -Section access -CalibrationPath (Join-Path $b1Work 'signature.txt') } "B1 ($tag): Cal==signature.txt" '-CalibrationPath'
+        Assert-MustThrow { & $analyzer -ZipPath $zp -OutputPath $b1Out -WorkPath $b1Work -Section access -CalibrationPath (Join-Path $b1Work '.loganalysis.lock') } "B1 ($tag): Cal==.loganalysis.lock" '-CalibrationPath'
+        Assert-MustThrow { & $analyzer -ZipPath $zp -OutputPath $b1Out -WorkPath $b1Work -Section access -CalibrationPath (Join-Path $b1Work '000001.ckpt') } "B1 ($tag): Cal==000001.ckpt" '-CalibrationPath'
+        Assert-Equal $zh (Get-FileHash -LiteralPath $zp -Algorithm SHA256).Hash "B1 ($tag): ZIP 不変"
+        Assert-Equal $b1OutHash (Get-FileHash -LiteralPath $b1Out -Algorithm SHA256).Hash "B1 ($tag): 既存出力ファイル不変"
+    }
+    Push-Location $b1Dir
+    try {
+        Assert-MustThrow { & $analyzer -ZipPath '.\b1-1000.zip' -OutputPath '.\rep.xlsx' -WorkPath '.\wk' -Section access -CalibrationPath '.\sub\..\rep.xlsx' } 'B1: 相対パス正規化衝突' '-CalibrationPath'
+    }
+    finally { Pop-Location }
+    $b1CalOk = Join-Path $b1Dir 'cal-ok.json'
+    [void](& $analyzer -ZipPath $b1Zip1000 -OutputPath $b1Out -WorkPath $b1Work -Section access -CalibrationPath $b1CalOk)
+    Assert-Equal $b1Hash1000 (Get-FileHash -LiteralPath $b1Zip1000 -Algorithm SHA256).Hash 'B1 (正常): ZIP 無傷'
+    Assert-Equal $true ((Read-Report $b1Out).ContainsKey('accesslog一覧')) 'B1 (正常): XLSX 正常'
+    Assert-Equal ([long]1000) (Read-ListCalibration $b1CalOk)['access|Expand'].Rows 'B1 (正常): JSON 保存'
+
+    # B2: 同サイズ・同 mtime で内容だけ差し替えた ZIP で古いチェックポイントを再利用しない (SHA-256)
+    $b2Zip = Join-Path $caseDir 'b2-same-meta.zip'
+    $b2Work = Join-Path $caseDir 'b2-work'
+    $b2Out1 = Join-Path $caseDir 'b2-1.xlsx'
+    $b2Out2 = Join-Path $caseDir 'b2-2.xlsx'
+    $b2Out3 = Join-Path $caseDir 'b2-3.xlsx'
+    function New-StoredZip([string]$Path, [string]$EntryName, [string]$Body, [datetime]$UtcTime) {
+        if ([IO.File]::Exists($Path)) { [IO.File]::Delete($Path) }
+        $z = [IO.Compression.ZipFile]::Open($Path, [IO.Compression.ZipArchiveMode]::Create)
+        try {
+            $e = $z.CreateEntry($EntryName, [IO.Compression.CompressionLevel]::NoCompression)
+            $e.LastWriteTime = [datetimeoffset]::new($UtcTime)
+            $bytes = [Text.UTF8Encoding]::new($false).GetBytes($Body)
+            $s = $e.Open()
+            try { $s.Write($bytes, 0, $bytes.Length) } finally { $s.Dispose() }
+        }
+        finally { $z.Dispose() }
+        [IO.File]::SetLastWriteTimeUtc($Path, $UtcTime)
+    }
+    $b2Ts = [datetime]::new(2026, 12, 3, 12, 0, 0, [DateTimeKind]::Utc)
+    New-StoredZip $b2Zip 'front/logs/api/app.log' "2026-12-03 10:00:00,000 ERROR [app] (t) message A`n" $b2Ts
+    $b2Len1 = ([IO.FileInfo]$b2Zip).Length
+    [void](& $analyzer -ZipPath $b2Zip -OutputPath $b2Out1 -WorkPath $b2Work -Section core -KeepWork)
+    $b2R1 = Get-TableRows (Read-Report $b2Out1)['AP_エラー一覧']
+    Assert-Equal $true $b2R1[0]['エラーの内容 (メッセージ)'].Contains('message A') 'B2: 初回は message A'
+    # 同じ ZIP で -OutputPath / -MaxDetailRows を変えた場合は再開する
+    $b2ResumeHost = (& $analyzer -ZipPath $b2Zip -OutputPath $b2Out2 -WorkPath $b2Work -Section core -MaxDetailRows 50 -KeepWork 6>&1 | Out-String)
+    Assert-Equal $true $b2ResumeHost.Contains('再開') "B2: 同一 ZIP は -OutputPath/-MaxDetailRows 変更でも再開 ($b2ResumeHost)"
+    # 同サイズ・同 mtime で内容だけ message B に差し替え
+    New-StoredZip $b2Zip 'front/logs/api/app.log' "2026-12-03 10:00:00,000 ERROR [app] (t) message B`n" $b2Ts
+    Assert-Equal $b2Len1 ([IO.FileInfo]$b2Zip).Length 'B2 前提: ZIP バイト長が完全一致'
+    Assert-Equal $b2Ts.Ticks ([IO.FileInfo]$b2Zip).LastWriteTimeUtc.Ticks 'B2 前提: ZIP mtime が完全一致'
+    [void](& $analyzer -ZipPath $b2Zip -OutputPath $b2Out3 -WorkPath $b2Work -Section core)
+    $b2R3 = Get-TableRows (Read-Report $b2Out3)['AP_エラー一覧']
+    Assert-Equal $true $b2R3[0]['エラーの内容 (メッセージ)'].Contains('message B') "B2: 差替後は message B を反映 (実際: $($b2R3[0]['エラーの内容 (メッセージ)']))"
+
+    # B3: フラグ内部キーと表示名の衝突 (単一値 "0 / ok"・複数値 0+ok・リテラル "(値なし)"・値なし)
+    $b3Zip = Join-Path $caseDir 'b3-flag-key.zip'
+    $b3Ax = @(
+        '2026-12-03 10:00:00.000,<log><CA_ERRORFLG>0 / ok</CA_ERRORFLG></log>',
+        '2026-12-03 10:00:01.000,<log><CA_ERRORFLG>0</CA_ERRORFLG><CA_ERRORFLG>ok</CA_ERRORFLG></log>',
+        '2026-12-03 10:00:02.000,<log><CA_ERRORFLG>(値なし)</CA_ERRORFLG></log>',
+        '2026-12-03 10:00:03.000,<log><other>x</other></log>'
+    ) -join "`n"
+    $b3Tx = @(
+        '2026-12-03 10:00:00.000,<CA><ErrorFlag>0 / ok</ErrorFlag></CA>',
+        '2026-12-03 10:00:01.000,<CA><ErrorFlag>0</ErrorFlag><ErrorFlag>ok</ErrorFlag></CA>',
+        '2026-12-03 10:00:02.000,<CA><ErrorFlag>(値なし)</ErrorFlag></CA>',
+        '2026-12-03 10:00:03.000,<CA><other>x</other></CA>'
+    ) -join "`n"
+    New-LogZip $b3Zip @{ 'front/logs/api/accesslog-1' = $b3Ax; 'front/logs/api/tracelog-1' = $b3Tx }
+    foreach ($mode in 'Raw', 'Expand') {
+        $b3Out = Join-Path $caseDir "b3-$mode.xlsx"
+        [void](& $analyzer -ZipPath $b3Zip -OutputPath $b3Out -Section trace, access -TraceXmlMode $mode -AccessXmlMode $mode -MaxTraceXmlRows 1 -MaxAccessRows 1)
+        $b3Rep = Read-Report $b3Out
+        foreach ($sn in 'accesslog概要', 'tracelog_XML概要') {
+            $rows = @((Get-SheetRows $b3Rep[$sn]).ToArray() | Where-Object { $_['D'] -eq '正常' -or $_['D'] -eq '異常' })
+            Assert-Equal 4 $rows.Length "B3 ($mode/$sn): 4 種類が衝突せず分離"
+            $byLbl = @{}
+            foreach ($rw in $rows) { $byLbl[$rw['A']] = $rw['B'] + '/' + $rw['D'] }
+            Assert-Equal '1/正常' $byLbl['(値なし)'] "B3 ($mode/$sn): 欠落は正常"
+            Assert-Equal '1/異常' $byLbl['"(値なし)" (実値)'] "B3 ($mode/$sn): リテラル (値なし) は異常"
+            Assert-Equal '1/異常' $byLbl['0 / ok (単一値)'] "B3 ($mode/$sn): 単一値 '0 / ok' は異常"
+            Assert-Equal '1/正常' $byLbl['0 / ok (複数値)'] "B3 ($mode/$sn): 複数値 0 + ok は正常"
+            $hdr = @((Get-SheetRows $b3Rep[$sn]).ToArray() | Where-Object { $_['A'] -eq '時間帯 (開始)' })[0]
+            $abnCol = @($hdr.Keys | Where-Object { $hdr[$_].Replace("`n", '') -eq '異常(正常値以外)' })[0]
+            $h10 = @((Get-SheetRows $b3Rep[$sn]).ToArray() | Where-Object { $_['A'] -match '^[0-9.]+$' })[0]
+            Assert-Equal '2' $h10[$abnCol] "B3 ($mode/$sn): 時間帯別の異常件数は 2 件"
+        }
+        Invoke-BothModes $b3Zip "B3 C#/PS 一致 ($mode)" @{ Section = @('trace', 'access'); TraceXmlMode = $mode; AccessXmlMode = $mode; MaxTraceXmlRows = 1; MaxAccessRows = 1 }
+    }
+
+    # B4: XML コメント・他要素 CDATA・PI の中の偽フラグタグを無視し、実タグの CDATA・名前空間・破損 XML のコメント除外を処理
+    $b4Zip = Join-Path $caseDir 'b4-xml-flag.zip'
+    $b4Ax = @(
+        '2026-12-03 10:00:00.000,<log><!-- <CA_ERRORFLG>1</CA_ERRORFLG> --><ok>1</ok></log>',
+        '2026-12-03 10:00:01.000,<log><msg><![CDATA[<CA_ERRORFLG>1</CA_ERRORFLG>]]></msg></log>',
+        '2026-12-03 10:00:02.000,<log><?pi <CA_ERRORFLG>1</CA_ERRORFLG> ?><ok>1</ok></log>',
+        '2026-12-03 10:00:03.000,<log><CA_ERRORFLG><![CDATA[ 1 ]]></CA_ERRORFLG></log>',
+        '2026-12-03 10:00:04.000,<log><!-- <CA_ERRORFLG>1</CA_ERRORFLG> --><broken>x</log>',
+        '2026-12-03 10:00:05.000,<log><CA_ERRORFLG>0</CA_ERRORFLG></log>'
+    ) -join "`n"
+    $b4Tx = @(
+        '2026-12-03 10:00:00.000,<CA><!-- <ErrorFlag>1</ErrorFlag> --><ok>1</ok></CA>',
+        '2026-12-03 10:00:01.000,<CA><msg><![CDATA[<ErrorFlag>1</ErrorFlag>]]></msg></CA>',
+        '2026-12-03 10:00:02.000,<CA><?pi <ErrorFlag>1</ErrorFlag> ?><ok>1</ok></CA>',
+        '2026-12-03 10:00:03.000,<CA><ErrorFlag><![CDATA[ 1 ]]></ErrorFlag></CA>',
+        '2026-12-03 10:00:04.000,<CA><!-- <ErrorFlag>1</ErrorFlag> --><broken>x</CA>',
+        '2026-12-03 10:00:05.000,<CA><ErrorFlag>0</ErrorFlag></CA>'
+    ) -join "`n"
+    New-LogZip $b4Zip @{ 'front/logs/api/accesslog-1' = $b4Ax; 'front/logs/api/tracelog-1' = $b4Tx }
+    foreach ($mode in 'Raw', 'Expand') {
+        $b4Out = Join-Path $caseDir "b4-$mode.xlsx"
+        [void](& $analyzer -ZipPath $b4Zip -OutputPath $b4Out -Section trace, access -TraceXmlMode $mode -AccessXmlMode $mode)
+        $b4Rep = Read-Report $b4Out
+        $axRowsB4 = Get-TableRows $b4Rep['accesslog一覧']
+        $txRowsB4 = Get-TableRows $b4Rep['tracelog_XML一覧']
+        $axVals = @(foreach ($rr in $axRowsB4) { if ($rr.ContainsKey('CA_ERRORFLG')) { $rr['CA_ERRORFLG'] } else { '' } }) -join ','
+        $txVals = @(foreach ($rr in $txRowsB4) { if ($rr.ContainsKey('ErrorFlag(★重要)')) { $rr['ErrorFlag(★重要)'] } else { '' } }) -join ','
+        Assert-Equal ',,,1,,0' $axVals "B4 ($mode): accesslog 実タグのみ抽出"
+        Assert-Equal ',,,1,,0' $txVals "B4 ($mode): tracelog 実タグのみ抽出"
+        Invoke-BothModes $b4Zip "B4 C#/PS 一致 ($mode)" @{ Section = @('trace', 'access'); TraceXmlMode = $mode; AccessXmlMode = $mode }
+    }
+
+    # B5: access_log 内のタイムゾーン混在 (+0900/+0800)・同値表記 (+0900/+09:00)・不正日付行のゾーン無視・TRACE 継承・再開
+    $b5Zip = Join-Path $caseDir 'b5-tz.zip'
+    $b5Mixed = @(
+        '10.0.0.1 - - [31/Feb/2026:09:00:00 -0500] "GET /bad HTTP/1.1" 200 1 "-" "Mozilla/5.0"',
+        '10.0.0.1 - - [03/Dec/2026:10:00:00 +0900] "GET /a HTTP/1.1" 200 1 "-" "Mozilla/5.0"',
+        '10.0.0.1 - - [03/Dec/2026:10:01:00 +0800] "GET /b HTTP/1.1" 200 1 "-" "Mozilla/5.0"'
+    ) -join "`n"
+    $b5Equiv = @(
+        '10.0.0.1 - - [31/Feb/2026:09:00:00 -0500] "GET /bad HTTP/1.1" 200 1 "-" "Mozilla/5.0"',
+        '10.0.0.1 - - [03/Dec/2026:10:00:00 +0900] "GET /a HTTP/1.1" 200 1 "-" "Mozilla/5.0"',
+        '10.0.0.1 - - [03/Dec/2026:10:01:00 +09:00] "GET /b HTTP/1.1" 200 1 "-" "Mozilla/5.0"'
+    ) -join "`n"
+    $b5Trace = "2026-12-03 10:00:00,000 INFO ApiAuthInterceptor RequestHeaders ok`n2026-12-03 10:01:00,000 INFO ApiAuthInterceptor RequestHeaders ok`n"
+    New-LogZip $b5Zip ([ordered]@{
+        'front/logs/svcmix/mid/t1/access_log.log' = $b5Mixed
+        'front/logs/svcmix/tracelog-10.0.0.1'     = $b5Trace
+        'front/logs/svceq/mid/t2/access_log.log'  = $b5Equiv
+        'front/logs/svceq/tracelog-10.0.0.2'      = $b5Trace
+    })
+    $b5Work = Join-Path $caseDir 'b5-work'
+    $b5Out1 = Join-Path $caseDir 'b5-1.xlsx'
+    $b5Out2 = Join-Path $caseDir 'b5-2.xlsx'
+    [void](& $analyzer -ZipPath $b5Zip -OutputPath $b5Out1 -WorkPath $b5Work -Section task -KeepWork)
+    [void](& $analyzer -ZipPath $b5Zip -OutputPath $b5Out2 -WorkPath $b5Work -Section task)
+    foreach ($bo in $b5Out1, $b5Out2) {
+        $ecs = (Read-Report $bo)['ECS突合せ']
+        $ecsNote = Get-CellText $ecs 'A2'
+        Assert-Equal $true $ecsNote.Contains('混在') "B5: 混在注記 ($ecsNote)"
+        $ecsRows = @((Get-SheetRows $ecs).ToArray())
+        $pkMixAcc = @($ecsRows | Where-Object { $_['D'] -eq 'svcmix' -and "$($_['E'])".StartsWith('access_log') -and $_['B'] -eq '1' })[0]
+        $pkMixTr  = @($ecsRows | Where-Object { $_['D'] -eq 'svcmix' -and "$($_['E'])".StartsWith('tracelog') -and $_['B'] -eq '1' })[0]
+        $pkEqAcc  = @($ecsRows | Where-Object { $_['D'] -eq 'svceq' -and "$($_['E'])".StartsWith('access_log') -and $_['B'] -eq '1' })[0]
+        $pkEqTr   = @($ecsRows | Where-Object { $_['D'] -eq 'svceq' -and "$($_['E'])".StartsWith('tracelog') -and $_['B'] -eq '1' })[0]
+        $hasUtc = { param($rw) $rw.ContainsKey('I') -and -not [string]::IsNullOrEmpty([string]$rw['I']) }
+        Assert-Equal $false (& $hasUtc $pkMixAcc) "B5: 混在 access_log の UTC は空欄 (実際: [$($pkMixAcc['I'])])"
+        Assert-Equal $false (& $hasUtc $pkMixTr)  "B5: 混在サービスから継承した tracelog の UTC も空欄 (実際: [$($pkMixTr['I'])])"
+        Assert-Equal $true  (& $hasUtc $pkEqAcc)  'B5: +0900 と +09:00 は同値単一オフセットで UTC 算出 (不正日付 -0500 無視)'
+        Assert-Equal ([Math]::Round(([datetime]'2026-12-03 01:00').ToOADate(), 8)) ([Math]::Round([double]$pkEqAcc['I'], 8)) 'B5: +0900/+09:00 の UTC 換算時刻は 01:00'
+        Assert-Equal $true  (& $hasUtc $pkEqTr)   'B5: 同値オフセットは tracelog へも継承'
+    }
+    Invoke-BothModes $b5Zip 'B5 C#/PS 一致' @{ Section = 'task' }
+
+    # B6: SQL 正規化で引用符付き識別子・コメント内の数字を保持し、リテラルと IN リストのみ正規化
+    $b6Zip = Join-Path $caseDir 'b6-sql.zip'
+    $b6Log = @(
+        '2026-12-03 10:00:00,000 DEBUG [org.hibernate.SQL] (t) select * from "sales-2024" where id = 1 and code in (''a'', ''b'') /* keep 123 */',
+        '2026-12-03 10:00:01,000 DEBUG [org.hibernate.SQL] (t) select * from "sales-2024" where id = 2 and code in (''c'', ''d'', ''e'') /* keep 123 */',
+        '2026-12-03 10:00:02,000 DEBUG [org.hibernate.SQL] (t) select * from "sales-2025" where id = 3 and code in (''x'', ''y'') /* keep 123 */',
+        '2026-12-03 10:00:03,000 DEBUG [org.hibernate.SQL] (t) select * from [sales-2024] where id = 10',
+        '2026-12-03 10:00:04,000 DEBUG [org.hibernate.SQL] (t) select * from [sales-2025] where id = 20',
+        '2026-12-03 10:00:05,000 DEBUG [org.hibernate.SQL] (t) select * from `sales-2024` where "a""2024" = 1',
+        '2026-12-03 10:00:06,000 DEBUG [org.hibernate.SQL] (t) select * from `sales-2025` where "a""2025" = 2'
+    ) -join "`n"
+    New-LogZip $b6Zip @{ 'front/logs/api/app.log' = $b6Log }
+    $b6Out = Join-Path $caseDir 'b6.xlsx'
+    [void](& $analyzer -ZipPath $b6Zip -OutputPath $b6Out -Section sql)
+    $b6Rows = Get-TableRows (Read-Report $b6Out)['SQL集計']
+    Assert-Equal 6 $b6Rows.Length "B6: 引用識別子 2024/2025 が別グループになり、同一識別子のリテラル差のみ集約 (実際: $($b6Rows.Length))"
+    Assert-Equal '2' $b6Rows[0]['出力回数'] 'B6: "sales-2024" の 2 件は集約'
+
+    # B7: Get-PeakText が終了日 0:00 起点 (1440 の約数でない -BucketMinutes 7 で 00:00 と 00:06 が同一バケット)
+    $b7Zip = Join-Path $caseDir 'b7-peak.zip'
+    $b7Log = @(
+        '2026-12-03 00:00:10,000 ERROR [app] (t) boom',
+        '2026-12-03 00:06:50,000 ERROR [app] (t) boom',
+        '2026-12-03 00:07:05,000 ERROR [app] (t) boom'
+    ) -join "`n"
+    New-LogZip $b7Zip @{ 'front/logs/api/app.log' = $b7Log }
+    $b7Out = Join-Path $caseDir 'b7.xlsx'
+    [void](& $analyzer -ZipPath $b7Zip -OutputPath $b7Out -Section core -BucketMinutes 7)
+    $b7An = Get-TableRows (Read-Report $b7Out)['AP_エラー分析']
+    Assert-Equal '2026/12/03 00:00 (2件)' $b7An[0]['最多発生時間帯(7 分単位)'] 'B7: -BucketMinutes 7 は 0:00 起点で 00:00 と 00:06 を同一区間'
+
+    # B8: -TraceXmlMode / -AccessXmlMode の大文字・小文字を正準化し、表記違いで再開・同一出力
+    $b8Work = Join-Path $caseDir 'b8-work'
+    $b8Out1 = Join-Path $caseDir 'b8-1.xlsx'
+    $b8Out2 = Join-Path $caseDir 'b8-2.xlsx'
+    $b8Out3 = Join-Path $caseDir 'b8-3.xlsx'
+    [void](& $analyzer -ZipPath $b4Zip -OutputPath $b8Out1 -WorkPath $b8Work -Section trace, access -TraceXmlMode expand -AccessXmlMode EXPAND -KeepWork)
+    $b8Host2 = (& $analyzer -ZipPath $b4Zip -OutputPath $b8Out2 -WorkPath $b8Work -Section trace, access -TraceXmlMode Expand -AccessXmlMode Expand -KeepWork 6>&1 | Out-String)
+    Assert-Equal $true $b8Host2.Contains('再開') "B8: expand/EXPAND と Expand で再開 ($b8Host2)"
+    Assert-SameReport $b8Out1 $b8Out2 'B8: expand/EXPAND と Expand で同一レポート'
+    $b8Host3 = (& $analyzer -ZipPath $b4Zip -OutputPath $b8Out3 -WorkPath $b8Work -Section trace, access -TraceXmlMode raw -AccessXmlMode RAW 6>&1 | Out-String)
+    Assert-Equal $false $b8Host3.Contains('再開') 'B8: Expand -> raw 切替時は再解析'
+    Assert-Equal $true ((Get-CellText (Read-Report $b8Out1)['accesslog一覧'] 'A2').Contains('XML を Excel 表に展開')) 'B8: expand が展開扱い'
+    Assert-Equal $true ((Get-CellText (Read-Report $b8Out3)['accesslog一覧'] 'A2').Contains('XML は文字列のまま')) 'B8: raw が文字列扱い'
+
+    # E1/E2: 大文字小文字差サービス (API/api) の GC 期間外減算 & access_log の '|' 含有 IP トークン
+    $e12Zip = Join-Path $caseDir 'e12.zip'
+    $e1GcPrev = "[2026-12-02T10:00:00.000+0900][0.000s][info][gc] Using G1`n[2026-12-02T10:00:01.000+0900][1.000s][info][gc] GC(1) Pause Young (Normal) (G1 Evacuation Pause) 50M->20M(100M) 5.0ms`n"
+    $e1GcCurr = "[2026-12-03T10:00:00.000+0900][0.000s][info][gc] Using G1`n[2026-12-03T10:00:01.000+0900][1.000s][info][gc] GC(1) Pause Young (Normal) (G1 Evacuation Pause) 50M->20M(100M) 5.0ms`n"
+    $e2Acc = "10.0.0.1|proxy - - [03/Dec/2026:10:00:00 +0900] `"GET /ok HTTP/1.1`" 200 10 `"-`" `"Mozilla/5.0`"`n"
+    $e12Entries = [System.Collections.Generic.Dictionary[string,object]]::new([System.StringComparer]::Ordinal)
+    $e12Entries.Add('front/logs/API/mid/current/gc.log', $e1GcPrev)
+    $e12Entries.Add('front/logs/api/mid/current/gc.log', $e1GcCurr)
+    $e12Entries.Add('front/logs/API/mid/current/access_log.log', $e2Acc)
+    New-LogZip $e12Zip $e12Entries
+    $e12Out = Join-Path $caseDir 'e12.xlsx'
+    [void](& $analyzer -ZipPath $e12Zip -OutputPath $e12Out -Section core, gc, mwaccess)
+    $e12Rep = Read-Report $e12Out
+    $e12Files = Get-TableRows $e12Rep['対象ファイル']
+    $e12ByZip = [System.Collections.Generic.Dictionary[string,object]]::new([System.StringComparer]::Ordinal)
+    foreach ($fr in $e12Files) { $e12ByZip[$fr['zip 内のパス']] = $fr }
+    Assert-Equal '0' $e12ByZip['front/logs/API/mid/current/gc.log']['GCイベント数'] 'E1: 前日 GC ファイル (API) の GCイベント数は 0 (別ファイルから減算しない)'
+    Assert-Equal '1' $e12ByZip['front/logs/api/mid/current/gc.log']['GCイベント数'] 'E1: 当日 GC ファイル (api) の GCイベント数は 1'
+    $e12Det = Get-TableRows $e12Rep['MWアクセス_詳細集計']
+    Assert-Equal '10.0.0.1|proxy' $e12Det[0]['送信元IPアドレス'] 'E2: | を含む送信元トークンが破損しない'
+    Assert-Equal '200' $e12Det[0]['ステータスコード'] 'E2: | を含んでもステータスコードが正常'
+    Invoke-BothModes $e12Zip 'E1/E2 C#/PS 一致' @{ Section = @('core', 'gc', 'mwaccess') }
+
+    # I1: Save-ListCalibration の並行書き込み保存・破損 JSON 保護・ロックタイムアウト
+    $i1Dir = Join-Path $caseDir 'i1'
+    [void][IO.Directory]::CreateDirectory($i1Dir)
+    $i1Cal = Join-Path $i1Dir 'cal.json'
+    $psExe = (Get-Process -Id $PID).Path
+    $laPath = Join-Path $toolRoot 'LogArchive.ps1'
+    $j1 = Start-Process -FilePath $psExe -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', ". '$laPath'; for (`$i=0; `$i -lt 5; `$i++) { Save-ListCalibration '$i1Cal' ('kA|' + `$i) 0.1 0.02 1000 }") -PassThru -WindowStyle Hidden
+    $j2 = Start-Process -FilePath $psExe -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', ". '$laPath'; for (`$i=0; `$i -lt 5; `$i++) { Save-ListCalibration '$i1Cal' ('kB|' + `$i) 0.2 0.03 2000 }") -PassThru -WindowStyle Hidden
+    $j1.WaitForExit(); $j2.WaitForExit()
+    Assert-Equal 0 $j1.ExitCode 'I1: 子プロセス 1 正常終了'
+    Assert-Equal 0 $j2.ExitCode 'I1: 子プロセス 2 正常終了'
+    $i1Data = Read-ListCalibration $i1Cal
+    Assert-Equal 10 $i1Data.Count "I1: 並行 2 プロセスの 10 キーすべて保持 (実際: $($i1Data.Count))"
+    $i1Bad = Join-Path $i1Dir 'bad.json'
+    [IO.File]::WriteAllText($i1Bad, '{broken json', [Text.Encoding]::UTF8)
+    $i1Warn = @(Save-ListCalibration $i1Bad 'trace|Expand' 0.3 0.05 1500 3>&1)
+    Assert-Equal '{broken json' ([IO.File]::ReadAllText($i1Bad, [Text.Encoding]::UTF8)) 'I1: 破損 JSON を上書き破棄しない'
+    Assert-Equal $true ($i1Warn.Count -gt 0) 'I1: 破損 JSON で警告を出力'
+    $i1LockPath = $i1Cal + '.lock'
+    $heldLock = [IO.FileStream]::new($i1LockPath, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+    try {
+        $i1LockWarn = @(Save-ListCalibration $i1Cal 'kC|0' 0.5 0.05 1000 -LockTimeoutMs 150 3>&1)
+        Assert-Equal $true ($i1LockWarn.Count -gt 0) 'I1: ロック競合タイムアウトで例外を投げず警告'
+    }
+    finally { $heldLock.Dispose() }
+
+    # I2 & P3: Measure-ListRows の Eof+未読外挿・HasDensity 判定・gzip 展開長 & Get-ListFileSamples の厳密ストリーム予算
+    $i2EofUnread = Measure-ListRows @(
+        [pscustomobject]@{ Size = 100.0; ReadBytes = 100; Rows = 2; Eof = $true; IsGz = $false },
+        [pscustomobject]@{ Size = 100.0; ReadBytes = 0;   Rows = 0; Eof = $false; IsGz = $false }
+    )
+    Assert-Equal ([long]4) $i2EofUnread.Rows 'I2: Eof ファイルの密度で未読ファイルを外挿'
+    Assert-Equal $true $i2EofUnread.HasDensity 'I2: HasDensity=$true'
+    Assert-Equal $false $i2EofUnread.Exact 'I2: 未読ありは Exact=$false'
+    $i2Zero = Measure-ListRows @([pscustomobject]@{ Size = 100.0; ReadBytes = 100; Rows = 0; Eof = $true; IsGz = $false })
+    Assert-Equal $true ($i2Zero.HasDensity -and $i2Zero.Density -eq 0.0) 'I2: 実測 0 行は HasDensity=$true, Density=0'
+    $i2NoData = Measure-ListRows @([pscustomobject]@{ Size = 100.0; ReadBytes = 0; Rows = 0; Eof = $false; IsGz = $false })
+    Assert-Equal $false $i2NoData.HasDensity 'I2: 0 バイト読込は HasDensity=$false'
+    Assert-Equal '根拠不足 (未読あり)' (Format-ListRowBasis $i2NoData).Label 'R4: 根拠不足ラベル'
+    $i2GzEof = Measure-ListRows @([pscustomobject]@{ Size = 800.0; ReadBytes = 123; Rows = 3; Eof = $true; IsGz = $true })
+    Assert-Equal ([long]123) $i2GzEof.Bytes 'I2: gzip 全読時は仮定倍率ではなく実際の展開後サイズ'
+    $p3Zip = Join-Path $caseDir 'p3-budget.zip'
+    New-LogZip $p3Zip ([ordered]@{
+        'front/logs/api/accesslog-1'    = ("2026-12-03 10:00:00.000,<a/>`n" + ('x' * 400) + "`n")
+        'front/logs/api/accesslog-2'    = ''
+        'front/logs/api/accesslog-3'    = '2026-12-03 10:00:00.000,<b/>'
+        'front/logs/api/accesslog-4.gz' = ("2026-12-03 10:00:00.000,<c/>`n" + ('y' * 400) + "`n")
+    })
+    $p3Zr = [IO.Compression.ZipFile]::OpenRead($p3Zip)
+    try {
+        $p3Budget = 120L
+        $p3Samples = Get-ListFileSamples -Entries @($p3Zr.Entries) -SamplePerFile 64 -SampleBudget $p3Budget
+        $p3TotalStream = [long]0
+        foreach ($ps in $p3Samples) { $p3TotalStream += [long]$ps.StreamBytes }
+        Assert-Equal $true ($p3TotalStream -le $p3Budget) "P3: StreamBytes 合計 ($p3TotalStream) <= Budget ($p3Budget)"
+    }
+    finally { $p3Zr.Dispose() }
+
+    # I3: 親プロセスの LOGANALYSIS_DISABLE_FAST 値 (未設定 / '1' / 'other') が Invoke-BothModes 後に復元される
+    foreach ($val in @($null, '1', 'other')) {
+        if ($null -eq $val) { Remove-Item Env:\LOGANALYSIS_DISABLE_FAST -ErrorAction SilentlyContinue }
+        else { $env:LOGANALYSIS_DISABLE_FAST = $val }
+        try {
+            Invoke-BothModes $fwZip "I3 親環境変数復元 ($val)" @{ Section = 'core'; SearchText = @('zzz') }
+            if ($null -eq $val) { Assert-Equal $false (Test-Path Env:\LOGANALYSIS_DISABLE_FAST) 'I3: 未設定へ復元' }
+            else { Assert-Equal $val $env:LOGANALYSIS_DISABLE_FAST "I3: '$val' へ復元" }
+        }
+        finally { Remove-Item Env:\LOGANALYSIS_DISABLE_FAST -ErrorAction SilentlyContinue }
+    }
+
+    # P2: MWアクセス_詳細集計 の top-K 境界 (K=1 / K=3 / 全件) と C#/PS 一致
+    $p2Zip = Join-Path $caseDir 'p2-mw.zip'
+    $p2Sb = [Text.StringBuilder]::new()
+    foreach ($h in 12, 10, 11) {
+        foreach ($ip in '10.0.0.3', '10.0.0.1', '10.0.0.2') {
+            [void]$p2Sb.AppendLine(('{0} - - [03/Dec/2026:{1:D2}:00:00 +0900] "GET /a HTTP/1.1" 200 1 "-" "Mozilla/5.0"' -f $ip, $h))
+            [void]$p2Sb.AppendLine(('{0} - - [03/Dec/2026:{1:D2}:00:01 +0900] "GET /a HTTP/1.1" 200 1 "-" "Apache-HttpClient/4.5"' -f $ip, $h))
+        }
+    }
+    New-LogZip $p2Zip @{ 'front/logs/api/mid/t1/access_log.log' = $p2Sb.ToString() }
+    foreach ($kLim in 1, 3, 50) {
+        $p2Out = Join-Path $caseDir "p2-$kLim.xlsx"
+        [void](& $analyzer -ZipPath $p2Zip -OutputPath $p2Out -Section mwaccess -MaxMwAccessRows $kLim)
+        $p2Rows = Get-TableRows (Read-Report $p2Out)['MWアクセス_詳細集計']
+        Assert-Equal ([Math]::Min(18, $kLim)) $p2Rows.Length "P2 (K=$kLim): 出力行数"
+        Assert-Equal 'JMeter' $p2Rows[0]['リクエスト区分'] "P2 (K=$kLim): 先頭は JMeter"
+        Assert-Equal '10.0.0.1' $p2Rows[0]['送信元IPアドレス'] "P2 (K=$kLim): 先頭 IP は 10.0.0.1"
+        if ($kLim -lt 18) {
+            Assert-Equal $true ((Get-CellText (Read-Report $p2Out)['MWアクセス_詳細集計'] 'A2').Contains('18 行のうち')) "P2 (K=$kLim): 注記の総行数は 18"
+        }
+        Invoke-BothModes $p2Zip "P2 C#/PS 一致 (K=$kLim)" @{ Section = 'mwaccess'; MaxMwAccessRows = $kLim }
+    }
+
+    # R1 & R8: HTTP 1xx/ステータス不明の表現 & ELB-HealthChecker vs curl /healthcheck の 503 区別
+    $r1Zip = Join-Path $caseDir 'r1-http.zip'
+    $r1Acc = @(
+        '10.0.0.1 - - [03/Dec/2026:10:00:00 +0900] "GET /ok HTTP/1.1" 200 10 "-" "Apache-HttpClient/4.5"',
+        '10.0.0.1 - - [03/Dec/2026:10:00:01 +0900] "GET /ws HTTP/1.1" 101 0 "-" "Apache-HttpClient/4.5"',
+        '10.0.0.1 - - [03/Dec/2026:10:00:02 +0900] "GET /broken HTTP/1.1" - 0 "-" "Apache-HttpClient/4.5"',
+        '10.0.0.2 - - [03/Dec/2026:10:00:03 +0900] "GET /healthcheck HTTP/1.1" 503 0 "-" "curl/8.0"'
+    ) -join "`n"
+    New-LogZip $r1Zip @{ 'front/logs/api/mid/t1/access_log.log' = $r1Acc }
+    $r1Out = Join-Path $caseDir 'r1.xlsx'
+    [void](& $analyzer -ZipPath $r1Zip -OutputPath $r1Out -Section core, mwaccess)
+    $r1Sum = (Read-Report $r1Out)['サマリー']
+    $r1Http = Get-OverviewText $r1Sum 'HTTP 応答'
+    Assert-Equal $false $r1Http.Contains('すべて 2xx / 3xx で応答しています') "R1: 1xx/不明混在時に全成功と断定しない ($r1Http)"
+    Assert-Equal $true ($r1Http.Contains('1xx 1 件') -and $r1Http.Contains('ステータス不明 1 件')) "R1: 1xx とステータス不明の内訳 ($r1Http)"
+    Assert-Equal $false $r1Http.Contains('ELB がタスクを異常と判定した可能性') "R8: curl /healthcheck のみの 503 で ELB 異常判定と書かない ($r1Http)"
+    Assert-Equal $true $r1Http.Contains('ELB-HealthChecker による応答ではありません') "R8: 非 ELB の明示 ($r1Http)"
+    Assert-Equal $true $r1Sum.InnerText.Contains('その他・不明 (1xx・ステータス不明) が 2 件') 'R1: サマリー MW 表にその他・不明の脚注'
+    Invoke-BothModes $r1Zip 'R1/R8 C#/PS 一致' @{ Section = @('core', 'mwaccess') }
+
+    # R2: 対象期間内に測定記録のない GC JVM を「評価不可」とし、-%/- ms を出さない (再起動のみは警告のまま)
+    $r2Zip = Join-Path $caseDir 'r2-gc.zip'
+    New-LogZip $r2Zip ([ordered]@{
+        'front/logs/api/mid/task-prev/gc.log'    = "[2026-12-02T10:00:00.000+0900][0.000s][info][gc] Using G1`n[2026-12-02T10:00:01.000+0900][1.000s][info][gc] GC(1) Pause Young (Normal) (G1 Evacuation Pause) 50M->20M(100M) 5.0ms`n"
+        'front/logs/api/mid/task-cfg/gc.log'     = "[2026-12-03T10:00:00.000+0900][0.000s][info][gc] Using G1`n[2026-12-03T10:00:00.001+0900][0.001s][info][gc,init] Version: 17.0.10`n"
+        'front/logs/api/mid/task-restart/gc.log' = "[2026-12-03T10:00:00.000+0900][100.000s][info][gc] Using G1`n[2026-12-03T10:05:00.000+0900][1.000s][info][gc] Using G1`n"
+        'front/logs/api/mid/task-good/gc.log'    = "[2026-12-03T10:00:00.000+0900][0.000s][info][gc] Using G1`n[2026-12-03T10:00:01.000+0900][1.000s][info][gc] GC(1) Pause Young (Normal) (G1 Evacuation Pause) 40M->20M(200M) 5.0ms`n[2026-12-03T10:10:01.000+0900][601.000s][info][gc] GC(2) Pause Young (Normal) (G1 Evacuation Pause) 45M->21M(200M) 6.0ms`n"
+    })
+    $r2Out = Join-Path $caseDir 'r2.xlsx'
+    [void](& $analyzer -ZipPath $r2Zip -OutputPath $r2Out -Section core, gc)
+    $r2Rep = Read-Report $r2Out
+    $r2An = @{}
+    foreach ($rw in (Get-TableRows $r2Rep['GC分析'])) { $r2An[$rw['ECS タスクID']] = $rw['総合評価'] }
+    Assert-Equal '評価不可' $r2An['task-prev'] 'R2: 前日のみの GC は評価不可'
+    Assert-Equal '評価不可' $r2An['task-cfg'] 'R2: 設定のみの GC は評価不可'
+    Assert-Equal '警告'     $r2An['task-restart'] 'R2: 再起動のみの JVM は警告'
+    Assert-Equal '良好'     $r2An['task-good'] 'R2: 正常測定ありは良好'
+    $r2Finds = Get-TableRows $r2Rep['GC所見']
+    Assert-Equal $false (@($r2Finds | Where-Object { $_['状況 (詳細な説明)'].Contains('-%') -or $_['状況 (詳細な説明)'].Contains('- ms') }).Count -gt 0) 'R2: GC所見に -% や - ms を含まない'
+    $r2GcOv = Get-OverviewText $r2Rep['サマリー'] 'GC'
+    Assert-Equal $true $r2GcOv.Contains('評価不可 2 個') "R2: サマリー GC 総合評価に評価不可 2 個 ($r2GcOv)"
+
+    # R3: スキップされた未読ファイルを「時刻なし」「最後まで読んでいます」と誤記しない
+    $r3TimeNote = Get-OverviewText $sCore['サマリー'] '時刻の範囲'
+    $r3ReadNote = Get-OverviewText $sCore['サマリー'] '読み込み'
+    Assert-Equal $true ($r3TimeNote.Contains('5 / 5 です') -and $r3TimeNote.Contains('読み込みを省略した 1 ファイル')) "R3: スキップ分を分母から除外 ($r3TimeNote)"
+    Assert-Equal $false $r3TimeNote.Contains('時刻のない 1 ファイル') "R3: スキップを時刻なしと呼ばない ($r3TimeNote)"
+    Assert-Equal $true $r3ReadNote.Contains('読み込みを省略した 1 ファイルは未読') "R3: 未読を明記 ($r3ReadNote)"
+
+    # R5 & R7 & E4: サマリー ■ 解析条件の customHeight/ht 設定 & ECS突合せ / タスク負荷グラフ の「均等配分との比」
+    $r5InCond = $false
+    $r5CondRows = New-Object System.Collections.Generic.List[object]
+    foreach ($xr in $tr['サマリー'].row) {
+        $aText = if ($null -ne $xr.FirstChild) { $xr.FirstChild.InnerText } else { '' }
+        if ($aText -eq '■ 解析条件') { $r5InCond = $true; continue }
+        if ($aText.StartsWith('■ ')) { $r5InCond = $false; continue }
+        if ($r5InCond -and $aText -in @('対象期間', 'MW エラーの 1 行マージ', 'タスク負荷分散')) { $r5CondRows.Add($xr) }
+    }
+    Assert-Equal 3 $r5CondRows.Count 'R5: 解析条件の長文行 3 件を取得'
+    foreach ($cr in $r5CondRows) {
+        Assert-Equal '1' $cr.GetAttribute('customHeight') "R5: $($cr.FirstChild.InnerText) に customHeight=1"
+        Assert-Equal $true ([double]$cr.GetAttribute('ht') -ge 33.0) "R5: $($cr.FirstChild.InnerText) の ht >= 33pt (実際: $($cr.GetAttribute('ht')))"
+    }
+    $r7EcsText = $tr['ECS突合せ'].InnerText
+    Assert-Equal $true $r7EcsText.Contains("均等配分`nとの比") 'R7: ECS突合せ の見出しは「均等配分との比」'
+    Assert-Equal $false $r7EcsText.Contains("平均`nとの比") 'R7: ECS突合せ に「平均との比」が残っていない'
+    Assert-Equal $true $r7EcsText.Contains('最大 ÷ 平均') 'R7: ピーク表の「最大 ÷ 平均」は維持'
+    $r7ChText = $tr['タスク負荷グラフ'].InnerText
+    Assert-Equal $true $r7ChText.Contains("均等配分`nとの比") 'E4: タスク負荷グラフ の見出しも「均等配分との比」'
 
     # 配置スクリプトの構文・PowerShell 5.1 互換性・文字コード (UTF-8 BOM / bat の ASCII+CRLF) を検証する
     $ps7AstTypes = @('TernaryExpressionAst', 'PipelineChainAst')

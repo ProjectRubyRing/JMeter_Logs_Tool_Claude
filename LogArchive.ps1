@@ -146,24 +146,60 @@ function Get-ZipLogInventory {
     }
 }
 
+#region ---------- パス正規化 (衝突検査・共用) ----------
+
+$script:PathCmp = [System.StringComparison]::OrdinalIgnoreCase
+if ($PSVersionTable.PSVersion.Major -ge 6 -and -not $IsWindows) { $script:PathCmp = [System.StringComparison]::Ordinal }
+
+function Get-NormalizedFilePath {
+    # パスをフルパスへ正規化し、比較用に末尾の区切り記号を除く (ルート C:\ 等は維持する)
+    param([string]$Path)
+    $full = [System.IO.Path]::GetFullPath($Path)
+    $root = [System.IO.Path]::GetPathRoot($full)
+    if ($null -ne $root -and $full.Length -gt $root.Length) {
+        return $full.TrimEnd('\', '/')
+    }
+    return $full
+}
+
+function Test-SameFilePath {
+    param([string]$PathA, [string]$PathB)
+    if ([string]::IsNullOrEmpty($PathA) -or [string]::IsNullOrEmpty($PathB)) { return $false }
+    return [string]::Equals((Get-NormalizedFilePath $PathA), (Get-NormalizedFilePath $PathB), $script:PathCmp)
+}
+
+function Resolve-XmlModeName {
+    # XML 出力形式の表記を正準形 (Expand / Raw) にそろえる
+    param([string]$Mode)
+    if ($Mode -ieq 'Expand') { return 'Expand' }
+    if ($Mode -ieq 'Raw') { return 'Raw' }
+    return $Mode
+}
+
+#endregion
+
 #region ---------- 一覧 (tracelog_XML一覧 / accesslog一覧) の行数と処理時間の目安 (CLI の -EstimateListTime と GUI で共用) ----------
 # 推定のしかた:
-#   1. 行数: 対象ファイル (zip 内の tracelog / accesslog) の先頭を最大 $ListSamplePerFile バイト (合計 $ListSampleBudget バイトまで) 読み、
-#      「行頭が日時で、XML のタグを含む行」(= 一覧の 1 行になる XML の始まり) の数を数える。
-#      読んだバイト数あたりの行数を、ファイル全体の大きさ (zip エントリの展開後のサイズ。.gz は圧縮後のサイズ × $ListGzRatio) に掛けて推定する。
-#      ファイルを最後まで読めた場合は実数。
-#   2. 時間: 一覧に関する処理時間 = 全行数 × 1 行あたりの解析時間 (対象ファイルの読み込み・XML の読み取り) + 出力行数 × 1 行あたりの出力時間 (一覧への登録・シートへの書き込み)。
-#      出力行数 = min(出力上限, 全行数, Excel の上限 $ListExcelMaxRows)。1 行あたりの時間は、前回までの実行で測った値
+#   1. 候補行数: 対象ファイル (zip 内の tracelog / accesslog) の先頭を 1 ファイルあたり最大 $ListSamplePerFile バイト
+#      (合計 $ListSampleBudget バイトまで。ストリームから実際に読んだバイト数 (展開後、.gz の EOF 確認 1 バイトを含む) で管理し、予算を超えない) 読み、
+#      「行頭が日時で、同じ行に XML の開始タグを含む行」(= 一覧の候補行) の数を数える。
+#      最後まで読めたファイル (Eof) はその候補行数をそのまま足し、途中まで・未読のファイルは読んだ範囲の展開後バイトあたりの密度 × ファイルの大きさ
+#      (zip エントリの展開後のサイズ。.gz の未読・途中ファイルは圧縮後のサイズ × $ListGzRatio を仮定) で推定する。
+#      ※ 先頭に日時がない XML、開始タグが継続行にある XML、対象期間 (終了日の 0:00 ～ 終了時刻) による絞り込みは反映しないため、
+#         全ファイルを末尾まで走査できた場合も、本解析後の最終出力行数とは異なり得る。
+#   2. 時間: 一覧に関する処理時間 = 全候補行数 × 1 行あたりの解析時間 (対象ファイルの読み込み・XML の読み取り) + 出力行数 × 1 行あたりの出力時間 (一覧への登録・シートへの書き込み)。
+#      出力行数 = min(出力上限, 全候補行数, Excel の上限 $ListExcelMaxRows)。1 行あたりの時間は、前回までの実行で測った値
 #      (Invoke-LogAnalysis.ps1 が 1,000 行以上を出力したときに $ListCalibrationFile に保存) を使い、なければ既定値 ($ListDefaultCost) を使う。
 #      既定値は PowerShell 7 で測った値。Windows PowerShell 5.1 で実測値がない場合は $ListPs51Factor 倍する (目安。1 の場合は補正しない)。
 #   その他のログ (エラー・警告・GC など) の解析時間は含まない。出力上限で変わるのは「出力行数 × 出力時間」の部分のみ。
 $ListExcelMaxRows = 1048572          # 一覧シートに出力できる最大行数 (Excel の 1,048,576 行 - タイトル・注記・見出しの 4 行)
 $ListLimitCandidates = @(0, 1000000, 500000, 200000, 100000, 50000, 10000)    # 画面で選べる出力上限 (0 = 全件)
-$ListSamplePerFile = 524288          # 1 ファイルあたりに読む最大バイト数 (UTF-8 換算)
-$ListSampleBudget = 8388608          # 推定のために読む合計の最大バイト数
+$ListSamplePerFile = 524288          # 1 ファイルあたりにストリームから読む最大バイト数 (展開後)
+$ListSampleBudget = 8388608          # 推定のためにストリームから読む合計の最大バイト数 (展開後、EOF 確認の 1 バイトを含む)
 $ListGzRatio = 8.0                   # .gz の展開後のサイズの目安 (圧縮後のサイズの倍数)
 $ListPs51Factor = 1.0                # 実測値がない場合の Windows PowerShell 5.1 の補正 (既定値は PowerShell 7 での測定値。高速化の処理 (C#) を使用する場合、5.1 も同程度)
 $ListCalibrationFile = '.list-time-calibration.json'    # 実測値の保存先 (output フォルダー内)
+$ListCalibrationLockTimeoutMs = 5000 # 校正ファイル保存時のロック待機上限 (ミリ秒)
 # 既定値 (ミリ秒 / 行。Parse = 全行に掛かる時間、Out = 出力する行に掛かる時間)
 #   PowerShell 7.7 (Windows 11) で、高速化の処理 (C#) を使用して、tracelog・accesslog 各 100,000 行 (4 ファイルずつ、XML の項目 9 列 / 6 列) を解析して測った値
 #   (同じ条件の Windows PowerShell 5.1 は 0.85～1 倍程度。高速化の処理を使用できない環境では、1 回実行して実測値ができると正確になる)
@@ -179,86 +215,194 @@ $ReListLineTime = [regex]::new('^[\s\[]{0,3}(?:[A-Za-z]{3,8}\s*\]?:?\s+\[?)?(?:\
 $ReListXmlTag = [regex]::new('(?<![\w.$])<(?:[A-Za-z_][\w.:-]*[\s/>]|\?xml\s)', $archiveRegexOptions)
 
 function Get-ListFileSamples {
-    # 対象ファイル (ZipArchiveEntry の配列) の先頭を読み、ファイルごとに 読んだバイト数・一覧の行数 を数える
-    #   戻り値 (ファイルごと): FullName / Size (展開後の大きさの目安) / ReadBytes (読んだバイト数) / Rows (読んだ範囲の行数) / Eof (最後まで読めたか)
-    #   バイト数はファイルから実際に読んだ数 (行の区切りまで。CRLF・UTF-8 以外の文字コード (shift_jis など) のログでも、ファイルの大きさと同じ単位で数える)。
-    #   行は UTF-8 として読む (判定に使う日時・タグは ASCII のため、文字コードが異なっても行の数え方は変わらない)
-    param([object[]]$Entries)
-    $budget = [long]$ListSampleBudget
+    # 対象ファイル (ZipArchiveEntry の配列) の先頭を読み、ファイルごとに 読んだバイト数・候補行数を数える。
+    # 読取予算の契約:
+    #   - StreamBytes: ストリームから実際に取り出したバイト数 (展開後。.gz の EOF 確認 1 バイトを含む)。
+    #   - ReadBytes  : 密度推定に採用した完全な行のバイト数 (途中終了時は最後の LF まで。改行がない場合は読んだ範囲全体)。
+    #   - 1 ファイルあたりの StreamBytes は最大 SamplePerFile (.gz で残予算に余裕がある場合のみ EOF 確認で +1 バイト可)。
+    #   - 全ファイルの StreamBytes 合計は常に SampleBudget 以下 (読み込み途中で例外が出た場合も実読分を予算から引く)。
+    #   行は UTF-8 として読む (判定に使う日時・タグは ASCII のため、shift_jis 等でも数え方は変わらない)。
+    param(
+        [object[]]$Entries,
+        [long]$SamplePerFile = $ListSamplePerFile,
+        [long]$SampleBudget = $ListSampleBudget
+    )
+    $budget = [Math]::Max([long]0, [long]$SampleBudget)
+    $perFile = [Math]::Max([long]0, [long]$SamplePerFile)
     $utf8 = New-Object System.Text.UTF8Encoding($false)
     $result = New-Object System.Collections.Generic.List[object]
     foreach ($e in $Entries) {
         $size = [double]$e.Length
         $isGz = $e.FullName.EndsWith('.gz', [StringComparison]::OrdinalIgnoreCase)
         if ($isGz) { $size = $size * $ListGzRatio }
-        $readBytes = [long]0; $rows = [long]0; $eof = $false
-        if ($budget -gt 0) {
-            $limit = [int][Math]::Min([long]$ListSamplePerFile, $budget)
+        $readBytes = [long]0; $streamBytes = [long]0; $rows = [long]0; $eof = $false
+        if ($budget -gt 0 -and $perFile -gt 0) {
+            $limit = [int][Math]::Min([long][int]::MaxValue, [Math]::Min($perFile, $budget))
             $stream = $null
+            $total = 0
             try {
                 $stream = $e.Open()
                 if ($isGz) { $stream = New-Object System.IO.Compression.GZipStream($stream, [System.IO.Compression.CompressionMode]::Decompress) }
                 $buf = [byte[]]::new($limit)
-                $total = 0
                 while ($total -lt $limit) {
                     $n = $stream.Read($buf, $total, $limit - $total)
                     if ($n -le 0) { $eof = $true; break }
                     $total += $n
                 }
-                if (-not $eof -and $stream.ReadByte() -lt 0) { $eof = $true }      # ちょうど上限の大きさのファイル
-                $used = $total
+                $streamBytes = [long]$total
                 if (-not $eof) {
-                    # 途中まで読んだ場合は、最後の改行までを数える (改行のない長い行は、読んだ範囲を 1 行として数える)
+                    if (-not $isGz -and $total -eq $e.Length) {
+                        # 非 .gz は ZIP エントリの展開後長と一致した時点で末尾到達 (追加読取なし)
+                        $eof = $true
+                    }
+                    elseif ($isGz -and $streamBytes -lt $budget) {
+                        # .gz で残予算が 1 バイト以上ある場合のみ EOF を 1 バイト確認し、読めた分も予算に計上する
+                        $probe = $stream.ReadByte()
+                        if ($probe -lt 0) { $eof = $true }
+                        else { $streamBytes++ }
+                    }
+                }
+                $used = $total
+                if (-not $eof -and $total -gt 0) {
+                    # 途中まで読んだ場合は、最後の改行までを密度推定に使う (改行のない長い行は、読んだ範囲を 1 行として数える)
                     $lf = [Array]::LastIndexOf($buf, [byte]10, $total - 1)
                     if ($lf -ge 0) { $used = $lf + 1 }
                 }
-                $text = $utf8.GetString($buf, 0, $used)
-                if ($text.Length -gt 0 -and $text[0] -eq [char]0xFEFF) { $text = $text.Substring(1) }     # BOM
-                foreach ($line in $text.Split([char]10)) {
-                    if ($line.IndexOf([char]'<') -ge 0 -and $ReListLineTime.IsMatch($line) -and $ReListXmlTag.IsMatch($line)) { $rows++ }
+                if ($used -gt 0) {
+                    $text = $utf8.GetString($buf, 0, $used)
+                    if ($text.Length -gt 0 -and $text[0] -eq [char]0xFEFF) { $text = $text.Substring(1) }     # BOM
+                    foreach ($line in $text.Split([char]10)) {
+                        if ($line.IndexOf([char]'<') -ge 0 -and $ReListLineTime.IsMatch($line) -and $ReListXmlTag.IsMatch($line)) { $rows++ }
+                    }
                 }
-                $readBytes = $used
+                $readBytes = [long]$used
             }
-            catch { $eof = $false }
-            finally { if ($null -ne $stream) { $stream.Dispose() } }
-            $budget -= $readBytes
+            catch {
+                $eof = $false
+                if ($total -gt $streamBytes) { $streamBytes = [long]$total }
+                $readBytes = [long]0
+                $rows = [long]0
+            }
+            finally {
+                if ($null -ne $stream) { $stream.Dispose() }
+                $budget = [Math]::Max([long]0, $budget - $streamBytes)
+            }
         }
-        $result.Add([pscustomobject]@{ FullName = $e.FullName; Size = $size; ReadBytes = $readBytes; Rows = $rows; Eof = $eof })
+        $result.Add([pscustomobject]@{ FullName = $e.FullName; Size = $size; ReadBytes = $readBytes; StreamBytes = $streamBytes; Rows = $rows; Eof = $eof; IsGz = $isGz })
     }
     return $result.ToArray()
 }
 
 function Measure-ListRows {
-    # ファイルごとの読み取り結果 (Get-ListFileSamples) から、一覧の全行数を推定する
-    #   最後まで読めたファイルは実数、途中まで・読めなかったファイルは読んだ部分の行の密度 (行数 / バイト数) × ファイルの大きさ
-    #   (対象のファイルをどれも途中までしか読めなかった場合は $FallbackDensity を使う)
-    #   戻り値: Rows (推定行数) / Files / Bytes / Exact (すべて最後まで読めたか) / Density
+    # ファイルごとの読み取り結果 (Get-ListFileSamples) から、一覧の候補行数を推定する。
+    #   - 末尾まで読めたファイル (Eof) は候補行数を一度だけ加算し、その展開後バイト数と候補行数も密度の根拠として保持する。
+    #   - 途中まで読めたファイル・未読ファイル (not Eof) の外挿に使う密度 (候補行数 / 展開後 ReadBytes) の優先順:
+    #       1. 途中まで読めたファイル (partial) の展開後バイト密度
+    #       2. 末尾まで読めたファイル (Eof) の展開後バイト密度 (全読ファイル + 予算切れ未読ファイルの混在時)
+    #       3. 呼び出し元から渡された FallbackDensity (GUI で選択サービスが全未読のときに ZIP 全体の密度を使用)
+    #   - 1 バイトも読めておらず FallbackDensity もない場合は HasDensity = $false とし、実際に 0 行だった場合 (HasDensity = $true, Density = 0.0) と区別する。
+    #   戻り値: Rows / Files / Bytes / Exact (全ファイル末尾まで走査できたか) / Density / HasDensity / SampledBytes / UnreadFiles / HasGzEstimate
     param([object[]]$Samples, [double]$FallbackDensity = -1)
-    $exactRows = [long]0; $sampledChars = [long]0; $sampledRows = [long]0; $restSize = [double]0; $totalSize = [double]0; $allExact = $true
+    $exactRows = [long]0; $exactBytes = [long]0
+    $partialBytes = [long]0; $partialRows = [long]0
+    $restSize = [double]0; $totalSize = [double]0
+    $allExact = $true; $unreadFiles = 0; $hasGzEst = $false
     foreach ($s in $Samples) {
-        $totalSize += $s.Size
-        if ($s.Eof) { $exactRows += $s.Rows; continue }
+        $isGzProp = $s.PSObject.Properties['IsGz']
+        $isGz = ($null -ne $isGzProp -and [bool]$isGzProp.Value)
+        if ($s.Eof) {
+            $exactRows += [long]$s.Rows
+            $exactBytes += [long]$s.ReadBytes
+            # .gz を末尾まで読めた場合は仮定倍率ではなく実際の展開後サイズを合計サイズに反映する
+            if ($isGz) { $totalSize += [double]$s.ReadBytes } else { $totalSize += [double]$s.Size }
+            continue
+        }
+        $totalSize += [double]$s.Size
         $allExact = $false
-        $sampledChars += $s.ReadBytes; $sampledRows += $s.Rows
-        $restSize += $s.Size
+        if ($isGz) { $hasGzEst = $true }
+        $rb = [long]$s.ReadBytes
+        if ($rb -gt 0) {
+            $partialBytes += $rb
+            $partialRows += [long]$s.Rows
+        }
+        else {
+            $unreadFiles++
+        }
+        $restSize += [double]$s.Size
     }
     $density = 0.0
-    if ($sampledChars -gt 0) { $density = $sampledRows / [double]$sampledChars }
-    elseif ($FallbackDensity -ge 0) { $density = $FallbackDensity }
-    $est = [double]$exactRows + $density * $restSize
-    return [pscustomobject]@{ Rows = [long][Math]::Round($est); Files = @($Samples).Length; Bytes = [long]$totalSize; Exact = $allExact; Density = $density }
+    $hasDensity = $false
+    if ($partialBytes -gt 0) {
+        $density = $partialRows / [double]$partialBytes
+        $hasDensity = $true
+    }
+    elseif ($exactBytes -gt 0) {
+        $density = $exactRows / [double]$exactBytes
+        $hasDensity = $true
+    }
+    elseif ($FallbackDensity -ge 0) {
+        $density = $FallbackDensity
+        $hasDensity = $true
+    }
+    $est = [double]$exactRows
+    if (-not $allExact -and $hasDensity) { $est += $density * $restSize }
+    $sampledBytes = $partialBytes + $exactBytes
+    return [pscustomobject]@{
+        Rows = [long][Math]::Round($est)
+        Files = @($Samples).Length
+        Bytes = [long][Math]::Round($totalSize)
+        Exact = $allExact
+        Density = $density
+        HasDensity = $hasDensity
+        SampledBytes = $sampledBytes
+        UnreadFiles = $unreadFiles
+        HasGzEstimate = $hasGzEst
+    }
+}
+
+function Format-ListRowBasis {
+    # CLI (-EstimateListTime) と GUI で共用する、候補行数のラベルと根拠の説明
+    # (末尾まで読んだ場合も簡易カウントの「候補行数」であり、本解析の最終出力行数「実数」とは区別する)
+    param($Stats)
+    $scopeCaveat = '行頭に日時があり同じ行に XML 開始タグを含む候補行。時刻なし先頭行・継続行開始の XML・対象期間 (終了日の 0:00 ～ 終了時刻) による絞り込みは反映していません'
+    if ($Stats.Exact) {
+        return [pscustomobject]@{
+            Label  = '全ファイル走査済みの候補行数'
+            Detail = ('全ファイルを末尾まで走査して数えた件数 ({0})' -f $scopeCaveat)
+        }
+    }
+    if ($Stats.HasDensity) {
+        $gzNote = ''
+        if ($Stats.HasGzEstimate) { $gzNote = ('。.gz の未読・途中ファイルは圧縮後サイズ × {0:0.#} 倍を展開後サイズと仮定' -f $ListGzRatio) }
+        return [pscustomobject]@{
+            Label  = '推定候補行数'
+            Detail = ('読めた範囲の展開後バイト密度 × ファイルサイズから推定{0} ({1})' -f $gzNote, $scopeCaveat)
+        }
+    }
+    return [pscustomobject]@{
+        Label  = '根拠不足 (未読あり)'
+        Detail = ('未読ファイル {0:N0} 件に対してサンプリングできたバイトがないため外挿できません ({1})' -f $Stats.UnreadFiles, $scopeCaveat)
+    }
 }
 
 function Get-ListSampleStats {
-    # 対象ファイル (ZipArchiveEntry の配列) の一覧の行数を推定する (Get-ListFileSamples + Measure-ListRows)
-    param([object[]]$Entries)
-    return (Measure-ListRows (Get-ListFileSamples $Entries))
+    # 対象ファイル (ZipArchiveEntry の配列) の一覧の候補行数を推定する (Get-ListFileSamples + Measure-ListRows)
+    param(
+        [object[]]$Entries,
+        [long]$SamplePerFile = $ListSamplePerFile,
+        [long]$SampleBudget = $ListSampleBudget
+    )
+    return (Measure-ListRows (Get-ListFileSamples -Entries $Entries -SamplePerFile $SamplePerFile -SampleBudget $SampleBudget))
 }
 
 function Get-ZipListSamples {
     # zip ファイル内の AP の tracelog / accesslog を読み取り、コンテナ・ECS サービス別に集計できる形で返す (GUI 用)
     #   戻り値: Kind (trace / access) / Container / Service / Sample (Get-ListFileSamples の 1 件) の配列
-    param([string]$Path)
+    param(
+        [string]$Path,
+        [long]$SamplePerFile = $ListSamplePerFile,
+        [long]$SampleBudget = $ListSampleBudget
+    )
     $zipFile = [System.IO.Compression.ZipFile]::OpenRead($Path)
     try {
         $targets = New-Object System.Collections.Generic.List[object]
@@ -268,7 +412,7 @@ function Get-ZipListSamples {
             if ($le.TraceXml) { $targets.Add(@('trace', $le, $entry)) }
             elseif ($le.AccessXml) { $targets.Add(@('access', $le, $entry)) }
         }
-        $samples = Get-ListFileSamples @($targets | ForEach-Object { $_[2] })
+        $samples = Get-ListFileSamples -Entries @($targets | ForEach-Object { $_[2] }) -SamplePerFile $SamplePerFile -SampleBudget $SampleBudget
         $result = New-Object System.Collections.Generic.List[object]
         for ($i = 0; $i -lt $targets.Count; $i++) {
             $result.Add([pscustomobject]@{ Kind = $targets[$i][0]; Container = $targets[$i][1].Container; Service = $targets[$i][1].Service; Sample = $samples[$i] })
@@ -285,36 +429,159 @@ function Get-ListCalibrationPath {
     return (Join-Path (Join-Path $ToolRoot 'output') $ListCalibrationFile)
 }
 
-function Read-ListCalibration {
-    # 実測値を読む (ない・読めない場合は空の表)。キー: 'trace|Expand' など → @{ Parse; Out; Rows; Measured; PsVersion }
-    param([string]$Path)
+function Read-ListCalibrationInternal {
+    # 校正 JSON を共有読取 (Delete 許可) で読み取る。Strict 指定時は破損・読取失敗時に例外を送出する
+    param([string]$Path, [switch]$Strict)
     $result = @{}
     if (-not $Path -or -not [IO.File]::Exists($Path)) { return $result }
-    try {
-        $obj = [IO.File]::ReadAllText($Path, [Text.Encoding]::UTF8) | ConvertFrom-Json
-        foreach ($p in $obj.PSObject.Properties) {
-            $v = $p.Value
-            $result[$p.Name] = @{ Parse = [double]$v.Parse; Out = [double]$v.Out; Rows = [long]$v.Rows; Measured = [string]$v.Measured; PsVersion = [string]$v.PsVersion }
+    $raw = $null
+    $share = [IO.FileShare]([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete)
+    for ($try = 0; $try -lt 5; $try++) {
+        try {
+            $fs = [IO.FileStream]::new($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, $share)
+            try {
+                $sr = [IO.StreamReader]::new($fs, [Text.Encoding]::UTF8, $true)
+                try { $raw = $sr.ReadToEnd() } finally { $sr.Dispose() }
+            }
+            finally { $fs.Dispose() }
+            break
+        }
+        catch [IO.FileNotFoundException] { return @{} }
+        catch {
+            if ($try -ge 4) {
+                if ($Strict) { throw }
+                return @{}
+            }
+            [System.Threading.Thread]::Sleep(25 * ($try + 1))
         }
     }
-    catch { return @{} }
+    if ([string]::IsNullOrWhiteSpace($raw)) { return $result }
+    try {
+        $obj = $raw | ConvertFrom-Json
+        if ($null -eq $obj -or $obj -is [Array] -or $obj -is [string] -or $obj -is [ValueType]) {
+            throw '校正ファイルの形式が JSON オブジェクトではありません。'
+        }
+        foreach ($p in $obj.PSObject.Properties) {
+            $v = $p.Value
+            if ($null -eq $v) { throw ("校正項目 '{0}' が空です。" -f $p.Name) }
+            $parse = [double]$v.Parse
+            $out = [double]$v.Out
+            $rows = [long]$v.Rows
+            if ([double]::IsNaN($parse) -or [double]::IsInfinity($parse) -or $parse -lt 0 -or
+                [double]::IsNaN($out) -or [double]::IsInfinity($out) -or $out -lt 0 -or $rows -lt 0) {
+                throw ("校正項目 '{0}' の数値が不正です。" -f $p.Name)
+            }
+            $result[$p.Name] = @{ Parse = $parse; Out = $out; Rows = $rows; Measured = [string]$v.Measured; PsVersion = [string]$v.PsVersion }
+        }
+    }
+    catch {
+        if ($Strict) { throw }
+        return @{}
+    }
     return $result
 }
 
+function Read-ListCalibration {
+    # 実測値を読む (ない・読めない場合は空の表)。キー: 'trace|Expand' など → @{ Parse; Out; Rows; Measured; PsVersion }
+    param([string]$Path)
+    return (Read-ListCalibrationInternal -Path $Path)
+}
+
+function Publish-FileAtomic {
+    # 同一フォルダーの一時ファイルを目的パスへ原子的に公開する (PS 5.1 / PS 7 両対応)
+    param([string]$Source, [string]$Destination)
+    for ($try = 0; $try -lt 8; $try++) {
+        try {
+            if ($PSVersionTable.PSVersion.Major -ge 7) {
+                [IO.File]::Move($Source, $Destination, $true)
+            }
+            elseif ([IO.File]::Exists($Destination)) {
+                [IO.File]::Replace($Source, $Destination, [NullString]::Value, $true)
+            }
+            else {
+                [IO.File]::Move($Source, $Destination)
+            }
+            return
+        }
+        catch [IO.IOException], [UnauthorizedAccessException] {
+            if ($try -ge 7) { throw }
+            [System.Threading.Thread]::Sleep(30 * ($try + 1))
+        }
+    }
+}
+
 function Save-ListCalibration {
-    # 実測値を保存する (同じキーは上書き)。保存できない場合は何もしない
-    param([string]$Path, [string]$Key, [double]$ParseMs, [double]$OutMs, [long]$Rows)
+    # 実測値を排他ロック下で再読込 → 更新 → 同一フォルダー内の一時ファイル経由で原子的に公開する。
+    # 同じキーは新しい計測値で上書きし、他のキーは保持する。保存できない場合は校正に限った警告を出して既存ファイルを保つ。
+    param(
+        [string]$Path,
+        [string]$Key,
+        [double]$ParseMs,
+        [double]$OutMs,
+        [long]$Rows,
+        [int]$LockTimeoutMs = $ListCalibrationLockTimeoutMs
+    )
     if (-not $Path) { return }
+    $lockStream = $null
+    $lockPath = $null
+    $tmpPath = $null
     try {
-        $all = Read-ListCalibration $Path
-        $all[$Key] = @{ Parse = [Math]::Round($ParseMs, 4); Out = [Math]::Round($OutMs, 4); Rows = $Rows; Measured = (Get-Date).ToString('yyyy/MM/dd HH:mm'); PsVersion = $PSVersionTable.PSVersion.ToString() }
+        $fullPath = [IO.Path]::GetFullPath($Path)
+        if ([IO.Directory]::Exists($fullPath)) { throw "保存先がフォルダーです: $fullPath" }
+        $dir = [IO.Path]::GetDirectoryName($fullPath)
+        if ($dir -and -not [IO.Directory]::Exists($dir)) { [void][IO.Directory]::CreateDirectory($dir) }
+        $lockPath = $fullPath + '.lock'
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        while ($null -eq $lockStream) {
+            try {
+                $lockStream = [IO.FileStream]::new($lockPath, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+            }
+            catch [IO.IOException], [UnauthorizedAccessException] {
+                if ($sw.ElapsedMilliseconds -ge $LockTimeoutMs) {
+                    throw ("ロック取得がタイムアウトしました ({0} ms): {1}" -f $LockTimeoutMs, $lockPath)
+                }
+                [System.Threading.Thread]::Sleep(25)
+            }
+        }
+        # 既存ファイルが破損・読取不可の場合は上書きせず警告して旧内容を保持する
+        $all = Read-ListCalibrationInternal -Path $fullPath -Strict
+        $all[$Key] = @{
+            Parse = [Math]::Round($ParseMs, 4)
+            Out = [Math]::Round($OutMs, 4)
+            Rows = $Rows
+            Measured = (Get-Date).ToString('yyyy/MM/dd HH:mm')
+            PsVersion = $PSVersionTable.PSVersion.ToString()
+        }
         $ordered = [ordered]@{}
         foreach ($k in @($all.Keys | Sort-Object)) { $ordered[$k] = [pscustomobject]$all[$k] }
-        $dir = [IO.Path]::GetDirectoryName($Path)
-        if ($dir -and -not [IO.Directory]::Exists($dir)) { [void][IO.Directory]::CreateDirectory($dir) }
-        [IO.File]::WriteAllText($Path, ([pscustomobject]$ordered | ConvertTo-Json -Depth 3), (New-Object System.Text.UTF8Encoding($false)))
+        $json = ([pscustomobject]$ordered | ConvertTo-Json -Depth 3)
+        $tmpDir = $dir
+        if (-not $tmpDir) { $tmpDir = [IO.Directory]::GetCurrentDirectory() }
+        $tmpPath = Join-Path $tmpDir ('.cal-' + [IO.Path]::GetRandomFileName() + '.tmp')
+        $utf8 = New-Object System.Text.UTF8Encoding($false)
+        $fs = [IO.FileStream]::new($tmpPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+        try {
+            $writer = [IO.StreamWriter]::new($fs, $utf8)
+            try { $writer.Write($json); $writer.Flush() } finally { $writer.Dispose() }
+        }
+        finally { $fs.Dispose() }
+        Publish-FileAtomic $tmpPath $fullPath
+        $tmpPath = $null
     }
-    catch { }
+    catch {
+        Write-Warning ('処理時間の校正ファイルを保存できませんでした ({0}): {1} (出力済みのレポートは利用できます)' -f $Path, $_.Exception.GetBaseException().Message)
+    }
+    finally {
+        if ($null -ne $tmpPath -and [IO.File]::Exists($tmpPath)) {
+            try { [IO.File]::Delete($tmpPath) } catch { }
+        }
+        if ($null -ne $lockStream) {
+            $lockStream.Dispose()
+            if ($null -ne $lockPath) {
+                try { [IO.File]::Delete($lockPath) } catch { }
+            }
+        }
+    }
 }
 
 function Format-ListSeconds {
@@ -337,10 +604,11 @@ function Format-ListSeconds {
 
 function Get-ListTimeEstimate {
     # 出力上限の候補ごとの、出力行数と処理時間の目安
-    #   Kind: trace / access ／ Mode: Expand / Raw ／ Rows: 推定の全行数 ／ Calibration: Read-ListCalibration の結果
+    #   Kind: trace / access ／ Mode: Expand / Raw (大小文字を正準化) ／ Rows: 候補行数 ／ Calibration: Read-ListCalibration の結果
     #   戻り値: Basis (時間の根拠の説明) と Items (Limit / OutRows / Seconds / OverExcel / Text の配列)
     param([string]$Kind, [string]$Mode, [long]$Rows, $Calibration, [long[]]$Candidates = $ListLimitCandidates)
-    $key = $Kind + '|' + $Mode
+    $canonMode = Resolve-XmlModeName $Mode
+    $key = $Kind + '|' + $canonMode
     $cost = $null
     if ($null -ne $Calibration -and $Calibration.ContainsKey($key)) {
         $c = $Calibration[$key]
