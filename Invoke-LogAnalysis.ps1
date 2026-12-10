@@ -4507,9 +4507,19 @@ function Complete-GcLegacy {
 
 function Complete-GcFile {
     # GC ログのファイルの終わり: 待っていたイベントを確定し、稼働時間だけが出力されているログの時刻の基準を記録する
-    param($File)
+    param($File, $Fast)
     if ($null -ne $script:GcLeg) { Complete-GcLegacy }
     Complete-GcPending -Drop
+    if ($null -ne $Fast) {
+        # C# で解析した統合ログの行の状態を合わせる (1 つのファイルに統合ログと JDK 8 以前の形式が混在することはほぼないため、統合ログの側を優先する)
+        $Fast.Finish()
+        $script:CkGc += $Fast.GcCount
+        if ($Fast.NeedAnchor) { $script:GcNeedAnchor = $true }
+        if ($Fast.Lines -gt 0) {
+            if ($Fast.LastUptime -ge 0) { $script:GcLastUptime = $Fast.LastUptime }
+            if ($Fast.LastTicks -gt 0) { $script:GcLastTicks = $Fast.LastTicks }
+        }
+    }
     if ($script:GcNeedAnchor -and $script:GcLastUptime -ge 0) {
         # 最後の行の稼働時間 = zip エントリの更新日時 とみなす
         $w = $script:Ckpt
@@ -11881,6 +11891,653 @@ namespace LogAnalysisFast
         }
     }
 
+    // GC ログ (JDK 9 以降の統合ログ -Xlog:gc*) の 1 行ずつの解析 (Read-GcLine の統合ログの部分・Read-GcUnifiedInfo / Pause / Concurrent・
+    // Set-GcPauseKind・Complete-GcPending・Write-GcRecord / Write-GcInfoRecord / Write-GcSafepointRecord / Write-GcConcRecord と同じ処理)。
+    // 統合ログでない行 (JDK 8 以前の形式) は false を返し、スクリプトの Read-GcLine で解析する。数値項目の位置・区分・フラグはスクリプトの GN_* / GcCat* / GF_* と同じ
+    public sealed class GcUnifiedParser
+    {
+        // GN_*
+        const int PAUSE = 0, DUR = 1, HB = 2, HA = 3, HC = 4, YB = 5, YA = 6, YC = 7, OB = 8, OA = 9, OC = 10, HUB = 11, HUA = 12;
+        const int EB = 13, EA = 14, EC = 15, SB = 16, SA = 17, MB = 18, MA = 19, MC = 20, USER = 21, SYS = 22, REAL = 23, WORK = 24;
+        const int PPRE = 25, PEVAC = 26, PPOST = 27, POTHER = 28, CMARK = 29, CREBUILD = 30, FP1 = 31;
+        public int NumCount = 35;
+        // GcCat*
+        const int CatYoung = 0, CatMixed = 1, CatFull = 2, CatConcPause = 3, CatOther = 4, CatConc = 5, CatStart = 6, CatExit = 7;
+        // GF_*
+        const int FEvacFail = 1, FConcStart = 8, FMarkAbort = 16;
+
+        public Regex ReDeco, RePauseSum, ReKind, ReParen, ReSubKind, ReConcPauseKind, ReRegion, ReGen, ReMeta, ReCpu, RePhase, ReWorkers;
+        public Regex ReConc, ReConcStart, ReConcPhase, ReFullPhase, ReZgc, ReUsing, ReInfo, ReSafepoint, ReStopped, ReSize, ReYoungName;
+        public string TypeJvmStart = "", TypeJvmStop = "", RawHeapExit = "", RegionNoteFormat = "{0}", TruncSuffix = "";
+
+        private static readonly CultureInfo Inv = CultureInfo.InvariantCulture;
+        private const StringComparison Ord = StringComparison.Ordinal;
+        private const long EpochTicks = 621355968000000000L;
+
+        private sealed class Rec
+        {
+            public long Ticks; public double Uptime; public int Line; public int Id; public int Cat = CatOther;
+            public string Type = "", Cause = "", Note = "", Raw = "", Body = "";
+            public int Flags; public double[] N; public bool Sum; public double[] Reg;
+        }
+
+        private BinaryWriter W;
+        private readonly SortedDictionary<int, Rec> pend = new SortedDictionary<int, Rec>();
+        private readonly Dictionary<int, object[]> cycleStart = new Dictionary<int, object[]>();
+        private readonly Dictionary<int, double[]> cycleMark = new Dictionary<int, double[]>();
+        private readonly HashSet<string> infoSeen = new HashSet<string>(StringComparer.Ordinal);
+        private double regionMb;
+        private string tsT, tsMs = "", tsNs = "", tsUp = "";
+        private long tsVal; private double upVal = -1;
+
+        public long LineTicks;            // 直前に ParseLine で解析した行の時刻 (Ticks。不明は 0)
+        public long LastTicks;            // 最後の時刻
+        public double LastUptime = -1;    // 最後の稼働時間 (ms)
+        public bool NeedAnchor;           // 時刻がなく稼働時間だけのイベントを記録したか
+        public int GcCount;               // 記録した GC のイベント数 (区分が並行サイクル以下)
+        public int Lines;                 // 統合ログとして解析した行数
+
+        public GcUnifiedParser Clone(BinaryWriter writer)
+        {
+            GcUnifiedParser p = new GcUnifiedParser();
+            p.W = writer; p.NumCount = NumCount;
+            p.ReDeco = ReDeco; p.RePauseSum = RePauseSum; p.ReKind = ReKind; p.ReParen = ReParen; p.ReSubKind = ReSubKind; p.ReConcPauseKind = ReConcPauseKind;
+            p.ReRegion = ReRegion; p.ReGen = ReGen; p.ReMeta = ReMeta; p.ReCpu = ReCpu; p.RePhase = RePhase; p.ReWorkers = ReWorkers;
+            p.ReConc = ReConc; p.ReConcStart = ReConcStart; p.ReConcPhase = ReConcPhase; p.ReFullPhase = ReFullPhase; p.ReZgc = ReZgc; p.ReUsing = ReUsing;
+            p.ReInfo = ReInfo; p.ReSafepoint = ReSafepoint; p.ReStopped = ReStopped; p.ReSize = ReSize; p.ReYoungName = ReYoungName;
+            p.TypeJvmStart = TypeJvmStart; p.TypeJvmStop = TypeJvmStop; p.RawHeapExit = RawHeapExit; p.RegionNoteFormat = RegionNoteFormat; p.TruncSuffix = TruncSuffix;
+            return p;
+        }
+
+        private static double P(string s) { return double.Parse(s, Inv); }
+
+        private static double UnitMb(string u)
+        {
+            switch (u)
+            {
+                case "B": return 1.0 / 1048576;
+                case "K": return 1.0 / 1024;
+                case "M": return 1.0;
+                case "G": return 1024.0;
+                default: return 1048576.0;
+            }
+        }
+
+        private double SizeMb(string text)
+        {
+            Match m = ReSize.Match(text);
+            if (!m.Success) return double.NaN;
+            return P(m.Groups["v"].Value) * UnitMb(m.Groups["u"].Value);
+        }
+
+        private Rec NewRec(long ticks, double up, int line, int id)
+        {
+            Rec r = new Rec();
+            r.Ticks = ticks; r.Uptime = up; r.Line = line; r.Id = id;
+            r.N = new double[NumCount];
+            for (int i = 0; i < r.N.Length; i++) r.N[i] = double.NaN;
+            return r;
+        }
+
+        private Rec GetPending(int id, long ticks, double up, int line)
+        {
+            Rec p;
+            if (pend.TryGetValue(id, out p)) return p;
+            p = NewRec(ticks, up, line, id);
+            pend[id] = p;
+            return p;
+        }
+
+        private static double[] NewReg()
+        {
+            double[] r = new double[10];
+            for (int i = 0; i < 10; i++) r[i] = double.NaN;
+            return r;
+        }
+
+        private void ConvertRegions(Rec e)
+        {
+            double[] r = e.Reg; double[] n = e.N;
+            double rs = regionMb;
+            if (rs <= 0)
+            {
+                double cnt = 0.0;
+                foreach (int k in new int[] { 1, 4, 7, 9 }) if (!double.IsNaN(r[k])) cnt += r[k];
+                double ha = n[HA];
+                if (cnt >= 4 && !double.IsNaN(ha) && ha > 0)
+                {
+                    rs = Math.Pow(2, Math.Round(Math.Log(ha / cnt, 2)));
+                    if (rs < 1) rs = 1; else if (rs > 512) rs = 512;
+                    if (cnt >= 16) regionMb = rs;
+                }
+            }
+            if (rs <= 0) return;
+            if (!double.IsNaN(r[0])) n[EB] = r[0] * rs;
+            if (!double.IsNaN(r[1])) n[EA] = r[1] * rs;
+            if (!double.IsNaN(r[2])) n[EC] = r[2] * rs;
+            if (!double.IsNaN(r[3])) n[SB] = r[3] * rs;
+            if (!double.IsNaN(r[4])) n[SA] = r[4] * rs;
+            if (!double.IsNaN(r[0]) && !double.IsNaN(r[3])) n[YB] = (r[0] + r[3]) * rs;
+            if (!double.IsNaN(r[1]) && !double.IsNaN(r[4])) n[YA] = (r[1] + r[4]) * rs;
+            if (!double.IsNaN(r[2]) && !double.IsNaN(r[5])) n[YC] = (r[2] + r[5]) * rs;
+            if (!double.IsNaN(r[6])) n[OB] = r[6] * rs;
+            if (!double.IsNaN(r[7])) n[OA] = r[7] * rs;
+            if (!double.IsNaN(r[8])) n[HUB] = r[8] * rs;
+            if (!double.IsNaN(r[9])) n[HUA] = r[9] * rs;
+            if (e.Note.Length == 0) e.Note = string.Format(CultureInfo.CurrentCulture, RegionNoteFormat, rs);
+        }
+
+        private void WriteRecord(Rec e)
+        {
+            if (e.Reg != null) ConvertRegions(e);
+            string raw = e.Raw ?? "";
+            if (raw.Length > 500) raw = raw.Substring(0, 500) + TruncSuffix;
+            BinaryWriter w = W;
+            w.Write((byte)6);
+            w.Write(e.Ticks);
+            w.Write(e.Uptime);
+            w.Write(e.Line);
+            w.Write(e.Id);
+            w.Write((byte)e.Cat);
+            w.Write(e.Type ?? "");
+            w.Write(e.Cause ?? "");
+            w.Write(e.Flags);
+            w.Write(e.Note ?? "");
+            w.Write(raw);
+            w.Write((byte)e.N.Length);
+            for (int i = 0; i < e.N.Length; i++) w.Write(e.N[i]);
+            if (e.Ticks <= 0 && e.Uptime >= 0) NeedAnchor = true;
+            if (e.Cat <= CatConc) GcCount++;
+        }
+
+        private void WriteInfo(long ticks, string key, string value)
+        {
+            if (value.Length > 4000) value = value.Substring(0, 4000) + TruncSuffix;
+            if (!infoSeen.Add(key + "\n" + value)) return;
+            W.Write((byte)7); W.Write(ticks); W.Write(key); W.Write(value);
+        }
+
+        private void WriteSafepoint(long ticks, double up, double totalMs, double reachMs, string op)
+        {
+            W.Write((byte)8); W.Write(ticks); W.Write(up); W.Write(totalMs); W.Write(reachMs); W.Write(op);
+            if (ticks <= 0 && up >= 0) NeedAnchor = true;
+        }
+
+        private void WriteConc(long ticks, double up, int line, int id, string type, double durMs, int flags, string raw)
+        {
+            Rec e = NewRec(ticks, up, line, id);
+            e.Cat = CatConc; e.Type = type; e.Flags = flags; e.Raw = raw;
+            e.N[DUR] = durMs;
+            double[] ph;
+            if (cycleMark.TryGetValue(id, out ph))
+            {
+                e.N[CMARK] = ph[0]; e.N[CREBUILD] = ph[1];
+                cycleMark.Remove(id);
+            }
+            WriteRecord(e);
+        }
+
+        private void CompletePending(bool drop)
+        {
+            if (pend.Count == 0) return;
+            List<Rec> done = new List<Rec>();
+            foreach (KeyValuePair<int, Rec> kv in pend) if (kv.Value.Sum) done.Add(kv.Value);
+            if (done.Count > 1)
+            {
+                // (Sort-Object { $_.Line } と同じ安定な並べ替え)
+                Rec[] arr = done.ToArray();
+                int[] keys = new int[arr.Length];
+                for (int i = 0; i < arr.Length; i++) keys[i] = i;
+                Array.Sort(keys, (a, b) => { int c = arr[a].Line.CompareTo(arr[b].Line); return c != 0 ? c : a.CompareTo(b); });
+                foreach (int i in keys) WriteRecord(arr[i]);
+            }
+            else if (done.Count == 1) WriteRecord(done[0]);
+            if (drop) pend.Clear();
+            else foreach (Rec e in done) pend.Remove(e.Id);
+        }
+
+        // ファイルの終わり: 要約行のない停止は破棄する (Complete-GcFile の Complete-GcPending -Drop)
+        public void Finish() { CompletePending(true); }
+
+        private void SetPauseKind(Rec e, string body)
+        {
+            string kind = body.Trim();
+            MatchCollection parens = null;
+            Match km = ReKind.Match(kind);
+            if (km.Success)
+            {
+                kind = km.Groups["k"].Value.Trim();
+                parens = ReParen.Matches(km.Groups["p"].Value);
+            }
+            string sub = "";
+            List<string> causes = new List<string>();
+            if (parens != null)
+            {
+                foreach (Match pm in parens)
+                {
+                    string v = pm.Groups["v"].Value.Trim();
+                    if (sub.Length == 0 && ReSubKind.IsMatch(v)) sub = v;
+                    else if (v.IndexOf("Evacuation Failure", StringComparison.OrdinalIgnoreCase) >= 0 || v.StartsWith("To-space", StringComparison.OrdinalIgnoreCase)) e.Flags |= FEvacFail;
+                    else if (v.Length > 0) causes.Add(v);
+                }
+            }
+            int cat = CatOther;
+            if (kind == "Young")
+            {
+                cat = sub == "Mixed" ? CatMixed : CatYoung;
+                if (sub == "Concurrent Start" || sub == "Initial Mark") e.Flags |= FConcStart;
+            }
+            else if (kind == "Mixed") cat = CatMixed;
+            else if (kind == "Initial Mark") { cat = CatYoung; e.Flags |= FConcStart; }
+            else if (kind == "Full" || kind == "Degenerated GC") cat = CatFull;
+            else if (ReConcPauseKind.IsMatch(kind)) cat = CatConcPause;
+            e.Cat = cat;
+            string t = "Pause " + kind;
+            if (sub.Length > 0) t += " (" + sub + ")";
+            e.Type = t;
+            if (causes.Count > 0) e.Cause = string.Join(" / ", causes.ToArray());
+        }
+
+        private void ReadInfo(string msg, long ticks, double up, int line)
+        {
+            Match x = ReUsing.Match(msg);
+            if (x.Success)
+            {
+                CompletePending(true);
+                cycleStart.Clear();
+                cycleMark.Clear();
+                regionMb = 0.0;
+                WriteInfo(ticks, "GC", x.Groups["gc"].Value);
+                Rec e = NewRec(ticks, up, line, -1);
+                e.Cat = CatStart; e.Type = TypeJvmStart; e.Raw = msg;
+                WriteRecord(e);
+                return;
+            }
+            x = ReInfo.Match(msg);
+            if (x.Success)
+            {
+                string k = x.Groups["k"].Value;
+                string v = x.Groups["v"].Value.Trim();
+                WriteInfo(ticks, k, v);
+                if (k == "Heap Region Size" || k == "Heap region size")
+                {
+                    double rs = SizeMb(v);
+                    if (!double.IsNaN(rs) && rs > 0) regionMb = rs;
+                }
+                return;
+            }
+            x = ReSafepoint.Match(msg);
+            if (x.Success)
+            {
+                WriteSafepoint(ticks, up, P(x.Groups["t"].Value) / 1000000, P(x.Groups["r"].Value) / 1000000, x.Groups["op"].Value);
+                return;
+            }
+            x = ReStopped.Match(msg);
+            if (x.Success)
+            {
+                WriteSafepoint(ticks, up, P(x.Groups["s"].Value) * 1000, P(x.Groups["r"].Value) * 1000, "");
+                return;
+            }
+            if (msg == "Heap")
+            {
+                CompletePending(true);
+                Rec e = NewRec(ticks, up, line, -1);
+                e.Cat = CatExit; e.Type = TypeJvmStop; e.Raw = RawHeapExit;
+                WriteRecord(e);
+            }
+        }
+
+        private void ReadPause(int id, string m, long ticks, double up, int line)
+        {
+            Match sm = RePauseSum.Match(m);
+            Rec p;
+            if (sm.Success)
+            {
+                if (pend.Count > 0) CompletePending(false);
+                if (!pend.TryGetValue(id, out p))
+                {
+                    p = NewRec(ticks, up, line, id);
+                    pend[id] = p;
+                }
+                string body = sm.Groups["body"].Value;
+                if (p.Body != body) { SetPauseKind(p, body); p.Body = body; }
+                p.N[PAUSE] = P(sm.Groups["ms"].Value);
+                if (sm.Groups["b"].Success)
+                {
+                    p.N[HB] = P(sm.Groups["b"].Value) * UnitMb(sm.Groups["bu"].Value);
+                    p.N[HA] = P(sm.Groups["a"].Value) * UnitMb(sm.Groups["au"].Value);
+                    p.N[HC] = P(sm.Groups["c"].Value) * UnitMb(sm.Groups["cu"].Value);
+                }
+                if (p.Ticks <= 0) p.Ticks = ticks;
+                if (p.Uptime < 0) p.Uptime = up;
+                p.Sum = true;
+                p.Raw = m;
+                return;
+            }
+            if (pend.Count > 0) CompletePending(false);
+            if (pend.TryGetValue(id, out p)) { p.Ticks = ticks; p.Uptime = up; p.Line = line; }
+            else { p = NewRec(ticks, up, line, id); pend[id] = p; }
+            p.Body = m.Substring(6);
+            SetPauseKind(p, p.Body);
+        }
+
+        private void ReadConcurrent(int id, string m, long ticks, double up, int line)
+        {
+            if (ReConcStart.IsMatch(m)) { cycleStart[id] = new object[] { ticks, up, line }; return; }
+            if (m.Length > 0 && m[m.Length - 1] == 's' && (m.StartsWith("Concurrent Mark", Ord) || m.StartsWith("Concurrent Rebuild", Ord)))
+            {
+                Match px = ReConcPhase.Match(m);
+                if (px.Success)
+                {
+                    double[] ph;
+                    if (!cycleMark.TryGetValue(id, out ph)) { ph = new double[] { double.NaN, double.NaN }; cycleMark[id] = ph; }
+                    ph[px.Groups["ph"].Value == "Mark" ? 0 : 1] = P(px.Groups["ms"].Value);
+                    return;
+                }
+            }
+            Match x = ReConc.Match(m);
+            if (x.Success)
+            {
+                object[] st;
+                long t0 = ticks; double u0 = up; int l0 = line;
+                if (cycleStart.TryGetValue(id, out st))
+                {
+                    t0 = (long)st[0]; u0 = (double)st[1]; l0 = (int)st[2];
+                    cycleStart.Remove(id);
+                }
+                WriteConc(t0, u0, l0, id, x.Groups["name"].Value, P(x.Groups["ms"].Value), 0, m);
+                return;
+            }
+            if (m.StartsWith("Concurrent Mark Abort", Ord)) { WriteConc(ticks, up, line, id, "Concurrent Mark Abort", double.NaN, FMarkAbort, m); return; }
+            x = ReZgc.Match(m);
+            if (x.Success)
+            {
+                Rec e = NewRec(ticks, up, line, id);
+                e.Cat = CatConc; e.Type = "Garbage Collection"; e.Cause = x.Groups["cause"].Value;
+                e.N[HB] = P(x.Groups["b"].Value);
+                e.N[HA] = P(x.Groups["a"].Value);
+                e.Raw = m;
+                WriteRecord(e);
+            }
+        }
+
+        private void SetGen(Rec p, Match x, bool youngOnly)
+        {
+            double[] n = p.N;
+            double b = P(x.Groups["b"].Value) / 1024, a = P(x.Groups["a"].Value) / 1024, c = P(x.Groups["c"].Value) / 1024;
+            if (youngOnly || ReYoungName.IsMatch(x.Groups["g"].Value))
+            {
+                n[YB] = b; n[YA] = a; n[YC] = c;
+                if (x.Groups["eb"].Success)
+                {
+                    n[EB] = P(x.Groups["eb"].Value) / 1024; n[EA] = P(x.Groups["ea"].Value) / 1024; n[EC] = P(x.Groups["ec"].Value) / 1024;
+                    n[SB] = P(x.Groups["sb"].Value) / 1024; n[SA] = P(x.Groups["sa"].Value) / 1024;
+                }
+            }
+            else { n[OB] = b; n[OA] = a; n[OC] = c; }
+        }
+
+        private void AddPhase(Rec p, int k, Match x)
+        {
+            double v = P(x.Groups["v"].Value);
+            if (double.IsNaN(p.N[k])) p.N[k] = v; else p.N[k] += v;
+        }
+
+        // 1 行を解析する。統合ログの行 (行頭のデコレーターに時刻・稼働時間がある) なら true
+        public bool ParseLine(string line, int lineNo)
+        {
+            LineTicks = 0;
+            if (line.Length == 0 || line[0] != '[') return false;
+            Match dm = ReDeco.Match(line);
+            if (!dm.Success) return false;
+            GroupCollection g = dm.Groups;
+            Group gt = g["t"], gms = g["ums"], gns = g["uns"], gup = g["up"];
+            if (!(gt.Success || gup.Success || gms.Success || gns.Success)) return false;
+            Lines++;
+            string tVal = gt.Value, msVal = gms.Value, nsVal = gns.Value, upStr = gup.Value;
+            long ticks; double up;
+            if (tVal == tsT && upStr == tsUp && msVal == tsMs && nsVal == tsNs) { ticks = tsVal; up = upVal; }
+            else
+            {
+                ticks = 0;
+                if (gt.Success)
+                {
+                    try
+                    {
+                        int ms = 0;
+                        if (tVal.Length > 20) ms = int.Parse(tVal.Substring(20).PadRight(3, '0').Substring(0, 3), Inv);
+                        ticks = new DateTime(int.Parse(tVal.Substring(0, 4), Inv), int.Parse(tVal.Substring(5, 2), Inv), int.Parse(tVal.Substring(8, 2), Inv),
+                            int.Parse(tVal.Substring(11, 2), Inv), int.Parse(tVal.Substring(14, 2), Inv), int.Parse(tVal.Substring(17, 2), Inv), ms).Ticks;
+                    }
+                    catch (Exception) { ticks = 0; }
+                }
+                up = -1;
+                if (gms.Success)
+                {
+                    double v = P(msVal);
+                    if (v >= 100000000000) { if (ticks <= 0) ticks = EpochTicks + (long)Math.Round(v, MidpointRounding.ToEven) * 10000; }
+                    else up = v;
+                }
+                if (gns.Success)
+                {
+                    double v = P(nsVal);
+                    if (v >= 1e17) { if (ticks <= 0) ticks = EpochTicks + (long)Math.Round(v / 100, MidpointRounding.ToEven); }
+                    else if (up < 0) up = v / 1000000;
+                }
+                if (gup.Success && up < 0) up = P(upStr.Replace(',', '.')) * 1000;
+                tsT = tVal; tsMs = msVal; tsNs = nsVal; tsUp = upStr; tsVal = ticks; upVal = up;
+                if (ticks > 0) LastTicks = ticks;
+                if (up >= 0) LastUptime = up;
+            }
+            LineTicks = ticks;
+
+            Group gid = g["id"];
+            if (!gid.Success)
+            {
+                string msg = line.Substring(dm.Length).Trim();
+                if (msg.Length > 0) ReadInfo(msg, ticks, up, lineNo);
+                return true;
+            }
+            string m = line.Substring(dm.Length).Trim();
+            if (m.Length == 0) return true;
+            int id = int.Parse(gid.Value, Inv);
+            char ch0 = m[0];
+            Rec p;
+            Match x;
+            switch (ch0)
+            {
+                case 'P':
+                    if (m.StartsWith("Pause ", Ord)) { ReadPause(id, m, ticks, up, lineNo); return true; }
+                    if (m.StartsWith("Pre Evacuate ", Ord) || m.StartsWith("Post Evacuate ", Ord))
+                    {
+                        x = RePhase.Match(m);
+                        if (x.Success)
+                        {
+                            if (!pend.TryGetValue(id, out p)) p = GetPending(id, ticks, up, lineNo);
+                            AddPhase(p, m[1] == 'r' ? PPRE : PPOST, x);
+                        }
+                        return true;
+                    }
+                    if (m.StartsWith("Phase ", Ord))
+                    {
+                        x = ReFullPhase.Match(m);
+                        if (x.Success)
+                        {
+                            if (!pend.TryGetValue(id, out p)) p = GetPending(id, ticks, up, lineNo);
+                            int k = FP1 + int.Parse(x.Groups["n"].Value, Inv) - 1;
+                            double v = P(x.Groups["ms"].Value);
+                            if (double.IsNaN(p.N[k])) p.N[k] = v; else p.N[k] += v;
+                        }
+                        return true;
+                    }
+                    if (m.StartsWith("PS", Ord) || m.StartsWith("Par", Ord))
+                    {
+                        x = ReGen.Match(m);
+                        if (x.Success) { if (!pend.TryGetValue(id, out p)) p = GetPending(id, ticks, up, lineNo); SetGen(p, x, false); }
+                    }
+                    return true;
+                case 'U':
+                    if (m.StartsWith("User=", Ord))
+                    {
+                        x = ReCpu.Match(m);
+                        if (x.Success && pend.TryGetValue(id, out p))
+                        {
+                            p.N[USER] = P(x.Groups["u"].Value); p.N[SYS] = P(x.Groups["s"].Value); p.N[REAL] = P(x.Groups["r"].Value);
+                            if (p.Sum) { WriteRecord(p); pend.Remove(id); }
+                        }
+                        return true;
+                    }
+                    if (m.StartsWith("Using ", Ord))
+                    {
+                        x = ReWorkers.Match(m);
+                        if (x.Success) { if (!pend.TryGetValue(id, out p)) p = GetPending(id, ticks, up, lineNo); p.N[WORK] = P(x.Groups["n"].Value); }
+                    }
+                    return true;
+                case 'E':
+                    if (m.StartsWith("Eden regions:", Ord))
+                    {
+                        x = ReRegion.Match(m);
+                        if (x.Success)
+                        {
+                            if (!pend.TryGetValue(id, out p)) p = GetPending(id, ticks, up, lineNo);
+                            if (p.Reg == null) p.Reg = NewReg();
+                            p.Reg[0] = P(x.Groups["b"].Value); p.Reg[1] = P(x.Groups["a"].Value);
+                            p.Reg[2] = x.Groups["c"].Success ? P(x.Groups["c"].Value) : double.NaN;
+                        }
+                        return true;
+                    }
+                    if (m.StartsWith("Evacuate Collection Set:", Ord))
+                    {
+                        x = RePhase.Match(m);
+                        if (x.Success) { if (!pend.TryGetValue(id, out p)) p = GetPending(id, ticks, up, lineNo); AddPhase(p, PEVAC, x); }
+                        return true;
+                    }
+                    if (m.StartsWith("Evacuation Failure", Ord))
+                    {
+                        if (!pend.TryGetValue(id, out p)) p = GetPending(id, ticks, up, lineNo);
+                        p.Flags |= FEvacFail;
+                    }
+                    return true;
+                case 'O':
+                    if (m.StartsWith("Old regions:", Ord))
+                    {
+                        x = ReRegion.Match(m);
+                        if (x.Success)
+                        {
+                            if (!pend.TryGetValue(id, out p)) p = GetPending(id, ticks, up, lineNo);
+                            if (p.Reg == null) p.Reg = NewReg();
+                            double b = P(x.Groups["b"].Value), a = P(x.Groups["a"].Value);
+                            if (double.IsNaN(p.Reg[6])) { p.Reg[6] = b; p.Reg[7] = a; } else { p.Reg[6] += b; p.Reg[7] += a; }
+                        }
+                        return true;
+                    }
+                    if (m.StartsWith("Other:", Ord))
+                    {
+                        x = RePhase.Match(m);
+                        if (x.Success) { if (!pend.TryGetValue(id, out p)) p = GetPending(id, ticks, up, lineNo); AddPhase(p, POTHER, x); }
+                    }
+                    return true;
+                case 'M':
+                    if (m.StartsWith("Metaspace: ", Ord))
+                    {
+                        x = ReMeta.Match(m);
+                        if (x.Success)
+                        {
+                            if (!pend.TryGetValue(id, out p)) p = GetPending(id, ticks, up, lineNo);
+                            p.N[MB] = P(x.Groups["b"].Value) / 1024;
+                            p.N[MA] = P(x.Groups["a"].Value) / 1024;
+                            if (x.Groups["bc"].Success) p.N[MC] = P(x.Groups["c"].Value) / 1024;
+                        }
+                        return true;
+                    }
+                    if (m.StartsWith("Merge Heap Roots:", Ord))
+                    {
+                        x = RePhase.Match(m);
+                        if (x.Success) { if (!pend.TryGetValue(id, out p)) p = GetPending(id, ticks, up, lineNo); AddPhase(p, PPRE, x); }
+                    }
+                    return true;
+                case 'S':
+                    if (m.StartsWith("Survivor regions:", Ord))
+                    {
+                        x = ReRegion.Match(m);
+                        if (x.Success)
+                        {
+                            if (!pend.TryGetValue(id, out p)) p = GetPending(id, ticks, up, lineNo);
+                            if (p.Reg == null) p.Reg = NewReg();
+                            p.Reg[3] = P(x.Groups["b"].Value); p.Reg[4] = P(x.Groups["a"].Value);
+                            p.Reg[5] = x.Groups["c"].Success ? P(x.Groups["c"].Value) : double.NaN;
+                        }
+                    }
+                    return true;
+                case 'H':
+                    if (m.StartsWith("Humongous regions:", Ord))
+                    {
+                        x = ReRegion.Match(m);
+                        if (x.Success)
+                        {
+                            if (!pend.TryGetValue(id, out p)) p = GetPending(id, ticks, up, lineNo);
+                            if (p.Reg == null) p.Reg = NewReg();
+                            p.Reg[8] = P(x.Groups["b"].Value); p.Reg[9] = P(x.Groups["a"].Value);
+                        }
+                    }
+                    return true;
+                case 'A':
+                    if (m.StartsWith("Archive regions:", Ord))
+                    {
+                        x = ReRegion.Match(m);
+                        if (x.Success)
+                        {
+                            if (!pend.TryGetValue(id, out p)) p = GetPending(id, ticks, up, lineNo);
+                            if (p.Reg == null) p.Reg = NewReg();
+                            double b = P(x.Groups["b"].Value), a = P(x.Groups["a"].Value);
+                            if (double.IsNaN(p.Reg[6])) { p.Reg[6] = b; p.Reg[7] = a; } else { p.Reg[6] += b; p.Reg[7] += a; }
+                        }
+                    }
+                    return true;
+                case 'C':
+                    if (m.StartsWith("Concurrent", Ord)) { ReadConcurrent(id, m, ticks, up, lineNo); return true; }
+                    if (m.StartsWith("CMS:", Ord))
+                    {
+                        x = ReGen.Match(m);
+                        if (x.Success)
+                        {
+                            if (!pend.TryGetValue(id, out p)) p = GetPending(id, ticks, up, lineNo);
+                            p.N[OB] = P(x.Groups["b"].Value) / 1024; p.N[OA] = P(x.Groups["a"].Value) / 1024; p.N[OC] = P(x.Groups["c"].Value) / 1024;
+                        }
+                    }
+                    return true;
+                case 'G':
+                    if (m.StartsWith("Garbage Collection", Ord)) ReadConcurrent(id, m, ticks, up, lineNo);
+                    return true;
+                case 'T':
+                    if (m.StartsWith("To-space exhausted", Ord))
+                    {
+                        if (!pend.TryGetValue(id, out p)) p = GetPending(id, ticks, up, lineNo);
+                        p.Flags |= FEvacFail;
+                        return true;
+                    }
+                    if (m.StartsWith("Tenured:", Ord))
+                    {
+                        x = ReGen.Match(m);
+                        if (x.Success)
+                        {
+                            if (!pend.TryGetValue(id, out p)) p = GetPending(id, ticks, up, lineNo);
+                            p.N[OB] = P(x.Groups["b"].Value) / 1024; p.N[OA] = P(x.Groups["a"].Value) / 1024; p.N[OC] = P(x.Groups["c"].Value) / 1024;
+                        }
+                    }
+                    return true;
+                case 'D':
+                    if (m.StartsWith("DefNew:", Ord))
+                    {
+                        x = ReGen.Match(m);
+                        if (x.Success) { if (!pend.TryGetValue(id, out p)) p = GetPending(id, ticks, up, lineNo); SetGen(p, x, true); }
+                    }
+                    return true;
+                default:
+                    return true;
+            }
+        }
+    }
 }
 '@
 
@@ -11965,6 +12622,21 @@ function Initialize-FastPath {
         $scan.IpSampleLines = $script:TaskIpSampleLines
         $scan.T = $texts
         $script:FastScanTemplate = $scan
+        # GC ログ (統合ログ) の 1 行ずつの解析 (Read-GcLine の統合ログの部分と同じ)。ファイルごとに Clone で書き込み先を指定する
+        $gcp = New-Object ($ns + '.GcUnifiedParser')
+        $gcp.NumCount = $script:GcNumCount
+        $gcp.ReDeco = $script:ReGcDeco; $gcp.RePauseSum = $script:ReGcPauseSum; $gcp.ReKind = $script:ReGcKind; $gcp.ReParen = $script:ReGcParen
+        $gcp.ReSubKind = $script:ReGcSubKind; $gcp.ReConcPauseKind = $script:ReGcConcPauseKind; $gcp.ReRegion = $script:ReGcRegion; $gcp.ReGen = $script:ReGcGen
+        $gcp.ReMeta = $script:ReGcMeta; $gcp.ReCpu = $script:ReGcCpu; $gcp.RePhase = $script:ReGcPhase; $gcp.ReWorkers = $script:ReGcWorkers
+        $gcp.ReConc = $script:ReGcConc; $gcp.ReConcStart = $script:ReGcConcStart; $gcp.ReConcPhase = $script:ReGcConcPhase; $gcp.ReFullPhase = $script:ReGcFullPhase
+        $gcp.ReZgc = $script:ReGcZgc; $gcp.ReUsing = $script:ReGcUsing; $gcp.ReInfo = $script:ReGcInfo; $gcp.ReSafepoint = $script:ReGcSafepoint
+        $gcp.ReStopped = $script:ReGcStopped; $gcp.ReSize = $script:ReGcSize; $gcp.ReYoungName = $script:ReGcYoungName
+        $gcp.TypeJvmStart = 'JVM 起動'
+        $gcp.TypeJvmStop = 'JVM 停止'
+        $gcp.RawHeapExit = 'Heap (JVM の終了時のヒープの状態)'
+        $gcp.RegionNoteFormat = 'リージョンサイズ {0} MB'
+        $gcp.TruncSuffix = $script:TruncSuffix
+        $script:FastGcTemplate = $gcp
         Write-Verbose ('FastPath: enabled ({0})' -f $ns)
         return $true
     }
@@ -12495,6 +13167,7 @@ try {
         $isAccess = $f.Access
         $isGc = $f.Gc
         if ($isGc) { Reset-GcParser }
+        $gcFast = $null
         # タスク負荷分散・MW アクセスログ集計: access_log / tracelog
         $isTaskAccess = ($f.TaskSrc -eq 'ACCESS')
         $isTaskTrace = ($f.TaskSrc -eq 'TRACE')
@@ -12643,6 +13316,7 @@ try {
                     if ($script:Fast) {
                         if ($isAccess) { $axEntry = $script:FastAccessEntry.Clone($script:Ckpt) }
                         if ($isTraceXml) { $txEntry = $script:FastTraceEntry.Clone($script:Ckpt) }
+                        if ($isGc -and $null -ne $script:FastGcTemplate) { $gcFast = $script:FastGcTemplate.Clone($script:Ckpt) }
                     }
 
                     $pActive = $false
@@ -12673,7 +13347,9 @@ try {
 
                         # GC ログ (gc.log*): GC の停止・並行サイクル・JVM の設定を解析する (エラー・警告の解析とは別に行う)
                         if ($isGc) {
-                            Read-GcLine $line $lineNo
+                            # (統合ログの行は C# で解析する。JDK 8 以前の形式の行と、C# を使用できない場合は Read-GcLine)
+                            if ($null -ne $gcFast -and $gcFast.ParseLine($line, $lineNo)) { $script:GcLineUnified = $true; $script:GcLineTicks = $gcFast.LineTicks }
+                            else { Read-GcLine $line $lineNo }
                             if ($script:GcLineUnified -and $null -eq $fmtRegex -and -not $pActive -and -not $isTrace -and -not $isTaskTrace -and (-not ($needEvents -or $needSql) -or -not $ReGcLevelWord.IsMatch($line))) {
                                 if ($script:GcLineTicks -gt 0 -and $script:GcLineTicks -ne $lastTicks) {
                                     $lastTicks = $script:GcLineTicks
@@ -13243,7 +13919,7 @@ try {
                         Write-TraceXmlRecord ($txSb.ToString()) $txLineNo $txTicks
                     }
                     if ($null -ne $txEntry) { $txEntry.Flush(); $script:CkTraceXml += $txEntry.Written }
-                    if ($isGc) { Complete-GcFile $f }
+                    if ($isGc) { Complete-GcFile $f $gcFast }
                     if ($lineNo -gt 0 -and $maxTicks -eq 0 -and -not ($isGc -and ($script:GcNeedAnchor -or $script:CkGc -gt 0))) { $note = 'タイムスタンプ付きの行なし (解析対象外の形式)' }
                     if ($isAccessLogLoop) {
                         if ($lineNo -gt 0 -and $maxTicks -eq 0) {
