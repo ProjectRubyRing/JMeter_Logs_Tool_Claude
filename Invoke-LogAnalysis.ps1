@@ -137,8 +137,10 @@
 
 .PARAMETER MaxTraceXmlRows
     tracelog_XML一覧シートに出力する最大行数。既定値 0 は全件 (Excel の上限 1,048,572 行で打ち切り)。
-    件数を絞っても、tracelog_XML概要シートの ErrorFlag の時間帯別件数分布は全件で集計します。
-    各上限での処理時間の目安は -EstimateListTime で確認できます。
+    tracelog_XML一覧シートには、ErrorFlag が 0 以外 (空・0・false・none・normal・ok・- 以外) の行だけを出力するため、
+    この上限は、そのうち何行まで出力するかを表します (ErrorFlag が空・タグがない行は 0 と同じ扱いで出力しません)。
+    上限で絞っても、条件に関係なく、tracelog_XML概要シートの ErrorFlag の時間帯別件数分布は正常な行を含む全件で集計します。
+    各上限での処理時間の目安は -EstimateListTime で確認できます (出力する行数は ErrorFlag が 0 以外の行の推定数)。
 
 .PARAMETER TraceXmlMode
     アプリケーションログの tracelog に含まれる XML (CA Dump!! 等) の出力形式。
@@ -147,7 +149,9 @@
 
 .PARAMETER MaxAccessRows
     accesslog一覧シートに出力する最大行数。既定値 0 は全件 (Excel の上限 1,048,572 行で打ち切り)。
-    件数を絞っても、accesslog概要シートの CA_ERRORFLG の時間帯別件数分布は全件で集計します。
+    accesslog一覧シートには、CA_ERRORFLG が 0 以外 (空・0・false・none・normal・ok・- 以外) の行だけを出力するため、
+    この上限は、そのうち何行まで出力するかを表します (CA_ERRORFLG が空・タグがない行は 0 と同じ扱いで出力しません)。
+    上限で絞っても、条件に関係なく、accesslog概要シートの CA_ERRORFLG の時間帯別件数分布と HTTP 応答状況は正常な行を含む全件で集計します。
 
 .PARAMETER EstimateListTime
     解析は行わず、tracelog_XML一覧・accesslog一覧の推定行数と、出力上限 (全件 / 1,000,000 / 500,000 / 200,000 /
@@ -380,6 +384,8 @@ $FlagNoValue = '(値なし)'                        # 概要シート: フラグ
 # 空・0 を表す十進数 ($ReFlagZero)・$FlagNormalWords の語 (大文字・小文字を区別しない) は正常、それ以外は異常。
 # 値が複数ある場合 (改行区切り) は、どれか 1 つでも異常なら異常
 $FlagNormalWords = @('false', 'none', 'normal', 'ok', '-')
+# tracelog_XML一覧 / accesslog一覧に出力するのは、この定義で「異常」(= ErrorFlag / CA_ERRORFLG が 0 ではない) の行だけ。
+# 値が空・タグなしの行は「0 (エラーなし)」と同じ扱いで、一覧には出力しない (件数・時間帯別の分布には全件を含める)
 $FlagNormalText = ('空 (値なし)・0 を表す数値 (0・00・0.0・-0 など)・' + ($FlagNormalWords -join '・'))    # 正常値の説明 (シートの注記)
 $FlagErrorLabel = '正常値以外'                   # 「異常」の範囲の短い表記 (見出し・件数の注記)
 $FlagOverviewMaxHours = 2232                    # 概要シートの時間帯 (1 時間ごと) を連続して並べる最大の区間数 (93 日。超える場合は件数のある時間帯のみ)
@@ -2265,6 +2271,8 @@ function Add-AccessRow {
     }
     if ($fast) { $script:FastXmlRows::AddFlagHourCount($script:AccessFlagHours, $script:AccessFlagValues, $Ticks, $FlagVal, $script:HourTicks, $script:FlagNoValue) }
     else { Add-FlagHourCount $script:AccessFlagHours $script:AccessFlagValues $Ticks $FlagVal }
+    # 一覧シートには CA_ERRORFLG が正常値以外 (異常) の行だけを出力する (件数・時間帯別の分布・HTTP 応答は上で全件を数えている)
+    if (-not $isFlagErr) { return }
     if ($script:AccessRows.Count -ge $script:MaxAccessRows) { return }
     $calT0 = [System.Diagnostics.Stopwatch]::GetTimestamp()
 
@@ -2299,6 +2307,8 @@ function Add-TraceXmlRow {
     }
     if ($fast) { $script:FastXmlRows::AddFlagHourCount($script:TraceXmlFlagHours, $script:TraceXmlFlagValues, $Ticks, $FlagVal, $script:HourTicks, $script:FlagNoValue) }
     else { Add-FlagHourCount $script:TraceXmlFlagHours $script:TraceXmlFlagValues $Ticks $FlagVal }
+    # 一覧シートには ErrorFlag が正常値以外 (異常) の行だけを出力する (件数・時間帯別の分布は上で全件を数えている)
+    if (-not $isFlagErr) { return }
     if ($script:TraceXmlRows.Count -ge $script:MaxTraceXmlRows) { return }
     $calT0 = [System.Diagnostics.Stopwatch]::GetTimestamp()
 
@@ -6686,7 +6696,7 @@ function Write-FlagOverviewSheet {
     # 一覧シートの概要: フラグ (<ErrorFlag> / <CA_ERRORFLG>) の値ごとの件数と、1 時間ごとの件数分布 (一覧の出力上限に関係なく全件を集計)
     #   Hours: [1 時間の開始 Ticks (0 = 時刻不明)] = [値] = 件数 / Values: [値] = 件数 / Total: 全件数 / Shown: 一覧シートに出力した行数
     #   HttpFiles: 指定した場合 (accesslog)、上段にアプリケーションの accesslog (XML) の HTTP 応答状況の表を出力する (Write-HttpStatusTable)
-    param($Zip, [string]$Name, [string]$Title, [string]$FlagName, [string]$ListSheet, $Hours, $Values, [long]$Total, [long]$Shown, [string]$ScopeNote, [object[]]$HttpFiles = $null)
+    param($Zip, [string]$Name, [string]$Title, [string]$FlagName, [string]$ListSheet, $Hours, $Values, [long]$Total, [long]$Shown, [string]$ScopeNote, [object[]]$HttpFiles = $null, [long]$Abnormal = -1)
     # 値の並び: 正常値 (空・0・false 等) → 異常値 (どちらも件数の多い順)。$FlagOverviewMaxCols を超える値は「その他」にまとめる
     # 内部キー (N / S:<単一値> / M:<値1>\n<値2>...) から直接正誤を判定し、表示名どうしが紛らわしい場合は明示的に区別する
     $ordCmp = [System.StringComparison]::Ordinal
@@ -6778,9 +6788,10 @@ function Write-FlagOverviewSheet {
     $sheet = Open-XlsxSheet -Zip $Zip -Name $Name -ColWidths $widths
     $sheet.Def.TitleRow = 0
     Write-XlsxRow $sheet 1 @($Title) @($script:S_TITLE) 27
-    $cut = ''
-    if ($Shown -lt $Total) { $cut = ('一覧シートへの出力は {0:N0} 行 (出力上限) ですが、' -f $Shown) }
-    Write-XlsxRow $sheet 2 @(('{0} ／ {1}この概要は全 {2:N0} 行を集計しています (一覧の出力上限に関係なく全件) ／ 一覧は「{3}」シート' -f $ScopeNote, $cut, $Total, $ListSheet)) @($script:S_NOTE)
+    # 一覧シートには FlagName が正常値以外 (異常) の行だけを出力する。この概要は正常な行を含む全件を集計する
+    $cut = ('一覧シートへの出力は {0} が 0 以外 (異常) の行だけの {1:N0} 行ですが、' -f $FlagName, $Shown)
+    if ($Abnormal -ge 0 -and $Shown -lt $Abnormal) { $cut = ('一覧シートへの出力は {0} が 0 以外 (異常) の {1:N0} 行のうち {2:N0} 行 (出力上限) ですが、' -f $FlagName, $Abnormal, $Shown) }
+    Write-XlsxRow $sheet 2 @(('{0} ／ {1}この概要は正常な行を含む全 {2:N0} 行を集計しています (一覧の出力条件・出力上限に関係なく全件) ／ 一覧は「{3}」シート' -f $ScopeNote, $cut, $Total, $ListSheet)) @($script:S_NOTE)
     Write-XlsxRow $sheet 3 @(('異常 = {0} が正常値 ({1}。大文字・小文字は区別しない) 以外の値 (一覧シートで赤く強調している値。値が複数ある行は、どれか 1 つでも異常なら異常) ／ 時間帯は 1 時間ごと (時刻のない行は直前のログの時刻。時刻が分からない行は「時刻不明」)' -f $FlagName, $script:FlagNormalText)) @($script:S_NOTE)
 
     # ■ アプリケーションの accesslog (XML) の HTTP 応答状況 (accesslog のみ。サマリーと同じ表)
@@ -11196,13 +11207,13 @@ try {
         foreach ($et in $estTargets) {
             if (-not $et.On) { continue }
             $entries = @($et.Files | ForEach-Object { $_.Entry })
-            $stats = Get-ListSampleStats $entries
+            $stats = Get-ListSampleStats $entries -FlagTag $ListFlagTags[$et.Kind]
             $cands = @($ListLimitCandidates)
             if ($cands -notcontains $et.Cur) { $cands = @(@($cands) + $et.Cur | Sort-Object { if ($_ -eq 0) { [long]::MaxValue } else { $_ } } -Descending) }
-            $est = Get-ListTimeEstimate $et.Kind $et.Mode $stats.Rows $cal $cands
+            $est = Get-ListTimeEstimate $et.Kind $et.Mode $stats.Rows $cal $cands $stats.FlagRows
             $basis = Format-ListRowBasis $stats
             Write-Host ''
-            Write-Host ('{0} ({1} ファイル / {2:N0} バイト / 形式 {3}): 約 {4:N0} 行 ({5})' -f $et.Sheet, $stats.Files, $stats.Bytes, $et.Mode, $stats.Rows, $basis.Label)
+            Write-Host ('{0} ({1} ファイル / {2:N0} バイト / 形式 {3}): 候補 約 {4:N0} 行のうち一覧に出力 (フラグが 0 以外) 約 {6:N0} 行 ({5})' -f $et.Sheet, $stats.Files, $stats.Bytes, $et.Mode, $stats.Rows, $basis.Label, $stats.FlagRows)
             Write-Host ('  行数の根拠: {0}' -f $basis.Detail)
             Write-Host ('  時間の根拠: {0}' -f $est.Basis)
             foreach ($it in $est.Items) {
@@ -12704,8 +12715,8 @@ $traceXmlModeText = 'XML を Excel 表に展開 (ErrorFlag は専用列に強調
 if (-not $script:TraceXmlExpand) { $traceXmlModeText = 'XML は文字列のまま (ErrorFlag のみ専用列に強調表示)' }
 $accessXmlModeText = 'XML を Excel 表に展開 (CA_ERRORFLG は専用列に展開)'
 if (-not $script:AccessXmlExpand) { $accessXmlModeText = 'XML は文字列のまま (CA_ERRORFLG のみ Excel 表の列に展開)' }
-$traceXmlCondText = ('ファイル名に {0} を含むアプリケーションログ ({1:N0} ファイル) ／ 出力形式: {2} ／ {3:N0} 行 (ErrorFlag 異常 {4:N0} 件)' -f $TraceFileWord, $traceXmlFiles.Length, $traceXmlModeText, $script:TraceXmlTotal, $script:TraceXmlFlagErr)
-$accessCondText = ('ファイル名に {0} を含むアプリケーションログ ({1:N0} ファイル) ／ 出力形式: {2} ／ {3:N0} 行 (XML の項目 {4:N0} 列 / CA_ERRORFLG 異常 {5:N0} 件)' -f $AccessFileWord, $accessFiles.Length, $accessXmlModeText, $script:AccessTotal, $script:AccessColNames.Count, $script:AccessFlagErr)
+$traceXmlCondText = ('ファイル名に {0} を含むアプリケーションログ ({1:N0} ファイル) ／ 出力形式: {2} ／ {3:N0} 行のうち ErrorFlag が 0 以外 (異常) の {4:N0} 件のみ一覧に出力' -f $TraceFileWord, $traceXmlFiles.Length, $traceXmlModeText, $script:TraceXmlTotal, $script:TraceXmlFlagErr)
+$accessCondText = ('ファイル名に {0} を含むアプリケーションログ ({1:N0} ファイル) ／ 出力形式: {2} ／ {3:N0} 行のうち CA_ERRORFLG が 0 以外 (異常) の {5:N0} 件のみ一覧に出力 (XML の項目 {4:N0} 列)' -f $AccessFileWord, $accessFiles.Length, $accessXmlModeText, $script:AccessTotal, $script:AccessColNames.Count, $script:AccessFlagErr)
 $traceCondText = ('ファイル名に {0} を含むログ ({1:N0} ファイル) のうち、{2} を含み、かつ {3} のいずれかを含む行' -f $TraceFileWord, $traceFiles.Length, $TraceRequired, ($TraceKeywords -join ' / '))
 $mwAccessCondText = ('mid/<ECSタスクID>/access_log* ({0:N0} ファイル) ／ 合計 {1:N0} 件 (JMeter {2:N0} / ヘルスチェック {3:N0} / 通常リクエスト {4:N0}) ／ IP別・時間帯別・ステータス別・詳細集計で出力' -f $mwAccessFiles.Length, $script:MwAccessTotal, $script:MwAccessCatTotals[0], $script:MwAccessCatTotals[1], $script:MwAccessCatTotals[2])
 $taskCondText = ('tracelog {0:N0} ファイル (ファイル名の IP アドレスをタスクとし、{1} と {2} を含む行を 1 リクエストとして数える。ない場合は {3}) ／ access_log {4:N0} ファイル (mid/<ECSタスクID>/ 配下のファイル名が {5} で始まるログの 1 行を 1 リクエストとして数える。{6} を含む行と、パスが {7} の行 (JMeter の User-Agent の行を除く) は、リクエスト数・4xx・5xx から除く) ／ 時系列グラフの集計単位: {8} (-TaskBucketMinutes。省略時はグラフの初期表示の単位)・期間: ログの終了日の 0:00 ～ ログの最終時刻 (グラフと同じ)' -f $taskTraceFiles.Length, $TraceRequired, $TraceKeywords[0], (($TraceKeywords | Select-Object -Skip 1) -join ' / '), $taskAccessFiles.Length, $TaskAccessPrefix, $TaskHealthWord, $MwAccessHealthPath, $taskUnitText)
@@ -12990,8 +13001,8 @@ function Get-LogReportNotes {
     }
     if ($script:optSql -and $script:SqlTotal -gt $script:SqlRows.Count) { $cuts.Add(('SQL一覧 は {0:N0} 件中 {1:N0} 件' -f $script:SqlTotal, $script:SqlRows.Count)) }
     if ($script:optTrace -and $script:TraceTotal -gt $script:TraceRows.Count) { $cuts.Add(('tracelog抽出 は {0:N0} 行中 {1:N0} 行' -f $script:TraceTotal, $script:TraceRows.Count)) }
-    if ($script:optTrace -and $script:TraceXmlTotal -gt $script:TraceXmlRows.Count) { $cuts.Add(('{0} は {1:N0} 件中 {2:N0} 件' -f $TraceXmlSheetName, $script:TraceXmlTotal, $script:TraceXmlRows.Count)) }
-    if ($script:optAccess -and $script:AccessTotal -gt $script:AccessRows.Count) { $cuts.Add(('accesslog一覧 は {0:N0} 件中 {1:N0} 件' -f $script:AccessTotal, $script:AccessRows.Count)) }
+    if ($script:optTrace -and $script:TraceXmlFlagErr -gt $script:TraceXmlRows.Count) { $cuts.Add(('{0} は ErrorFlag 異常 {1:N0} 件中 {2:N0} 件' -f $TraceXmlSheetName, $script:TraceXmlFlagErr, $script:TraceXmlRows.Count)) }
+    if ($script:optAccess -and $script:AccessFlagErr -gt $script:AccessRows.Count) { $cuts.Add(('accesslog一覧 は CA_ERRORFLG 異常 {0:N0} 件中 {1:N0} 件' -f $script:AccessFlagErr, $script:AccessRows.Count)) }
     if ($script:optMwAccess -and $script:MwAccessDetailTruncated) { $cuts.Add(('{0} は {1:N0} 行中 {2:N0} 行' -f $MwAccessSheetDetail, $script:MwAccessDetailTotalRows, $MaxMwAccessRows)) }
     if ($script:SearchTotal -gt $script:SearchRows.Count) { $cuts.Add(('検索結果 は {0:N0} 行中 {1:N0} 行' -f $script:SearchTotal, $script:SearchRows.Count)) }
     if ($script:optGc -and $script:GcListTotal -gt $script:GcListRows.Count) { $cuts.Add(('GC一覧 は {0:N0} 行中 {1:N0} 行' -f $script:GcListTotal, $script:GcListRows.Count)) }
@@ -13202,6 +13213,8 @@ function Write-LogWorkbook {
     if ($script:optAccess -and $accessFiles.Length -gt 0) {
         # (accesslog概要シートにも同じ表を出力する。基本レポートを選ばない実行でも HTTP 応答状況を確認できるようにするため)
         $r = Write-HttpStatusTable $sheet ($r + 2) $accessFiles $merges
+        $r++
+        Write-XlsxRow $sheet $r @(('※ accesslog 一覧は、XML {0:N0} 行のうち <CA_ERRORFLG> が 0 以外 (異常値: {1}) の {2:N0} 件のみ「{3}」シートに出力しています (HTTP 応答状況と「{4}」シートの件数分布は全件)。' -f $script:AccessTotal, $FlagErrorLabel, $script:AccessFlagErr, $AccessSheetName, $AccessOverviewSheet)) @($S_NOTE)
         if ($script:AccessFlagErr -gt 0) {
             $r++
             Write-XlsxRow $sheet $r @(('※ 注意: accesslog の <CA_ERRORFLG> が異常値 ({0}) の行が {1:N0} 件あります。「{2}」シートの CA_ERRORFLG 列を確認してください。' -f $FlagErrorLabel, $script:AccessFlagErr, $AccessSheetName)) @($S_ALERT_NOTE)
@@ -13343,7 +13356,7 @@ function Write-LogWorkbook {
             $r++
             $txNoteStyle = $S_NOTE
             if ($script:TraceXmlFlagErr -gt 0) { $txNoteStyle = $S_ALERT_NOTE }
-            Write-XlsxRow $sheet $r @(('※ アプリケーションログの tracelog 内の XML は「{0}」シートに出力しています ({1:N0} 行 / <ErrorFlag> 異常 {2:N0} 件 / 出力形式: {3})。' -f $TraceXmlSheetName, $script:TraceXmlTotal, $script:TraceXmlFlagErr, $traceXmlModeText)) @($txNoteStyle)
+            Write-XlsxRow $sheet $r @(('※ アプリケーションログの tracelog 内の XML は {1:N0} 行あり、うち <ErrorFlag> が 0 以外 (異常) の {2:N0} 件のみ「{0}」シートに出力しています (出力形式: {3})。' -f $TraceXmlSheetName, $script:TraceXmlTotal, $script:TraceXmlFlagErr, $traceXmlModeText)) @($txNoteStyle)
         }
     }
 
@@ -13401,12 +13414,12 @@ function Write-LogWorkbook {
     if ($script:optTrace) {
         $sheetGuide += , @($TraceSheetName, ('ファイル名に {0} を含むログから抽出した、{1} を含み、かつ {2} を含む行の一覧 (出力日時・ファイル・行番号)' -f $TraceFileWord, $TraceRequired, ($TraceKeywords -join ' / ')))
         if ($traceXmlFiles.Length -gt 0) {
-            $sheetGuide += , @($TraceXmlSheetName, ('アプリケーションログの {0} に含まれる XML (CA Dump!! 等) の一覧 ({1}。XML 内の <ErrorFlag> を専用列に強調表示)' -f $TraceFileWord, $traceXmlModeText))
+            $sheetGuide += , @($TraceXmlSheetName, ('アプリケーションログの {0} に含まれる XML (CA Dump!! 等) のうち <ErrorFlag> が 0 以外 (異常) の行の一覧 ({1}。XML 内の <ErrorFlag> を専用列に強調表示。正常な行は出力しない)' -f $TraceFileWord, $traceXmlModeText))
             $sheetGuide += , @($TraceXmlOverviewSheet, ('{0} の概要: <ErrorFlag> の値ごとの件数と、1 時間ごとの件数分布 (一覧の出力上限に関係なく全件を集計)' -f $TraceXmlSheetName))
         }
     }
     if ($script:optAccess) {
-        $sheetGuide += , @($AccessSheetName, ('ファイル名に {0} を含むアプリケーションログの XML 一覧 ({1}。1 件 1 行)' -f $AccessFileWord, $accessXmlModeText))
+        $sheetGuide += , @($AccessSheetName, ('ファイル名に {0} を含むアプリケーションログの XML のうち <CA_ERRORFLG> が 0 以外 (異常) の行の一覧 ({1}。1 件 1 行。正常な行は出力しない)' -f $AccessFileWord, $accessXmlModeText))
         $sheetGuide += , @($AccessOverviewSheet, ('{0} の概要: HTTP 応答状況 (サマリーと同じ表)、<CA_ERRORFLG> の値ごとの件数と、1 時間ごとの件数分布 (一覧の出力上限に関係なく全件を集計)' -f $AccessSheetName))
     }
     if ($hasSearch) {
@@ -13447,13 +13460,13 @@ function Write-LogWorkbook {
         $r++
         Write-XlsxRow $sheet $r @(('※ 注意: tracelog 抽出は {0:N0} 行のうち {1:N0} 行のみ {2}シートに出力しています (抽出行数は全件を反映)。' -f $script:TraceTotal, $MaxTraceRows, $TraceSheetName)) @($S_ALERT_NOTE)
     }
-    if ($script:optTrace -and $script:TraceXmlTotal -gt $script:MaxTraceXmlRows) {
+    if ($script:optTrace -and $script:TraceXmlFlagErr -gt $script:MaxTraceXmlRows) {
         $r++
-        Write-XlsxRow $sheet $r @(('※ 注意: tracelog XML は {0:N0} 件のうち {1:N0} 件のみ {2}シートに出力しています ({3}。{4}シートの件数分布は全件を反映)。' -f $script:TraceXmlTotal, $script:MaxTraceXmlRows, $TraceXmlSheetName, $traceXmlLimitText, $TraceXmlOverviewSheet)) @($S_ALERT_NOTE)
+        Write-XlsxRow $sheet $r @(('※ 注意: tracelog XML は ErrorFlag 異常の {0:N0} 件のうち {1:N0} 件のみ {2}シートに出力しています ({3}。{4}シートの件数分布は全件を反映)。' -f $script:TraceXmlFlagErr, $script:MaxTraceXmlRows, $TraceXmlSheetName, $traceXmlLimitText, $TraceXmlOverviewSheet)) @($S_ALERT_NOTE)
     }
-    if ($script:optAccess -and $script:AccessTotal -gt $script:MaxAccessRows) {
+    if ($script:optAccess -and $script:AccessFlagErr -gt $script:MaxAccessRows) {
         $r++
-        Write-XlsxRow $sheet $r @(('※ 注意: accesslog は {0:N0} 行のうち {1:N0} 行のみ {2}シートに出力しています ({3}。{4}シートの件数分布は全件を反映)。' -f $script:AccessTotal, $script:MaxAccessRows, $AccessSheetName, $accessLimitText, $AccessOverviewSheet)) @($S_ALERT_NOTE)
+        Write-XlsxRow $sheet $r @(('※ 注意: accesslog は CA_ERRORFLG 異常の {0:N0} 件のうち {1:N0} 件のみ {2}シートに出力しています ({3}。{4}シートの件数分布は全件を反映)。' -f $script:AccessFlagErr, $script:MaxAccessRows, $AccessSheetName, $accessLimitText, $AccessOverviewSheet)) @($S_ALERT_NOTE)
     }
     if ($script:optMwAccess -and $script:MwAccessDetailTruncated) {
         $r++
@@ -14412,19 +14425,20 @@ function Write-LogWorkbook {
         if ($script:TraceXmlHasNote) { $cols.Add(@{ H = '備考'; W = 50; S = $S_ALERT_B; I = 9 }) }
         $cols.Add(@{ H = ('XML 全文' + "`n" + '※全文はセルを選択して確認'); W = 80; S = $S_TEXT; I = 8 })
         $noteAlert = ($script:TraceXmlFlagErr -gt 0)
-        if ($script:TraceXmlTotal -gt $items.Length) {
-            $note = ('{0} ／ 注意: {1:N0} 行のうち {2:N0} 行のみ出力 ({5}) ／ ErrorFlag 異常 ({6}): {3:N0} 件 ／ 出力形式: {4}' -f $scopeNote, $script:TraceXmlTotal, $items.Length, $script:TraceXmlFlagErr, $traceXmlModeText, $traceXmlLimitText, $FlagErrorLabel)
+        # 一覧に出力するのは ErrorFlag が正常値以外 (異常) の行だけ (正常値の行・ErrorFlag のない行は、件数分布シートでのみ全件を数える)
+        if ($script:TraceXmlFlagErr -gt $items.Length) {
+            $note = ('{0} ／ 注意: ErrorFlag 異常 ({6}) の {3:N0} 件のうち {2:N0} 件のみ出力 ({5}) ／ XML 全 {1:N0} 行 (異常でない {7:N0} 行は出力しません) ／ 出力形式: {4}' -f $scopeNote, $script:TraceXmlTotal, $items.Length, $script:TraceXmlFlagErr, $traceXmlModeText, $traceXmlLimitText, $FlagErrorLabel, ($script:TraceXmlTotal - $script:TraceXmlFlagErr))
             $noteAlert = $true
         }
         else {
-            $note = ('{0} ／ 対象 {1:N0} ファイル ／ {2:N0} 行 ／ ErrorFlag 異常 ({5}): {3:N0} 件 ／ 出力形式: {4}' -f $scopeNote, $traceXmlFiles.Length, $script:TraceXmlTotal, $script:TraceXmlFlagErr, $traceXmlModeText, $FlagErrorLabel)
+            $note = ('{0} ／ 対象 {1:N0} ファイル ／ ErrorFlag が 0 以外 (異常: {5}) の {3:N0} 件のみ出力 ／ XML 全 {2:N0} 行 (異常でない {6:N0} 行は出力しません) ／ 出力形式: {4}' -f $scopeNote, $traceXmlFiles.Length, $script:TraceXmlTotal, $script:TraceXmlFlagErr, $traceXmlModeText, $FlagErrorLabel, ($script:TraceXmlTotal - $script:TraceXmlFlagErr))
         }
-        $note2 = ('※ XML 内の <ErrorFlag> は専用列に抽出し、正常値 ({1}) 以外の異常値を赤背景・太字で強調表示しています (オートフィルターで異常行のみ絞り込み可能)。ErrorFlag の値ごとの時間帯別の件数分布 (全件) は「{0}」シートにあります。' -f $TraceXmlOverviewSheet, $FlagNormalText)
-        Write-TableSheet -Zip $xlsx -Name $TraceXmlSheetName -Title 'tracelog XML 一覧 (CA Dump 等 / ErrorFlag 強調)' -Note $note -NoteIsAlert $noteAlert -Columns $cols.ToArray() -Rows $items -Note2 $note2
+        $note2 = ('※ このシートには <ErrorFlag> が正常値 ({1}) 以外の行だけを出力しています (ErrorFlag の値が空・タグがない行は 0 と同じ扱いで出力しません)。異常値は赤背景・太字で強調表示しています。ErrorFlag の値ごとの時間帯別の件数分布 (正常な行を含む全件) は「{0}」シートにあります。' -f $TraceXmlOverviewSheet, $FlagNormalText)
+        Write-TableSheet -Zip $xlsx -Name $TraceXmlSheetName -Title 'tracelog XML 一覧 (ErrorFlag が 0 以外の行のみ)' -Note $note -NoteIsAlert $noteAlert -Columns $cols.ToArray() -Rows $items -Note2 $note2
         $script:CalTraceSheet += [System.Diagnostics.Stopwatch]::GetTimestamp() - $calT0
         $script:CalTraceOutN = $items.Length
         Write-FlagOverviewSheet -Zip $xlsx -Name $TraceXmlOverviewSheet -Title 'tracelog XML 一覧の概要 (ErrorFlag の値ごとの時間帯別件数)' -FlagName 'ErrorFlag' -ListSheet $TraceXmlSheetName `
-            -Hours $script:TraceXmlFlagHours -Values $script:TraceXmlFlagValues -Total $script:TraceXmlTotal -Shown $items.Length -ScopeNote $scopeNote
+            -Hours $script:TraceXmlFlagHours -Values $script:TraceXmlFlagValues -Total $script:TraceXmlTotal -Shown $items.Length -Abnormal $script:TraceXmlFlagErr -ScopeNote $scopeNote
     }
     } # end if ($script:optTrace)
 
@@ -14456,22 +14470,22 @@ function Write-LogWorkbook {
     # XML 全文は折り返さず 1 行表示 (全文はセル選択で確認)
     $cols.Add(@{ H = ('XML 全文' + "`n" + '※全文はセルを選択して確認'); W = 80; S = $S_TEXT; I = 7 })
     $noteAlert = ($script:AccessFlagErr -gt 0)
-    if ($script:AccessTotal -gt $items.Length) {
-        $note = ('{0} ／ 注意: {1:N0} 行のうち {2:N0} 行のみ出力 ({5}) ／ CA_ERRORFLG 異常: {3:N0} 件 ／ 出力形式: {4}' -f $scopeNote, $script:AccessTotal, $items.Length, $script:AccessFlagErr, $accessXmlModeText, $accessLimitText)
+    if ($script:AccessFlagErr -gt $items.Length) {
+        $note = ('{0} ／ 注意: CA_ERRORFLG 異常 ({6}) の {3:N0} 件のうち {2:N0} 件のみ出力 ({5}) ／ XML 全 {1:N0} 行 (異常でない {7:N0} 行は出力しません) ／ 出力形式: {4}' -f $scopeNote, $script:AccessTotal, $items.Length, $script:AccessFlagErr, $accessXmlModeText, $accessLimitText, $FlagErrorLabel, ($script:AccessTotal - $script:AccessFlagErr))
         $noteAlert = $true
     }
     elseif ($accessFiles.Length -eq 0) {
         $note = ('{0} ／ 出力対象のアプリケーションログに、ファイル名に {1} を含むファイルはありませんでした。' -f $scopeNote, $AccessFileWord)
     }
     else {
-        $note = ('{0} ／ ファイル名に {1} を含むアプリケーションログ ({2:N0} ファイル) ／ {3:N0} 行 ／ CA_ERRORFLG 異常: {4:N0} 件 ／ 出力形式: {5}' -f $scopeNote, $AccessFileWord, $accessFiles.Length, $script:AccessTotal, $script:AccessFlagErr, $accessXmlModeText)
+        $note = ('{0} ／ ファイル名に {1} を含むアプリケーションログ ({2:N0} ファイル) ／ CA_ERRORFLG が 0 以外 (異常: {6}) の {4:N0} 件のみ出力 ／ XML 全 {3:N0} 行 (異常でない {7:N0} 行は出力しません) ／ 出力形式: {5}' -f $scopeNote, $AccessFileWord, $accessFiles.Length, $script:AccessTotal, $script:AccessFlagErr, $accessXmlModeText, $FlagErrorLabel, ($script:AccessTotal - $script:AccessFlagErr))
     }
-    $axNote2 = ('※ CA_ERRORFLG の値ごとの時間帯別の件数分布 (全件) は「{0}」シートにあります。' -f $AccessOverviewSheet)
-    Write-TableSheet -Zip $xlsx -Name $AccessSheetName -Title 'accesslog 一覧 (XML の内容)' -Note $note -NoteIsAlert $noteAlert -Columns $cols.ToArray() -Rows $items -Note2 $axNote2
+    $axNote2 = ('※ このシートには <CA_ERRORFLG> が正常値 ({1}) 以外の行だけを出力しています (CA_ERRORFLG の値が空・タグがない行は 0 と同じ扱いで出力しません)。CA_ERRORFLG の値ごとの時間帯別の件数分布 (正常な行を含む全件) と HTTP 応答状況は「{0}」シートにあります。' -f $AccessOverviewSheet, $FlagNormalText)
+    Write-TableSheet -Zip $xlsx -Name $AccessSheetName -Title 'accesslog 一覧 (CA_ERRORFLG が 0 以外の行のみ)' -Note $note -NoteIsAlert $noteAlert -Columns $cols.ToArray() -Rows $items -Note2 $axNote2
     $script:CalAccessSheet += [System.Diagnostics.Stopwatch]::GetTimestamp() - $calT0
     $script:CalAccessOutN = $items.Length
     Write-FlagOverviewSheet -Zip $xlsx -Name $AccessOverviewSheet -Title 'accesslog 一覧の概要 (HTTP 応答状況・CA_ERRORFLG の値ごとの時間帯別件数)' -FlagName 'CA_ERRORFLG' -ListSheet $AccessSheetName `
-        -Hours $script:AccessFlagHours -Values $script:AccessFlagValues -Total $script:AccessTotal -Shown $items.Length -ScopeNote $scopeNote -HttpFiles $accessFiles
+        -Hours $script:AccessFlagHours -Values $script:AccessFlagValues -Total $script:AccessTotal -Shown $items.Length -Abnormal $script:AccessFlagErr -ScopeNote $scopeNote -HttpFiles $accessFiles
     } # end if ($script:optAccess)
 
     # ===== 検索結果 =====
@@ -14615,13 +14629,17 @@ function Write-LogWorkbook {
         if (-not $f.NeedSql) { $sqlVal = $null }
         $winOutVal = $null
         if ($script:WinOn -and $f.NeedRead) { $winOutVal = $f.WinOut }
+        $txFlagVal = $null
+        if ($f.TraceXml) { $txFlagVal = $f.TraceXmlFlagErr }
+        $axFlagVal = $null
+        if ($f.Access) { $axFlagVal = $f.AccessFlagErr }
         $rows.Add(@($KindLabel[$f.Kind], $f.Container, $f.Service, $f.Task, $f.ZipPath, $f.Size, $linesVal, $f.First, $f.Last, $errVal, $warnVal, $sqlVal, $f.Note,
-                $mode, $f.Format, $f.FormatBy, $f.Hits, $traceHits, $accessRows, $rawErr, $gcEv, $taskInfo, $f.TaskReq, $winOutVal))
+                $mode, $f.Format, $f.FormatBy, $f.Hits, $traceHits, $accessRows, $rawErr, $gcEv, $taskInfo, $f.TaskReq, $winOutVal, $txFlagVal, $axFlagVal))
     }
     # 調査対象から除外したファイル (読み込んでいないため、パスとサイズのみ)
     foreach ($x in $excludedFiles) {
         $rows.Add(@('-', $x.Container, $x.Service, '-', $x.ZipPath, $x.Size, $null, $null, $null, $null, $null, $null, 'mid 配下の perf フォルダー内のため調査対象外',
-                '除外', '-', '-', $null, $null, $null, $null, $null, $null, $null, $null))
+                '除外', '-', '-', $null, $null, $null, $null, $null, $null, $null, $null, $null, $null))
     }
     $cols = New-Object System.Collections.Generic.List[object]
     $cols.Add(@{ H = 'No'; W = 6; S = $S_INT; I = -1 })
@@ -14642,7 +14660,9 @@ function Write-LogWorkbook {
     $cols.Add(@{ H = '警告件数'; W = 11; S = $S_INT; I = 10 })
     if ($script:optSql) { $cols.Add(@{ H = 'SQL 件数'; W = 11; S = $S_INT; I = 11 }) }
     if ($script:optTrace) { $cols.Add(@{ H = ('tracelog' + "`n" + '抽出行数'); W = 11; S = $S_INT; I = 17 }) }
-    if ($script:optAccess) { $cols.Add(@{ H = ('accesslog' + "`n" + '出力行数'); W = 11; S = $S_INT; I = 18 }) }
+    if ($script:optTrace -and $traceXmlFiles.Length -gt 0) { $cols.Add(@{ H = ('tracelog XML' + "`n" + 'ErrorFlag 異常' + "`n" + '(一覧に出力)'); W = 14; S = $S_INT; I = 24 }) }
+    if ($script:optAccess) { $cols.Add(@{ H = ('accesslog' + "`n" + 'XML 行数' + "`n" + '(全件)'); W = 11; S = $S_INT; I = 18 }) }
+    if ($script:optAccess) { $cols.Add(@{ H = ('accesslog' + "`n" + 'CA_ERRORFLG 異常' + "`n" + '(一覧に出力)'); W = 16; S = $S_INT; I = 25 }) }
     if ($script:optGc) { $cols.Add(@{ H = ('GC' + "`n" + 'イベント数'); W = 11; S = $S_INT; I = 20 }) }
     if ($script:optTask -and ($taskAccessFiles.Length + $taskTraceFiles.Length) -gt 0) {
         $cols.Add(@{ H = ('タスク負荷分散' + "`n" + '(集計元: タスク)'); W = 30; S = $S_TEXT; I = 21 })
@@ -14857,11 +14877,11 @@ if ($script:optTrace) {
     for ($i = 0; $i -lt $TraceKeywords.Length; $i++) { $traceParts.Add(('{0} {1:N0} 行' -f $TraceKeywords[$i], $script:TraceCounts[$i])) }
     Write-Host ('tracelog 抽出   : {0:N0} 行 ({1}) ／ 対象 {2:N0} ファイル' -f $script:TraceTotal, ($traceParts.ToArray() -join ' / '), $traceFiles.Length)
     if ($traceXmlFiles.Length -gt 0) {
-        Write-Host ('tracelog XML    : {0:N0} 行 (一覧に {5:N0} 行出力 / ErrorFlag 異常 {1:N0} 件 / 項目 {2:N0} 列 / 形式 {3}) ／ 対象 {4:N0} ファイル' -f $script:TraceXmlTotal, $script:TraceXmlFlagErr, $script:TraceXmlColNames.Count, $TraceXmlMode, $traceXmlFiles.Length, $script:CalTraceOutN)
+        Write-Host ('tracelog XML    : {0:N0} 行 (うち ErrorFlag 異常 {1:N0} 件のみ一覧に {5:N0} 行出力 / 項目 {2:N0} 列 / 形式 {3}) ／ 対象 {4:N0} ファイル' -f $script:TraceXmlTotal, $script:TraceXmlFlagErr, $script:TraceXmlColNames.Count, $TraceXmlMode, $traceXmlFiles.Length, $script:CalTraceOutN)
     }
 }
 if ($script:optAccess) {
-    Write-Host ('accesslog 一覧  : {0:N0} 行 (一覧に {5:N0} 行出力 / CA_ERRORFLG 異常 {1:N0} 件 / XML の項目 {2:N0} 列 / 形式 {3}) ／ 対象 {4:N0} ファイル' -f $script:AccessTotal, $script:AccessFlagErr, $script:AccessColNames.Count, $AccessXmlMode, $accessFiles.Length, $script:CalAccessOutN)
+    Write-Host ('accesslog 一覧  : {0:N0} 行 (うち CA_ERRORFLG 異常 {1:N0} 件のみ一覧に {5:N0} 行出力 / XML の項目 {2:N0} 列 / 形式 {3}) ／ 対象 {4:N0} ファイル' -f $script:AccessTotal, $script:AccessFlagErr, $script:AccessColNames.Count, $AccessXmlMode, $accessFiles.Length, $script:CalAccessOutN)
 }
 if ($script:optMwAccess -and $mwAccessFiles.Length -gt 0) {
     Write-Host ('MW アクセス集計 : 合計 {0:N0} 件 (JMeter {1:N0} / ヘルスチェック {2:N0} / 通常リクエスト {3:N0}) ／ 対象 {4:N0} ファイル' -f $script:MwAccessTotal, $script:MwAccessCatTotals[0], $script:MwAccessCatTotals[1], $script:MwAccessCatTotals[2], $mwAccessFiles.Length)
