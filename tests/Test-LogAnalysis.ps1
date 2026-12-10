@@ -2627,6 +2627,74 @@ continuation NEEDLE
     [IO.File]::WriteAllText($j21Rule, '[1, 2]', [Text.UTF8Encoding]::new($false))
     Assert-Fails { & $analyzer -ZipPath $j21Zip -OutputPath (Join-Path $caseDir 'j21-bad.xlsx') -Section gc -GcRuleFile $j21Rule } '形式の JSON'
 
+    # G1: 画面の GC の詳細分析の設定 (停止時間の目標・GC停止上位の件数・判定ルールファイル) と、判定ルールファイルの読み取り (LogArchive.ps1 の Read-GcRuleFile)
+    $g1Dir = Join-Path $caseDir 'g1'
+    [void][IO.Directory]::CreateDirectory($g1Dir)
+    $g1Rules = Get-GcDefaultRules
+    Assert-Equal 25 $g1Rules.Count 'G1: 判定ルールの項目数 (25)'
+    Assert-Equal 25 $GcRuleComments.Count 'G1: 判定ルールの項目の説明の数 (25)'
+    Assert-Equal 200 $g1Rules['PauseTargetMs'] 'G1: PauseTargetMs の既定値'
+    $g1Tmpl = Join-Path $g1Dir 'gc-rules.json'
+    Write-GcRuleTemplate $g1Tmpl
+    $g1TmplText = [IO.File]::ReadAllText($g1Tmpl, [Text.Encoding]::UTF8)
+    $g1TmplLoad = Read-GcRuleFile $g1Tmpl
+    Assert-Equal '' $g1TmplLoad.Error 'G1: ひな形を判定ルールファイルとして読み込める'
+    Assert-Equal 25 $g1TmplLoad.Applied.Count 'G1: ひな形にすべての項目がある'
+    $g1Same = $true
+    foreach ($k in $g1Rules.Keys) { if ([double]$g1TmplLoad.Rules[$k] -ne [double]$g1Rules[$k]) { $g1Same = $false } }
+    Assert-Equal $true $g1Same 'G1: ひな形の値は既定値と同じ'
+    Assert-Equal $false ($g1TmplText.Contains("`r")) 'G1: ひな形は LF'
+    $g1Bad = Join-Path $g1Dir 'bad.json'
+    [IO.File]::WriteAllText($g1Bad, '{ "TtspNoteMs": 50, "NoSuch": 1, "P99WarnMs": -1 }', [Text.Encoding]::UTF8)
+    Assert-Equal 'P99WarnMs の値 (-1) は 0 以上の数値で指定してください' (Read-GcRuleFile $g1Bad).Error 'G1: 負の値はエラー'
+    [IO.File]::WriteAllText($g1Bad, '{ "TtspNoteMs": "abc" }', [Text.Encoding]::UTF8)
+    Assert-Equal $true (Read-GcRuleFile $g1Bad).Error.Contains('TtspNoteMs の値 (abc) は 0 以上の数値') 'G1: 数値以外の値はエラー'
+    [IO.File]::WriteAllText($g1Bad, '{ "TtspNoteMs": true }', [Text.Encoding]::UTF8)
+    Assert-Equal $true (Read-GcRuleFile $g1Bad).Error.Contains('は 0 以上の数値で指定してください') 'G1: true / false はエラー'
+    [IO.File]::WriteAllText($g1Bad, '{ broken', [Text.Encoding]::UTF8)
+    Assert-Equal $true (Read-GcRuleFile $g1Bad).Error.StartsWith('JSON を読み取れません') 'G1: JSON の形式の誤りはエラー'
+    [IO.File]::WriteAllText($g1Bad, '[1]', [Text.Encoding]::UTF8)
+    Assert-Equal $true (Read-GcRuleFile $g1Bad).Error.Contains('形式の JSON で指定してください') 'G1: 配列はエラー'
+    Assert-Equal $true (Read-GcRuleFile (Join-Path $g1Dir 'none.json')).Error.StartsWith('ファイルが見つかりません') 'G1: ないファイルはエラー'
+    Assert-Equal $true (Read-GcRuleFile $g1Dir).Error.StartsWith('ファイルではなくフォルダーが指定されています') 'G1: フォルダーはエラー'
+    $g1Unk = Join-Path $g1Dir 'unknown.json'
+    [IO.File]::WriteAllText($g1Unk, '{ "TtspNoteMs": 50, "NoSuch": 1 }', [Text.Encoding]::UTF8)
+    $g1UnkLoad = Read-GcRuleFile $g1Unk
+    Assert-Equal ',50,NoSuch' ((@($g1UnkLoad.Error) + @([string]$g1UnkLoad.Rules['TtspNoteMs']) + @($g1UnkLoad.Unknown -join ',')) -join ',') 'G1: 不明な項目は Unknown に入れて無視し、既知の項目は反映'
+    Push-Location $g1Dir
+    try { Assert-Equal '' (Read-GcRuleFile 'unknown.json').Error 'G1: 相対パスは PowerShell の現在の場所が基準' }
+    finally { Pop-Location }
+
+    # G1: 画面 (WinForms)。Linux では GUI を読み込まないため、Windows でのみ実行する
+    if ([System.Environment]::OSVersion.Platform -eq [System.PlatformID]::Win32NT) {
+        . $guiDefs
+        $g1Form = New-MainForm $secZip
+        try {
+            $g1Form.CreateControl()
+            Assert-Equal $true ($script:Ui.GcSettingsPanel.Enabled) 'G1: 既定 (GC 分析あり) では GC の設定が有効'
+            Assert-Equal '0,20,' ((@([string][int]$script:Ui.GcPauseTarget.Value) + @([string][int]$script:Ui.GcTopPauses.Value) + @($script:Ui.GcRuleBox.Text)) -join ',') 'G1: GC の設定の既定値 (目標 0・上位 20・ルールなし)'
+            $script:Ui.SectionChecks['gc'].Checked = $false
+            Update-TargetCount
+            Assert-Equal $false ($script:Ui.GcSettingsPanel.Enabled) 'G1: GC 分析を外すと GC の設定が無効'
+            $script:Ui.GcPauseTarget.Value = 300
+            Assert-Equal $false ((Get-RunRequest).GcSelected) 'G1: GC 分析を外した場合は GC の設定を使わない'
+            $script:Ui.SectionChecks['gc'].Checked = $true
+            Update-TargetCount
+            $g1Req = Get-RunRequest
+            Assert-Equal 'True,300' ((@([string]$g1Req.GcSelected) + @([string]$g1Req.GcPauseTargetMs)) -join ',') 'G1: 停止時間の目標が Get-RunRequest に反映'
+            $script:Ui.GcRuleBox.Text = '"' + $g1Bad + '"'
+            $g1Msgs = [System.Collections.Generic.List[string]]::new()
+            $g1OrigShow = ${function:Show-Message}
+            function Show-Message { param([string]$Text, $Icon = $null) $g1Msgs.Add($Text) }
+            try { $g1ReqBad = Get-RunRequest } finally { Set-Item -Path function:Show-Message -Value $g1OrigShow }
+            Assert-Equal $true ($null -eq $g1ReqBad -and $g1Msgs.Count -eq 1 -and $g1Msgs[0].Contains('判定ルールファイルを使用できません')) 'G1: 不正な判定ルールファイルでは実行しない (引用符付きのパスも判定)'
+            $script:Ui.GcRuleBox.Text = $g1Tmpl
+            Assert-Equal $g1Tmpl (Get-RunRequest).GcRuleFile 'G1: 判定ルールファイルが Get-RunRequest に反映'
+        }
+        finally { $g1Form.Dispose() }
+    }
+    else { Write-Host 'G1: 画面の確認は Windows でのみ実行 (Linux)' }
+
     # 配置スクリプトの構文・PowerShell 5.1 互換性・文字コード (UTF-8 BOM / bat の ASCII+CRLF) を検証する
     $ps7AstTypes = @('TernaryExpressionAst', 'PipelineChainAst')
     foreach ($rel in 'Invoke-LogAnalysis.ps1', 'Invoke-LogAnalysisGui.ps1', 'LogArchive.ps1', 'tests/Test-LogAnalysis.ps1') {
