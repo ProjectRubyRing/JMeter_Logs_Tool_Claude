@@ -246,12 +246,12 @@ where enabled = 1
 2026-11-11 10:00:19,100 INFO [app] (t) SQL: create table audit_log (id integer)
 '@
         'front/logs/api/accesslog.log' = @'
-2026-11-11 10:00:00 INFO [access] <log><status>200</status></log>
+2026-11-11 10:00:00 INFO [access] <log><status>200</status><CA_ERRORFLG>1</CA_ERRORFLG></log>
 2026-11-11 10:00:01 INFO [access] <log><response>
 <statusCode>404</statusCode></response></log>
-2026-11-11 10:00:02 INFO [access] <log><response status="503"/></log>
+2026-11-11 10:00:02 INFO [access] <log><response status="503"/><CA_ERRORFLG>E01</CA_ERRORFLG></log>
 2026-11-11 10:00:03 INFO [access] <log><request><status>500</status></request></log>
-2026-11-11 10:00:04 INFO [access] <log><status>200</status><httpStatus>503</httpStatus></log>
+2026-11-11 10:00:04 INFO [access] <log><status>200</status><httpStatus>503</httpStatus><CA_ERRORFLG>true</CA_ERRORFLG></log>
 2026-11-11 10:00:05 INFO [access] <log><status>200</status><unfinished></log>
 '@
         'back/logs/jobs/accesslog.log' = '2026-11-11 10:01:00 INFO [access] <log><status>-</status></log>'
@@ -324,7 +324,7 @@ continuation NEEDLE
     Assert-Equal $stamp ([IO.File]::GetLastWriteTimeUtc($checkpoints[0].FullName)) 'チェックポイントの再利用'
     Assert-Equal $false ([IO.File]::Exists($staleTemp)) '再開時に未完の一時ファイルを削除'
     $resumed = Read-Report $report
-    Assert-Equal 8 @($resumed['accesslog一覧'].row | Where-Object { [int]$_.r -gt 4 }).Count '再開後の明細'
+    Assert-Equal 3 @($resumed['accesslog一覧'].row | Where-Object { [int]$_.r -gt 4 }).Count '再開後の明細 (CA_ERRORFLG が 0 以外の 3 行だけ。XML 8 行のうち)'
     Test-HttpSummary $resumed['サマリー']
 
     $signaturePath = Join-Path $work 'signature.txt'
@@ -816,18 +816,19 @@ continuation NEEDLE
     [void](& $analyzer -ZipPath $featZip -OutputPath $report -WorkPath $featWork -TraceXmlMode Raw -AccessXmlMode Raw -KeepWork)
     $rawSheets = Read-Report $report
     Assert-Equal $true $rawSheets.ContainsKey('tracelog_XML一覧') 'Raw モードで tracelog_XML一覧 を出力'
-    Assert-Equal 3 @($rawSheets['tracelog_XML一覧'].row | Where-Object { [int]$_.r -gt 4 }).Count 'tracelog XML の抽出件数 (List<String> と <init> を除外)'
+    # 一覧に出力するのは ErrorFlag が 0 以外の行だけ (XML は 3 件: ErrorFlag 0 (REQ-OK) は出力しない。List<String> と <init> は XML として数えない)
+    Assert-Equal 2 @($rawSheets['tracelog_XML一覧'].row | Where-Object { [int]$_.r -gt 4 }).Count 'tracelog XML の一覧は ErrorFlag が 0 以外の 2 件'
+    Assert-Equal $false $rawSheets['tracelog_XML一覧'].InnerText.Contains('REQ-OK') 'tracelog XML: ErrorFlag=0 の行は一覧に出力しない'
+    Assert-Equal $true (Get-CellText $rawSheets['tracelog_XML一覧'] 'A2').Contains('ErrorFlag が 0 以外 (異常: 正常値以外) の 2 件のみ出力') 'tracelog XML の注記: 異常のみ出力'
+    Assert-Equal $true (Get-CellText $rawSheets['tracelog_XML一覧'] 'A2').Contains('XML 全 3 行 (異常でない 1 行は出力しません)') 'tracelog XML の注記: 全件数と出力しない件数'
+    Assert-Equal $true (Get-CellText $rawSheets['tracelog_XML一覧'] 'A3').Contains('正常値 (空 (値なし)') 'tracelog XML の注記: 正常値の定義'
     $txHdrRaw = Get-HeaderCellStyles $rawSheets['tracelog_XML一覧']
     Assert-Equal '38' $txHdrRaw['ErrorFlag(★重要)'] 'ErrorFlag 見出しの強調スタイル'
     Assert-Equal $false $txHdrRaw.ContainsKey('InfraHeader/ReqId') 'Raw モードでは tracelog XML を列展開しない'
-    $txRow1Raw = Get-TableRow $rawSheets['tracelog_XML一覧'] 5
-    $txRow2Raw = Get-TableRow $rawSheets['tracelog_XML一覧'] 6
-    $txRow3Raw = Get-TableRow $rawSheets['tracelog_XML一覧'] 7
-    $txSt1Raw = Get-TableCellStyles $rawSheets['tracelog_XML一覧'] 5
-    $txSt2Raw = Get-TableCellStyles $rawSheets['tracelog_XML一覧'] 6
-    $txSt3Raw = Get-TableCellStyles $rawSheets['tracelog_XML一覧'] 7
-    Assert-Equal '0' $txRow1Raw['ErrorFlag(★重要)'] 'tracelog Raw ErrorFlag 正常値'
-    Assert-Equal '40' $txSt1Raw['ErrorFlag(★重要)'] 'tracelog Raw ErrorFlag 正常セルの強調背景'
+    $txRow2Raw = Get-TableRow $rawSheets['tracelog_XML一覧'] 5
+    $txRow3Raw = Get-TableRow $rawSheets['tracelog_XML一覧'] 6
+    $txSt2Raw = Get-TableCellStyles $rawSheets['tracelog_XML一覧'] 5
+    $txSt3Raw = Get-TableCellStyles $rawSheets['tracelog_XML一覧'] 6
     Assert-Equal '1' $txRow2Raw['ErrorFlag(★重要)'] 'tracelog Raw ErrorFlag 異常値 (1)'
     Assert-Equal '39' $txSt2Raw['ErrorFlag(★重要)'] 'tracelog Raw ErrorFlag 異常セルの赤強調スタイル'
     Assert-Equal 'true' $txRow3Raw['ErrorFlag(★重要)'] 'tracelog Raw 途中切れ XML の ErrorFlag 抽出 (true)'
@@ -838,16 +839,17 @@ continuation NEEDLE
     $axHdrRaw = Get-HeaderCellStyles $rawSheets['accesslog一覧']
     Assert-Equal '38' $axHdrRaw['CA_ERRORFLG'] 'accesslog CA_ERRORFLG 見出しの強調スタイル'
     Assert-Equal $false $axHdrRaw.ContainsKey('IPADDRESS') 'Raw モードでは CA_ERRORFLG 以外を列展開しない'
+    # accesslog は 3 件 (CA_ERRORFLG が 0 / 1 / 0)。一覧に出力するのは CA_ERRORFLG が 0 以外の 1 件だけ
+    Assert-Equal 1 @($rawSheets['accesslog一覧'].row | Where-Object { [int]$_.r -gt 4 }).Count 'accesslog の一覧は CA_ERRORFLG が 0 以外の 1 件'
+    Assert-Equal $true (Get-CellText $rawSheets['accesslog一覧'] 'A2').Contains('CA_ERRORFLG が 0 以外 (異常: 正常値以外) の 1 件のみ出力') 'accesslog の注記: 異常のみ出力'
+    Assert-Equal $true (Get-CellText $rawSheets['accesslog一覧'] 'A2').Contains('XML 全 3 行 (異常でない 2 行は出力しません)') 'accesslog の注記: 全件数と出力しない件数'
     $axRow1Raw = Get-TableRow $rawSheets['accesslog一覧'] 5
-    $axRow2Raw = Get-TableRow $rawSheets['accesslog一覧'] 6
-    $axSt1Raw = Get-TableCellStyles $rawSheets['accesslog一覧'] 5
-    $axSt2Raw = Get-TableCellStyles $rawSheets['accesslog一覧'] 6
-    Assert-Equal '0' $axRow1Raw['CA_ERRORFLG'] 'accesslog Raw モードでも CA_ERRORFLG=0 を必ず展開'
-    Assert-Equal '40' $axSt1Raw['CA_ERRORFLG'] 'accesslog CA_ERRORFLG=0 のスタイル'
+    $axRow2Raw = $axRow1Raw
+    $axSt2Raw = Get-TableCellStyles $rawSheets['accesslog一覧'] 5
     Assert-Equal '1' $axRow2Raw['CA_ERRORFLG'] 'accesslog Raw モードでも CA_ERRORFLG=1 を必ず展開'
     Assert-Equal '39' $axSt2Raw['CA_ERRORFLG'] 'accesslog CA_ERRORFLG=1 の赤強調スタイル'
     Assert-Equal '' $axRow1Raw['XML 以外の出力内容(レベル・スレッドなど)'] 'タイムスタンプ直後のカンマを整形'
-    Assert-Equal $true ($axRow1Raw['XML 全文※全文はセルを選択して確認'].Contains('<IPADDRESS>10.16.100.183</IPADDRESS>')) 'accesslog Raw XML 全文保持'
+    Assert-Equal $true ($axRow1Raw['XML 全文※全文はセルを選択して確認'].Contains('<IPADDRESS>10.16.100.184</IPADDRESS>')) 'accesslog Raw XML 全文保持'
     $httpRowRaw = ($rawSheets['サマリー'].row | Where-Object { $_.FirstChild.InnerText -eq 'HTTP 合計' })
     Assert-Equal '3,1,0,1,2,100' (($httpRowRaw.c[2..7] | ForEach-Object InnerText) -join ',') 'Raw モードでも HTTP ステータス集計を維持'
     # サマリーの「HTTP 応答」欄はミドルウェアの access_log で判断する (JMeter 3 件: 200 / 500 / 200、ヘルスチェック 3 件: 200 / 503 / 200、通常 2 件: 200 / 400)
@@ -870,8 +872,8 @@ continuation NEEDLE
     Assert-Equal '38' $txHdrExp['ErrorFlag(★重要)'] 'Expand モード ErrorFlag 専用列の見出し'
     Assert-Equal '38' $txHdrExp['InfraHeader/ErrorFlag'] 'Expand モード 階層付き ErrorFlag 列の見出しも強調'
     Assert-Equal $true $txHdrExp.ContainsKey('InfraHeader/ReqId') 'Expand モードで tracelog XML の列を展開'
-    $txRow2Exp = Get-TableRow $expSheets['tracelog_XML一覧'] 6
-    $txSt2Exp = Get-TableCellStyles $expSheets['tracelog_XML一覧'] 6
+    $txRow2Exp = Get-TableRow $expSheets['tracelog_XML一覧'] 5
+    $txSt2Exp = Get-TableCellStyles $expSheets['tracelog_XML一覧'] 5
     Assert-Equal 'CA' $txRow2Exp['XML のルート要素'] 'tracelog Expand ルート要素'
     Assert-Equal '1' $txRow2Exp['ErrorFlag(★重要)'] 'tracelog Expand ErrorFlag 値'
     Assert-Equal '39' $txSt2Exp['ErrorFlag(★重要)'] 'tracelog Expand ErrorFlag 赤強調'
@@ -886,12 +888,11 @@ continuation NEEDLE
     $axHdrCountCa = @((($expSheets['accesslog一覧'].row | Where-Object r -eq 4).c) | Where-Object { $_.InnerText -eq 'CA_ERRORFLG' }).Count
     Assert-Equal 1 $axHdrCountCa 'Expand モードで CA_ERRORFLG 列を重複させない'
     $axRow1Exp = Get-TableRow $expSheets['accesslog一覧'] 5
-    $axRow2Exp = Get-TableRow $expSheets['accesslog一覧'] 6
-    Assert-Equal '0' $axRow1Exp['CA_ERRORFLG'] 'accesslog Expand CA_ERRORFLG=0'
-    Assert-Equal '10.16.100.183' $axRow1Exp['IPADDRESS'] 'accesslog Expand IPADDRESS'
-    Assert-Equal 'u01' $axRow1Exp['USER'] 'accesslog Expand USER'
+    Assert-Equal '1' $axRow1Exp['CA_ERRORFLG'] 'accesslog Expand CA_ERRORFLG=1 (0 の行は一覧に出さない)'
+    Assert-Equal '10.16.100.184' $axRow1Exp['IPADDRESS'] 'accesslog Expand IPADDRESS'
+    Assert-Equal 'u02' $axRow1Exp['USER'] 'accesslog Expand USER'
     Assert-Equal '/iwinmichl/api_esys/pas' $axRow1Exp['API'] 'accesslog Expand API'
-    Assert-Equal '1' $axRow2Exp['CA_ERRORFLG'] 'accesslog Expand CA_ERRORFLG=1'
+    Assert-Equal $false $expSheets['accesslog一覧'].InnerText.Contains('u01') 'accesslog Expand: CA_ERRORFLG=0 の行は一覧に出力しない'
 
     # 3) MW アクセスログ集計シートの検証 (JMeter / ヘルスチェック / 通常リクエスト)
     foreach ($name in 'MWアクセス集計', 'MWアクセス_IP別', 'MWアクセス_時間帯別', 'MWアクセス_詳細集計') {
@@ -951,7 +952,7 @@ continuation NEEDLE
     Assert-Equal $true ($expSummaryText.Contains('ミドルウェア access_log リクエスト区分別件数')) 'サマリーに MW アクセス区分別サマリーを表示'
 
     # 4) 一覧の出力上限 (-MaxTraceXmlRows / -MaxAccessRows、既定は全件) と概要シート (ErrorFlag / CA_ERRORFLG の時間帯別件数分布。常に全件で集計)
-    Assert-Equal 3 @($expSheets['tracelog_XML一覧'].row | Where-Object { [int]$_.r -gt 4 }).Count '既定 (全件): tracelog_XML一覧 は全 3 行'
+    Assert-Equal 2 @($expSheets['tracelog_XML一覧'].row | Where-Object { [int]$_.r -gt 4 }).Count '既定 (全件): tracelog_XML一覧 は ErrorFlag が 0 以外の全 2 行'
     Assert-Equal $false (Get-CellText $expSheets['tracelog_XML一覧'] 'A2').Contains('行のみ出力') '既定 (全件): 打ち切りの注意なし'
     [void](& $analyzer -ZipPath $featZip -OutputPath $report -WorkPath $featWork -MaxTraceXmlRows 1 -MaxAccessRows 1)
     Test-WorkbookStructure $report
@@ -966,10 +967,10 @@ continuation NEEDLE
     Assert-Equal ([array]::IndexOf($limOrder, 'tracelog_XML一覧') + 1) ([array]::IndexOf($limOrder, 'tracelog_XML概要')) 'tracelog_XML概要 は一覧の直後'
     Assert-Equal ([array]::IndexOf($limOrder, 'accesslog一覧') + 1) ([array]::IndexOf($limOrder, 'accesslog概要')) 'accesslog概要 は一覧の直後'
     Assert-Equal 1 @($limSheets['tracelog_XML一覧'].row | Where-Object { [int]$_.r -gt 4 }).Count '-MaxTraceXmlRows 1: 一覧は 1 行'
-    Assert-Equal $true (Get-CellText $limSheets['tracelog_XML一覧'] 'A2').Contains('3 行のうち 1 行のみ出力 (上限 -MaxTraceXmlRows)') '-MaxTraceXmlRows 1: 一覧の注意'
+    Assert-Equal $true (Get-CellText $limSheets['tracelog_XML一覧'] 'A2').Contains('ErrorFlag 異常 (正常値以外) の 2 件のうち 1 件のみ出力 (上限 -MaxTraceXmlRows)') '-MaxTraceXmlRows 1: 一覧の注意 (出力対象は ErrorFlag 異常の行)'
     Assert-Equal 1 @($limSheets['accesslog一覧'].row | Where-Object { [int]$_.r -gt 4 }).Count '-MaxAccessRows 1: 一覧は 1 行'
     $txOv = @((Get-SheetRows $limSheets['tracelog_XML概要']).ToArray())
-    Assert-Equal $true ((Get-CellText $limSheets['tracelog_XML概要'] 'A2').Contains('一覧シートへの出力は 1 行') -and (Get-CellText $limSheets['tracelog_XML概要'] 'A2').Contains('全 3 行を集計')) 'tracelog_XML概要: 件数を絞っても全件を集計'
+    Assert-Equal $true ((Get-CellText $limSheets['tracelog_XML概要'] 'A2').Contains('一覧シートへの出力は ErrorFlag が 0 以外 (異常) の 2 行のうち 1 行 (出力上限)') -and (Get-CellText $limSheets['tracelog_XML概要'] 'A2').Contains('正常な行を含む全 3 行を集計')) 'tracelog_XML概要: 一覧の条件・上限にかかわらず正常な行を含む全件を集計'
     $txVal = @{}
     foreach ($row in ($txOv | Where-Object { $_['D'] -eq '正常' -or $_['D'] -eq '異常' })) { $txVal[$row['A']] = $row['B'] + '/' + $row['D'] }
     Assert-Equal '1/正常' $txVal['0'] 'tracelog_XML概要: ErrorFlag=0 は 1 件・正常'
@@ -1015,13 +1016,64 @@ continuation NEEDLE
         Assert-Equal '2' $tuTotal['D'] "${ovName}: 時間帯別の合計は全 2 件"
     }
 
+    # 一覧に出力するのはフラグが 0 以外の行だけ: 空欄・タグなし・正常値 (0 / 0.0 / false / ok / -) は出力しない。数字以外 (E01) や 0 以外の小数は出力する。
+    # 出力上限は出力対象 (0 以外の行) に対して適用し、概要・サマリーの集計は全行を対象とする
+    $flZip = Join-Path $caseDir 'flag-only.zip'
+    $flTr = [Text.StringBuilder]::new()
+    $flAc = [Text.StringBuilder]::new()
+    $flIdx = 0
+    foreach ($fv in @('0', '', '0.0', 'false', 'OK', '-', 'E01', '0.1', '2', 'true', '<none/>')) {
+        $flIdx++
+        $flTs = '2026-12-02 10:00:{0:D2}' -f $flIdx
+        $flTagT = '<ErrorFlag>' + $fv + '</ErrorFlag>'
+        $flTagA = '<CA_ERRORFLG>' + $fv + '</CA_ERRORFLG>'
+        if ($fv -eq '<none/>') { $flTagT = ''; $flTagA = '' }
+        [void]$flTr.AppendLine(('{0},000,No MainBean,,c.e.I,CA Dump!!,<CA><InfraHeader>{1}<ReqId>TR-{2:D2}</ReqId></InfraHeader></CA>' -f $flTs, $flTagT, $flIdx))
+        [void]$flAc.AppendLine(('{0},000 <log>{1}<IPADDRESS>AC-{2:D2}</IPADDRESS></log>' -f $flTs, $flTagA, $flIdx))
+    }
+    New-LogZip $flZip ([ordered]@{
+        'front/logs/esys/tracelog-10.3.193.122' = $flTr.ToString()
+        'front/logs/esys/accesslog-10.3.193.122' = $flAc.ToString()
+    })
+    # 出力されるのは E01 (07)・0.1 (08)・2 (09)・true (10) の 4 行 (空欄 02・タグなし 11・正常値は出力しない)
+    $flExpectIds = @('07', '08', '09', '10')
+    $flExpectNot = @('01', '02', '03', '04', '05', '06', '11')
+    foreach ($flMode in @('Fast', 'Ps')) {
+        if ($flMode -eq 'Ps') { $env:LOGANALYSIS_DISABLE_FAST = '1' } else { Remove-Item Env:\LOGANALYSIS_DISABLE_FAST -ErrorAction SilentlyContinue }
+        try { [void](& $analyzer -ZipPath $flZip -OutputPath $report -Section trace, access -WarningAction SilentlyContinue) }
+        finally { Remove-Item Env:\LOGANALYSIS_DISABLE_FAST -ErrorAction SilentlyContinue }
+        Test-WorkbookStructure $report
+        $flSheets = Read-Report $report
+        foreach ($flPair in @(@('tracelog_XML一覧', 'TR-', 'tracelog_XML概要', 'ErrorFlag'), @('accesslog一覧', 'AC-', 'accesslog概要', 'CA_ERRORFLG'))) {
+            $flText = $flSheets[$flPair[0]].InnerText
+            Assert-Equal 4 @($flSheets[$flPair[0]].row | Where-Object { [int]$_.r -gt 4 }).Count "フラグ限定 ($flMode): $($flPair[0]) は 0 以外の 4 行"
+            foreach ($id in $flExpectIds) { Assert-Equal $true $flText.Contains($flPair[1] + $id) "フラグ限定 ($flMode): $($flPair[0]) に $($flPair[1])$id を出力" }
+            foreach ($id in $flExpectNot) { Assert-Equal $false $flText.Contains($flPair[1] + $id) "フラグ限定 ($flMode): $($flPair[0]) に $($flPair[1])$id を出力しない" }
+            $flNote = Get-CellText $flSheets[$flPair[0]] 'A2'
+            Assert-Equal $true ($flNote.Contains('全 11 行') -and $flNote.Contains('7 行は出力しません')) "フラグ限定 ($flMode): $($flPair[0]) の注記に全行数と出力しない行数 ($flNote)"
+            # 概要は全 11 行 (空欄・タグなしを含む) を集計する
+            $flOvRows = @((Get-SheetRows $flSheets[$flPair[2]]).ToArray())
+            $flOvSum = 0
+            foreach ($ovRow in ($flOvRows | Where-Object { $_['D'] -eq '正常' -or $_['D'] -eq '異常' })) { $flOvSum += [int]$ovRow['B'] }
+            Assert-Equal 11 $flOvSum "フラグ限定 ($flMode): $($flPair[2]) は値ごとの件数で全 11 行を集計"
+        }
+    }
+    # 出力上限は 0 以外の行に対して適用する (上限 2 → 先頭の 2 行 07・08)
+    [void](& $analyzer -ZipPath $flZip -OutputPath $report -Section trace, access -MaxTraceXmlRows 2 -MaxAccessRows 2 -WarningAction SilentlyContinue)
+    $flLim = Read-Report $report
+    foreach ($flPair in @(@('tracelog_XML一覧', 'TR-'), @('accesslog一覧', 'AC-'))) {
+        Assert-Equal 2 @($flLim[$flPair[0]].row | Where-Object { [int]$_.r -gt 4 }).Count "フラグ限定の上限 2: $($flPair[0]) は 2 行"
+        Assert-Equal $true ($flLim[$flPair[0]].InnerText.Contains($flPair[1] + '07') -and $flLim[$flPair[0]].InnerText.Contains($flPair[1] + '08') -and -not $flLim[$flPair[0]].InnerText.Contains($flPair[1] + '09')) "フラグ限定の上限 2: $($flPair[0]) は 0 以外の先頭 2 行"
+    }
+
     # -EstimateListTime: 推定行数と出力上限ごとの処理時間の目安を表示して終了する (レポートは出力しない)
     $estReport = Join-Path $caseDir 'estimate-should-not-exist.xlsx'
     $estCal = Join-Path $caseDir 'calibration-none.json'
     $estOut = (& $analyzer -ZipPath $featZip -OutputPath $estReport -EstimateListTime -CalibrationPath $estCal 6>&1 | Out-String)
     Assert-Equal $false (Test-Path -LiteralPath $estReport) '-EstimateListTime はレポートを出力しない'
     Assert-Equal $true $estOut.Contains('tracelog_XML一覧 (1 ファイル') "-EstimateListTime: tracelog_XML一覧 の対象ファイル (実際: $estOut)"
-    Assert-Equal $true $estOut.Contains('約 3 行 (全ファイル走査済みの候補行数)') "-EstimateListTime: 最後まで読んだファイルは全ファイル走査済みの候補行数 (List<String> の行は数えない) (実際: $estOut)"
+    Assert-Equal $true $estOut.Contains('候補 約 3 行のうち一覧に出力 (フラグが 0 以外) 約 2 行 (全ファイル走査済みの候補行数)') "-EstimateListTime: 候補 3 行のうち ErrorFlag が 0 以外の 2 行を出力 (List<String> の行は数えない) (実際: $estOut)"
+    Assert-Equal $true $estOut.Contains('候補 約 3 行のうち一覧に出力 (フラグが 0 以外) 約 1 行') "-EstimateListTime: accesslog は CA_ERRORFLG が 0 以外の 1 行 (実際: $estOut)"
     Assert-Equal $true $estOut.Contains('accesslog一覧 (1 ファイル') '-EstimateListTime: accesslog一覧 の対象ファイル'
     Assert-Equal $true $estOut.Contains('* -MaxTraceXmlRows 0 全件') '-EstimateListTime: 既定 (全件) に印'
     Assert-Equal $true $estOut.Contains('既定値 (1 行あたり') '-EstimateListTime: 実測値がない場合は既定値'
@@ -1041,6 +1093,24 @@ continuation NEEDLE
     Assert-Equal '約 45 秒' (Format-ListSeconds 45) '時間の表示: 秒'
     Assert-Equal '約 3 分 10 秒' (Format-ListSeconds 190) '時間の表示: 分秒'
     Assert-Equal '約 1 時間 5 分' (Format-ListSeconds 3900) '時間の表示: 時間'
+    # 一覧に出力する行数 (ListRows = フラグが 0 以外の行) で、出力行数・出力時間・上限の候補を決める (全行の解析時間は候補行数のまま)
+    $estFlag = Get-ListTimeEstimate 'trace' 'Expand' 2000000 $calSample ([long[]]@(0, 1000000, 500000, 200000, 100000, 50000, 10000)) 30000
+    Assert-Equal '0,10000' (($estFlag.Items | ForEach-Object { $_.Limit }) -join ',') '目安: 一覧の行数 (異常行) 以上の上限は候補から省く'
+    Assert-Equal ([long]30000) $estFlag.Items[0].OutRows '目安: 全件の出力行数は異常行の数'
+    Assert-Equal $false $estFlag.Items[0].OverExcel '目安: 異常行が Excel の上限以下なら打ち切りなし'
+    Assert-Equal 1003.0 ([Math]::Round($estFlag.Items[0].Seconds, 4)) '目安: 全件 = 全候補行 × 解析 + 異常行 × 出力'
+    Assert-Equal $true $estFlag.Items[0].Text.StartsWith('全件 (異常 約 30,000 行)') '目安の表示: 全件は異常行の数'
+    $mrFlag = Measure-ListRows @([pscustomobject]@{ Size = 1000.0; ReadBytes = 1000; Rows = 10; FlagRows = 4; Eof = $true }, [pscustomobject]@{ Size = 10000.0; ReadBytes = 500; Rows = 5; FlagRows = 1; Eof = $false })
+    Assert-Equal ([long]110) $mrFlag.Rows '行数の推定: 候補行数'
+    Assert-Equal ([long]24) $mrFlag.FlagRows '行数の推定: 出力する行数 = 実数 + 異常行の密度 × ファイルサイズ'
+    # フラグの判定は Invoke-LogAnalysis.ps1 の Test-IsFlagError と同じ (正常値・空・タグなしは出力しない)
+    $flagRe = Get-ListFlagRegex 'ErrorFlag'
+    foreach ($fc in @(@('<A><ErrorFlag>0</ErrorFlag></A>', $false), @('<A><ErrorFlag>00.0</ErrorFlag></A>', $false), @('<A><ErrorFlag> </ErrorFlag></A>', $false), @('<A><ErrorFlag></ErrorFlag></A>', $false),
+            @('<A><ErrorFlag>False</ErrorFlag></A>', $false), @('<A><ErrorFlag>OK</ErrorFlag></A>', $false), @('<A><ErrorFlag>-</ErrorFlag></A>', $false), @('<A><X>1</X></A>', $false), @('<A><CA_ERRORFLG>1</CA_ERRORFLG></A>', $false),
+            @('<A><ErrorFlag>1</ErrorFlag></A>', $true), @('<A><ErrorFlag>true</ErrorFlag></A>', $true), @('<A><ErrorFlag>E01</ErrorFlag></A>', $true), @('<A><ErrorFlag><![CDATA[2]]></ErrorFlag></A>', $true), @('<A><ErrorFlag>0</ErrorFlag><B><ErrorFlag>3</ErrorFlag></B></A>', $true))) {
+        Assert-Equal $fc[1] (Test-ListLineFlagError $fc[0] $flagRe) ('候補行のフラグ判定: ' + $fc[0])
+    }
+    Assert-Equal $true (Test-ListLineFlagError '<A><CA_ERRORFLG>9</CA_ERRORFLG></A>' (Get-ListFlagRegex 'CA_ERRORFLG')) 'CA_ERRORFLG の判定'
     $mr = Measure-ListRows @([pscustomobject]@{ Size = 1000.0; ReadBytes = 1000; Rows = 10; Eof = $true }, [pscustomobject]@{ Size = 10000.0; ReadBytes = 500; Rows = 5; Eof = $false })
     Assert-Equal ([long]110) $mr.Rows '行数の推定: 実数 + 密度 × ファイルサイズ'
     Assert-Equal $false $mr.Exact '行数の推定: 途中までのファイルがあれば推定'
@@ -1079,17 +1149,17 @@ continuation NEEDLE
     $calZip = Join-Path $caseDir 'calibrate.zip'
     $calSb = [Text.StringBuilder]::new()
     for ($i = 0; $i -lt 1200; $i++) {
-        [void]$calSb.AppendLine(('2026-12-02 10:{0:D2}:{1:D2}.000,No MainBean,,c.e.I,CA Dump!!,<CA><InfraHeader><ErrorFlag>{2}</ErrorFlag><ReqId>R{3}</ReqId></InfraHeader></CA>' -f [int][Math]::Floor($i / 60), ($i % 60), [int]($i % 7 -eq 0), $i))
+        [void]$calSb.AppendLine(('2026-12-02 10:{0:D2}:{1:D2}.000,No MainBean,,c.e.I,CA Dump!!,<CA><InfraHeader><ErrorFlag>{2}</ErrorFlag><ReqId>R{3}</ReqId></InfraHeader></CA>' -f [int][Math]::Floor($i / 60), ($i % 60), [int]($i % 7 -ne 0), $i))
     }
     New-LogZip $calZip ([ordered]@{ 'front/logs/esys/tracelog-10.3.193.122' = $calSb.ToString() })
     $calRun = Join-Path $caseDir 'calibration-run.json'
     [void](& $analyzer -ZipPath $calZip -OutputPath $report -Section trace -CalibrationPath $calRun)
     $calRunRead = Read-ListCalibration $calRun
     Assert-Equal $true ($calRunRead.ContainsKey('trace|Expand') -and $calRunRead['trace|Expand'].Parse -gt 0 -and $calRunRead['trace|Expand'].Out -gt 0) '1,000 行以上の実行で実測値を保存'
-    Assert-Equal ([long]1200) $calRunRead['trace|Expand'].Rows '実測値の行数'
+    Assert-Equal ([long]1200) $calRunRead['trace|Expand'].Rows '実測値の行数 (解析した XML の全行数。出力は ErrorFlag が 0 以外の 1,028 行)'
     $calEst = (& $analyzer -ZipPath $calZip -OutputPath $report -Section trace -EstimateListTime -CalibrationPath $calRun 6>&1 | Out-String)
     Assert-Equal $true $calEst.Contains('に実測した 1 行あたりの時間') '-EstimateListTime は実測値を使う'
-    Assert-Equal $true $calEst.Contains('約 1,200 行 (全ファイル走査済みの候補行数)') '-EstimateListTime: 1,200 行'
+    Assert-Equal $true $calEst.Contains('候補 約 1,200 行のうち一覧に出力 (フラグが 0 以外) 約 1,028 行 (全ファイル走査済みの候補行数)') "-EstimateListTime: 候補 1,200 行・出力 1,028 行 (実際: $calEst)"
 
     # ------------------------------------------------------------------
     # 出力カテゴリ選択 (-Section) および GUI 選択・説明表示の検証
@@ -1301,8 +1371,8 @@ continuation NEEDLE
             # 一覧の出力上限: 既定は全件 (0)。候補ごとに推定行数と処理時間の目安を表示する
             if ($reqTrace.MaxTraceXmlRows -ne 0 -or $reqTrace.MaxAccessRows -ne 0) { throw "出力上限の既定が全件 (0) ではありません ($($reqTrace.MaxTraceXmlRows) / $($reqTrace.MaxAccessRows))" }
             $limText = [string]$script:Ui.TraceXmlLimit.SelectedItem
-            if (-not $limText.StartsWith('全件 (約 1 行)')) { throw "tracelog_XML一覧 の出力上限の表示が想定外です ($limText)" }
-            if (-not $script:Ui.TraceXmlLimitNote.Text.Contains('対象 1 ファイル・約 1 行 (全ファイル走査済みの候補行数')) { throw "推定の説明が想定外です ($($script:Ui.TraceXmlLimitNote.Text))" }
+            if (-not $limText.StartsWith('全件 (異常 約 ')) { throw "tracelog_XML一覧 の出力上限の表示が想定外です ($limText)" }
+            if (-not $script:Ui.TraceXmlLimitNote.Text.Contains('対象 1 ファイル・XML 候補 約 1 行のうち、一覧に出力するフラグが 0 以外の行は約 ') -or -not $script:Ui.TraceXmlLimitNote.Text.Contains('全ファイル走査済みの候補行数')) { throw "推定の説明が想定外です ($($script:Ui.TraceXmlLimitNote.Text))" }
             Set-ListLimitItems $script:Ui.AccessXmlLimit @([pscustomobject]@{ Limit = [long]0; Text = '全件' }, [pscustomobject]@{ Limit = [long]10000; Text = '10,000 行まで' }) 10000
             $reqLim = Get-RunRequest
             if ($reqLim.MaxAccessRows -ne 10000) { throw "選んだ出力上限が Get-RunRequest に反映されていません ($($reqLim.MaxAccessRows))" }
@@ -1581,11 +1651,18 @@ continuation NEEDLE
     foreach ($mode in 'Raw', 'Expand') {
         [void](& $analyzer -ZipPath $flZip -OutputPath $report -Section trace, access -TraceXmlMode $mode -AccessXmlMode $mode)
         $fl = Read-Report $report
-        $flTxStyles = @(5..12 | ForEach-Object { (Get-TableCellStyles $fl['tracelog_XML一覧'] $_)['ErrorFlag(★重要)'] }) -join ','
-        Assert-Equal '40,40,40,39,40,39,40,40' $flTxStyles "フラグ ($mode): ErrorFlag の false・0.0・-0・+0・00.0 は正常 (40)、0.1・00a は異常 (39)"
-        $flAxStyles = @(5..8 | ForEach-Object { (Get-TableCellStyles $fl['accesslog一覧'] $_)['CA_ERRORFLG'] }) -join ','
-        Assert-Equal '40,40,39,39' $flAxStyles "フラグ ($mode): CA_ERRORFLG の 0.00・-0.0 は正常 (40)、1・true は異常 (39)"
-        Assert-Equal $true ((Get-CellText $fl['tracelog_XML一覧'] 'A2').Contains('ErrorFlag 異常 (正常値以外): 2 件')) "フラグ ($mode): 一覧の注記の異常件数"
+        # 一覧に出力するのは異常 (正常値以外) の行だけ: ErrorFlag の false・0.0・-0・+0・00.0 は出力しない、0.1・00a は出力する
+        Assert-Equal 2 @($fl['tracelog_XML一覧'].row | Where-Object { [int]$_.r -gt 4 }).Count "フラグ ($mode): tracelog_XML一覧は 0.1・00a の 2 行だけ"
+        $flTxStyles = @(5..6 | ForEach-Object { (Get-TableCellStyles $fl['tracelog_XML一覧'] $_)['ErrorFlag(★重要)'] }) -join ','
+        Assert-Equal '39,39' $flTxStyles "フラグ ($mode): 一覧の ErrorFlag は 0.1・00a (異常、赤強調 39)"
+        Assert-Equal '0.1,00a' ((5..6 | ForEach-Object { (Get-TableRow $fl['tracelog_XML一覧'] $_)['ErrorFlag(★重要)'] }) -join ',') "フラグ ($mode): 一覧の ErrorFlag の値"
+        # CA_ERRORFLG の 0.00・-0.0 は出力しない、1・true は出力する
+        Assert-Equal 2 @($fl['accesslog一覧'].row | Where-Object { [int]$_.r -gt 4 }).Count "フラグ ($mode): accesslog一覧は 1・true の 2 行だけ"
+        $flAxStyles = @(5..6 | ForEach-Object { (Get-TableCellStyles $fl['accesslog一覧'] $_)['CA_ERRORFLG'] }) -join ','
+        Assert-Equal '39,39' $flAxStyles "フラグ ($mode): 一覧の CA_ERRORFLG は 1・true (異常、赤強調 39)"
+        Assert-Equal $true ((Get-CellText $fl['tracelog_XML一覧'] 'A2').Contains('ErrorFlag が 0 以外 (異常: 正常値以外) の 2 件のみ出力')) "フラグ ($mode): 一覧の注記の異常件数"
+        Assert-Equal $true ((Get-CellText $fl['tracelog_XML一覧'] 'A2').Contains('XML 全 8 行 (異常でない 6 行は出力しません)')) "フラグ ($mode): 一覧の注記の全件数"
+        Assert-Equal $true ((Get-CellText $fl['accesslog一覧'] 'A2').Contains('XML 全 4 行 (異常でない 2 行は出力しません)')) "フラグ ($mode): accesslog 一覧の注記の全件数"
     }
     $flOv = @((Get-SheetRows $fl['tracelog_XML概要']).ToArray())
     $flVal = @{}
@@ -1718,9 +1795,9 @@ continuation NEEDLE
     $b1Zip999 = Join-Path $b1Dir 'b1-999.zip'
     $b1Zip1000 = Join-Path $b1Dir 'b1-1000.zip'
     $b1Sb = [Text.StringBuilder]::new()
-    for ($i = 0; $i -lt 999; $i++) { [void]$b1Sb.AppendLine(('2026-12-03 10:00:{0:D2}.000,<log><CA_ERRORFLG>0</CA_ERRORFLG><id>{1}</id></log>' -f ($i % 60), $i)) }
+    for ($i = 0; $i -lt 999; $i++) { [void]$b1Sb.AppendLine(('2026-12-03 10:00:{0:D2}.000,<log><CA_ERRORFLG>1</CA_ERRORFLG><id>{1}</id></log>' -f ($i % 60), $i)) }
     New-LogZip $b1Zip999 @{ 'front/logs/api/accesslog-1' = $b1Sb.ToString() }
-    [void]$b1Sb.AppendLine('2026-12-03 10:00:59.000,<log><CA_ERRORFLG>0</CA_ERRORFLG><id>999</id></log>')
+    [void]$b1Sb.AppendLine('2026-12-03 10:00:59.000,<log><CA_ERRORFLG>1</CA_ERRORFLG><id>999</id></log>')
     New-LogZip $b1Zip1000 @{ 'front/logs/api/accesslog-1' = $b1Sb.ToString() }
     $b1Hash999 = (Get-FileHash -LiteralPath $b1Zip999 -Algorithm SHA256).Hash
     $b1Hash1000 = (Get-FileHash -LiteralPath $b1Zip1000 -Algorithm SHA256).Hash
@@ -1852,8 +1929,9 @@ continuation NEEDLE
         $txRowsB4 = Get-TableRows $b4Rep['tracelog_XML一覧']
         $axVals = @(foreach ($rr in $axRowsB4) { if ($rr.ContainsKey('CA_ERRORFLG')) { $rr['CA_ERRORFLG'] } else { '' } }) -join ','
         $txVals = @(foreach ($rr in $txRowsB4) { if ($rr.ContainsKey('ErrorFlag(★重要)')) { $rr['ErrorFlag(★重要)'] } else { '' } }) -join ','
-        Assert-Equal ',,,1,,0' $axVals "B4 ($mode): accesslog 実タグのみ抽出"
-        Assert-Equal ',,,1,,0' $txVals "B4 ($mode): tracelog 実タグのみ抽出"
+        # 偽タグ (コメント・他要素の CDATA・PI の中) の行はフラグなし (= 0 と同じ扱い) で、CA_ERRORFLG=0 の行とともに一覧に出力しない。実タグ (CDATA の 1) の行だけを出力する
+        Assert-Equal '1' $axVals "B4 ($mode): accesslog 実タグのみ抽出 (一覧は CA_ERRORFLG が 0 以外の 1 行)"
+        Assert-Equal '1' $txVals "B4 ($mode): tracelog 実タグのみ抽出 (一覧は ErrorFlag が 0 以外の 1 行)"
         Invoke-BothModes $b4Zip "B4 C#/PS 一致 ($mode)" @{ Section = @('trace', 'access'); TraceXmlMode = $mode; AccessXmlMode = $mode }
     }
 

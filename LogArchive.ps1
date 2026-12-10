@@ -214,6 +214,40 @@ $ReListLineTime = [regex]::new('^[\s\[]{0,3}(?:[A-Za-z]{3,8}\s*\]?:?\s+\[?)?(?:\
 # XML の開始タグ (直前が英数字・. の < は List<String> などの型引数として数えない)
 $ReListXmlTag = [regex]::new('(?<![\w.$])<(?:[A-Za-z_][\w.:-]*[\s/>]|\?xml\s)', $archiveRegexOptions)
 
+# 一覧に出力する行 (ErrorFlag / CA_ERRORFLG が 0 ではない行) の判定。Invoke-LogAnalysis.ps1 の $ReFlagZero / $FlagNormalWords (Test-IsFlagError) と同じ定義
+#   (空・0 を表す十進数・false / none / normal / ok / - は正常、それ以外は異常。改行区切りではなく 1 行内に複数回現れる場合は、どれか 1 つでも異常なら異常)
+$ListFlagNormalWords = @('false', 'none', 'normal', 'ok', '-')
+$ReListFlagZero = [regex]::new('^[+-]?0+(?:\.0+)?\z', [System.Text.RegularExpressions.RegexOptions]::CultureInvariant)
+$ListFlagTags = @{ trace = 'ErrorFlag'; access = 'CA_ERRORFLG' }    # 種類ごとの、一覧の出力条件に使うタグ
+$ReListFlagCache = @{}
+
+function Get-ListFlagRegex {
+    # 指定したタグ (ErrorFlag / CA_ERRORFLG。空の場合は両方) の値を取り出す正規表現 (値は v / cd のグループ)
+    param([string]$Tag)
+    $key = $Tag
+    if ($ReListFlagCache.ContainsKey($key)) { return $ReListFlagCache[$key] }
+    $names = 'ErrorFlag|CA_ERRORFLG'
+    if ($Tag) { $names = [regex]::Escape($Tag) }
+    $re = [regex]::new(('<(?:[A-Za-z_][\w.-]*:)?(?:{0})(?:\s[^<>]*)?>(?:<!\[CDATA\[(?<cd>.*?)\]\]>|(?<v>[^<>]*))</' -f $names), $archiveRegexOptions)
+    $ReListFlagCache[$key] = $re
+    return $re
+}
+
+function Test-ListLineFlagError {
+    # 候補行 (1 行) の ErrorFlag / CA_ERRORFLG が正常値以外 (一覧に出力する行) か。タグがない・値が空の行は 0 と同じ扱い (出力しない)
+    param([string]$Line, [regex]$Regex)
+    foreach ($m in $Regex.Matches($Line)) {
+        $v = $m.Groups['v'].Value
+        if ($m.Groups['cd'].Success) { $v = $m.Groups['cd'].Value }
+        $p = $v.Trim()
+        if ($p.Length -eq 0) { continue }
+        if ($ReListFlagZero.IsMatch($p)) { continue }
+        if ($ListFlagNormalWords -icontains $p) { continue }
+        return $true
+    }
+    return $false
+}
+
 function Get-ListFileSamples {
     # 対象ファイル (ZipArchiveEntry の配列) の先頭を読み、ファイルごとに 読んだバイト数・候補行数を数える。
     # 読取予算の契約:
@@ -225,17 +259,23 @@ function Get-ListFileSamples {
     param(
         [object[]]$Entries,
         [long]$SamplePerFile = $ListSamplePerFile,
-        [long]$SampleBudget = $ListSampleBudget
+        [long]$SampleBudget = $ListSampleBudget,
+        [string[]]$FlagTags = @()      # Entries と同じ順の、一覧の出力条件に使うタグ (ErrorFlag / CA_ERRORFLG。省略時は両方のタグ)
     )
     $budget = [Math]::Max([long]0, [long]$SampleBudget)
     $perFile = [Math]::Max([long]0, [long]$SamplePerFile)
     $utf8 = New-Object System.Text.UTF8Encoding($false)
     $result = New-Object System.Collections.Generic.List[object]
+    $entryNo = -1
     foreach ($e in $Entries) {
+        $entryNo++
+        $flagTag = ''
+        if ($entryNo -lt $FlagTags.Length) { $flagTag = [string]$FlagTags[$entryNo] }
+        $flagRe = Get-ListFlagRegex $flagTag
         $size = [double]$e.Length
         $isGz = $e.FullName.EndsWith('.gz', [StringComparison]::OrdinalIgnoreCase)
         if ($isGz) { $size = $size * $ListGzRatio }
-        $readBytes = [long]0; $streamBytes = [long]0; $rows = [long]0; $eof = $false
+        $readBytes = [long]0; $streamBytes = [long]0; $rows = [long]0; $flagRows = [long]0; $eof = $false
         if ($budget -gt 0 -and $perFile -gt 0) {
             $limit = [int][Math]::Min([long][int]::MaxValue, [Math]::Min($perFile, $budget))
             $stream = $null
@@ -272,7 +312,10 @@ function Get-ListFileSamples {
                     $text = $utf8.GetString($buf, 0, $used)
                     if ($text.Length -gt 0 -and $text[0] -eq [char]0xFEFF) { $text = $text.Substring(1) }     # BOM
                     foreach ($line in $text.Split([char]10)) {
-                        if ($line.IndexOf([char]'<') -ge 0 -and $ReListLineTime.IsMatch($line) -and $ReListXmlTag.IsMatch($line)) { $rows++ }
+                        if ($line.IndexOf([char]'<') -ge 0 -and $ReListLineTime.IsMatch($line) -and $ReListXmlTag.IsMatch($line)) {
+                            $rows++
+                            if (Test-ListLineFlagError $line $flagRe) { $flagRows++ }
+                        }
                     }
                 }
                 $readBytes = [long]$used
@@ -282,13 +325,14 @@ function Get-ListFileSamples {
                 if ($total -gt $streamBytes) { $streamBytes = [long]$total }
                 $readBytes = [long]0
                 $rows = [long]0
+                $flagRows = [long]0
             }
             finally {
                 if ($null -ne $stream) { $stream.Dispose() }
                 $budget = [Math]::Max([long]0, $budget - $streamBytes)
             }
         }
-        $result.Add([pscustomobject]@{ FullName = $e.FullName; Size = $size; ReadBytes = $readBytes; StreamBytes = $streamBytes; Rows = $rows; Eof = $eof; IsGz = $isGz })
+        $result.Add([pscustomobject]@{ FullName = $e.FullName; Size = $size; ReadBytes = $readBytes; StreamBytes = $streamBytes; Rows = $rows; FlagRows = $flagRows; Eof = $eof; IsGz = $isGz })
     }
     return $result.ToArray()
 }
@@ -302,16 +346,22 @@ function Measure-ListRows {
     #       3. 呼び出し元から渡された FallbackDensity (GUI で選択サービスが全未読のときに ZIP 全体の密度を使用)
     #   - 1 バイトも読めておらず FallbackDensity もない場合は HasDensity = $false とし、実際に 0 行だった場合 (HasDensity = $true, Density = 0.0) と区別する。
     #   戻り値: Rows / Files / Bytes / Exact (全ファイル末尾まで走査できたか) / Density / HasDensity / SampledBytes / UnreadFiles / HasGzEstimate
-    param([object[]]$Samples, [double]$FallbackDensity = -1)
+    #   Rows = 候補行数 (全行の解析時間の根拠) / FlagRows = そのうち一覧に出力する行数 (ErrorFlag / CA_ERRORFLG が 0 以外。出力時間・出力上限の根拠)
+    #   FallbackFlagRatio: FallbackDensity を使う場合の、候補行に占める出力対象 (異常) の行の割合
+    param([object[]]$Samples, [double]$FallbackDensity = -1, [double]$FallbackFlagRatio = 1.0)
     $exactRows = [long]0; $exactBytes = [long]0
+    $exactFlag = [long]0; $partialFlag = [long]0      # 一覧に出力する行 (ErrorFlag / CA_ERRORFLG が 0 以外) の候補行数
     $partialBytes = [long]0; $partialRows = [long]0
     $restSize = [double]0; $totalSize = [double]0
     $allExact = $true; $unreadFiles = 0; $hasGzEst = $false
     foreach ($s in $Samples) {
         $isGzProp = $s.PSObject.Properties['IsGz']
         $isGz = ($null -ne $isGzProp -and [bool]$isGzProp.Value)
+        $fr = [long]$s.Rows      # FlagRows がない読み取り結果は、候補行すべてが出力対象とみなす
+        if ($null -ne $s.PSObject.Properties['FlagRows']) { $fr = [long]$s.FlagRows }
         if ($s.Eof) {
             $exactRows += [long]$s.Rows
+            $exactFlag += $fr
             $exactBytes += [long]$s.ReadBytes
             # .gz を末尾まで読めた場合は仮定倍率ではなく実際の展開後サイズを合計サイズに反映する
             if ($isGz) { $totalSize += [double]$s.ReadBytes } else { $totalSize += [double]$s.Size }
@@ -324,6 +374,7 @@ function Measure-ListRows {
         if ($rb -gt 0) {
             $partialBytes += $rb
             $partialRows += [long]$s.Rows
+            $partialFlag += $fr
         }
         else {
             $unreadFiles++
@@ -331,24 +382,30 @@ function Measure-ListRows {
         $restSize += [double]$s.Size
     }
     $density = 0.0
+    $flagDensity = 0.0
     $hasDensity = $false
     if ($partialBytes -gt 0) {
         $density = $partialRows / [double]$partialBytes
+        $flagDensity = $partialFlag / [double]$partialBytes
         $hasDensity = $true
     }
     elseif ($exactBytes -gt 0) {
         $density = $exactRows / [double]$exactBytes
+        $flagDensity = $exactFlag / [double]$exactBytes
         $hasDensity = $true
     }
     elseif ($FallbackDensity -ge 0) {
         $density = $FallbackDensity
+        $flagDensity = $FallbackDensity * $FallbackFlagRatio
         $hasDensity = $true
     }
     $est = [double]$exactRows
-    if (-not $allExact -and $hasDensity) { $est += $density * $restSize }
+    $estFlag = [double]$exactFlag
+    if (-not $allExact -and $hasDensity) { $est += $density * $restSize; $estFlag += $flagDensity * $restSize }
     $sampledBytes = $partialBytes + $exactBytes
     return [pscustomobject]@{
         Rows = [long][Math]::Round($est)
+        FlagRows = [long][Math]::Min([Math]::Round($estFlag), [Math]::Round($est))
         Files = @($Samples).Length
         Bytes = [long][Math]::Round($totalSize)
         Exact = $allExact
@@ -364,7 +421,7 @@ function Format-ListRowBasis {
     # CLI (-EstimateListTime) と GUI で共用する、候補行数のラベルと根拠の説明
     # (末尾まで読んだ場合も簡易カウントの「候補行数」であり、本解析の最終出力行数「実数」とは区別する)
     param($Stats)
-    $scopeCaveat = '行頭に日時があり同じ行に XML 開始タグを含む候補行。時刻なし先頭行・継続行開始の XML・対象期間 (終了日の 0:00 ～ 終了時刻) による絞り込みは反映していません'
+    $scopeCaveat = '行頭に日時があり同じ行に XML 開始タグを含む候補行 (一覧に出力するのは、そのうち ErrorFlag / CA_ERRORFLG が 0 以外の行。同じ行にタグがない XML は 0 と同じ扱い)。時刻なし先頭行・継続行開始の XML・対象期間 (終了日の 0:00 ～ 終了時刻) による絞り込みは反映していません'
     if ($Stats.Exact) {
         return [pscustomobject]@{
             Label  = '全ファイル走査済みの候補行数'
@@ -390,9 +447,10 @@ function Get-ListSampleStats {
     param(
         [object[]]$Entries,
         [long]$SamplePerFile = $ListSamplePerFile,
-        [long]$SampleBudget = $ListSampleBudget
+        [long]$SampleBudget = $ListSampleBudget,
+        [string]$FlagTag = ''
     )
-    return (Measure-ListRows (Get-ListFileSamples -Entries $Entries -SamplePerFile $SamplePerFile -SampleBudget $SampleBudget))
+    return (Measure-ListRows (Get-ListFileSamples -Entries $Entries -SamplePerFile $SamplePerFile -SampleBudget $SampleBudget -FlagTags @($Entries | ForEach-Object { $FlagTag })))
 }
 
 function Get-ZipListSamples {
@@ -412,7 +470,7 @@ function Get-ZipListSamples {
             if ($le.TraceXml) { $targets.Add(@('trace', $le, $entry)) }
             elseif ($le.AccessXml) { $targets.Add(@('access', $le, $entry)) }
         }
-        $samples = Get-ListFileSamples -Entries @($targets | ForEach-Object { $_[2] }) -SamplePerFile $SamplePerFile -SampleBudget $SampleBudget
+        $samples = Get-ListFileSamples -Entries @($targets | ForEach-Object { $_[2] }) -SamplePerFile $SamplePerFile -SampleBudget $SampleBudget -FlagTags @($targets | ForEach-Object { $ListFlagTags[$_[0]] })
         $result = New-Object System.Collections.Generic.List[object]
         for ($i = 0; $i -lt $targets.Count; $i++) {
             $result.Add([pscustomobject]@{ Kind = $targets[$i][0]; Container = $targets[$i][1].Container; Service = $targets[$i][1].Service; Sample = $samples[$i] })
@@ -604,9 +662,11 @@ function Format-ListSeconds {
 
 function Get-ListTimeEstimate {
     # 出力上限の候補ごとの、出力行数と処理時間の目安
-    #   Kind: trace / access ／ Mode: Expand / Raw (大小文字を正準化) ／ Rows: 候補行数 ／ Calibration: Read-ListCalibration の結果
+    #   Kind: trace / access ／ Mode: Expand / Raw (大小文字を正準化) ／ Rows: 候補行数 (全行の解析時間の根拠) ／ Calibration: Read-ListCalibration の結果
+    #   ListRows: 一覧に出力する行数 (ErrorFlag / CA_ERRORFLG が 0 以外の行。省略時 (-1) は Rows と同じ)。出力行数・出力時間・出力上限の根拠
     #   戻り値: Basis (時間の根拠の説明) と Items (Limit / OutRows / Seconds / OverExcel / Text の配列)
-    param([string]$Kind, [string]$Mode, [long]$Rows, $Calibration, [long[]]$Candidates = $ListLimitCandidates)
+    param([string]$Kind, [string]$Mode, [long]$Rows, $Calibration, [long[]]$Candidates = $ListLimitCandidates, [long]$ListRows = -1)
+    if ($ListRows -lt 0 -or $ListRows -gt $Rows) { $ListRows = $Rows }
     $canonMode = Resolve-XmlModeName $Mode
     $key = $Kind + '|' + $canonMode
     $cost = $null
@@ -627,20 +687,20 @@ function Get-ListTimeEstimate {
     }
     $items = New-Object System.Collections.Generic.List[object]
     foreach ($lim in $Candidates) {
-        if ($lim -gt 0 -and $lim -ge $Rows -and $items.Count -gt 0) { continue }    # 全行数以上の上限は「全件」と同じため省く
+        if ($lim -gt 0 -and $lim -ge $ListRows -and $items.Count -gt 0) { continue }    # 一覧の行数以上の上限は「全件」と同じため省く
         $cap = [long]$ListExcelMaxRows
         if ($lim -gt 0) { $cap = [Math]::Min($cap, [long]$lim) }
-        $out = [Math]::Min($Rows, $cap)
+        $out = [Math]::Min($ListRows, $cap)
         $sec = ($Rows * $cost.Parse + $out * $cost.Out) / 1000.0
-        $over = ($lim -eq 0 -and $Rows -gt $ListExcelMaxRows)
+        $over = ($lim -eq 0 -and $ListRows -gt $ListExcelMaxRows)
         if ($lim -eq 0) {
-            $label = ('全件 (約 {0:N0} 行)' -f $Rows)
-            if ($over) { $label = ('全件 (約 {0:N0} 行 → Excel の上限 {1:N0} 行で打ち切り)' -f $Rows, $ListExcelMaxRows) }
+            $label = ('全件 (異常 約 {0:N0} 行)' -f $ListRows)
+            if ($over) { $label = ('全件 (異常 約 {0:N0} 行 → Excel の上限 {1:N0} 行で打ち切り)' -f $ListRows, $ListExcelMaxRows) }
         }
         else { $label = ('{0:N0} 行まで' -f $lim) }
         $items.Add([pscustomobject]@{ Limit = [long]$lim; OutRows = [long]$out; Seconds = $sec; OverExcel = $over; Text = ('{0} … {1}' -f $label, (Format-ListSeconds $sec)) })
     }
-    return [pscustomobject]@{ Basis = $basis; Items = $items.ToArray(); Rows = $Rows }
+    return [pscustomobject]@{ Basis = $basis; Items = $items.ToArray(); Rows = $Rows; ListRows = $ListRows }
 }
 
 #endregion

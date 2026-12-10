@@ -18,7 +18,9 @@
       - tracelog_XML一覧 / accesslog一覧 の出力上限 (既定: 全件) をそれぞれ選べます (Invoke-LogAnalysis.ps1 の -MaxTraceXmlRows / -MaxAccessRows)。
         候補ごとに、推定行数と処理時間の目安を表示します (Excel の上限 1,048,572 行を超える分は出力しません)。
         行数は対象ファイルの先頭部分の行の密度とファイルサイズから、時間は前回までの実測値 (なければ既定値) から推定します。
-        件数を絞っても、概要シート (ErrorFlag / CA_ERRORFLG の時間帯別件数分布) は全件で集計します。
+        一覧に出力するのは、tracelog_XML一覧は ErrorFlag が 0 以外、accesslog一覧は CA_ERRORFLG が 0 以外の行だけです
+        (出力上限と推定行数は、その行数についての値です)。
+        一覧の条件や出力上限にかかわらず、概要シート (ErrorFlag / CA_ERRORFLG の時間帯別件数分布) は正常な行を含む全件で集計します。
       - 出力先フォルダーの既定値は、このスクリプトと同じフォルダーの output フォルダーです。
         出力ファイル名は LogReport_<ECSサービス名>_<コンテナ名>_yyyyMMdd_HHmmss.xlsx が自動で付きます。
 
@@ -382,18 +384,22 @@ function Update-ListEstimate {
         $sel = @($all | Where-Object { $conts -contains $_.Container -and $svcs -contains $_.Service })
         $allM = Measure-ListRows @($all | ForEach-Object { $_.Sample })
         $fallback = -1.0
-        if ($allM.HasDensity) { $fallback = $allM.Density }
-        $m = Measure-ListRows @($sel | ForEach-Object { $_.Sample }) $fallback
-        $est = Get-ListTimeEstimate $k.Kind $mode $m.Rows $cal
+        $fallbackRatio = 1.0
+        if ($allM.HasDensity) {
+            $fallback = $allM.Density
+            if ($allM.Rows -gt 0) { $fallbackRatio = $allM.FlagRows / [double]$allM.Rows }
+        }
+        $m = Measure-ListRows @($sel | ForEach-Object { $_.Sample }) $fallback $fallbackRatio
+        $est = Get-ListTimeEstimate $k.Kind $mode $m.Rows $cal $ListLimitCandidates $m.FlagRows
         Set-ListLimitItems $combo $est.Items $prev
         if ($m.Files -eq 0) {
             $noteLbl.Text = '出力対象に該当するファイルがありません。'
             continue
         }
         $basis = Format-ListRowBasis $m
-        $text = ('対象 {0:N0} ファイル・約 {1:N0} 行 ({2}: {3})。' -f $m.Files, $m.Rows, $basis.Label, $basis.Detail)
-        $text += ('処理時間の目安 = 全行の読み込み・解析 + 出力する行の一覧への出力 (その他のログの解析時間は含みません)。根拠: {0}。' -f $est.Basis)
-        if ($m.Rows -gt $ListExcelMaxRows) { $text += ('Excel の上限により {0:N0} 行を超える分は出力しません。' -f $ListExcelMaxRows) }
+        $text = ('対象 {0:N0} ファイル・XML 候補 約 {1:N0} 行のうち、一覧に出力するフラグが 0 以外の行は約 {4:N0} 行 ({2}: {3})。' -f $m.Files, $m.Rows, $basis.Label, $basis.Detail, $m.FlagRows)
+        $text += ('処理時間の目安 = 全候補行の読み込み・解析 + 出力する行 (フラグが 0 以外) の一覧への出力 (その他のログの解析時間は含みません)。根拠: {0}。' -f $est.Basis)
+        if ($m.FlagRows -gt $ListExcelMaxRows) { $text += ('Excel の上限により {0:N0} 行を超える分は出力しません。' -f $ListExcelMaxRows) }
         $noteLbl.Text = $text
     }
 }
