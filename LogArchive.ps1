@@ -15,8 +15,8 @@ $OutputSections = @(
     [pscustomobject]@{
         Id          = 'gc'
         Label       = 'GC 分析'
-        Sheets      = 'GC分析 / GC所見 / GCグラフ / GC時系列 / GC一覧 / GC原因別 / GC解説'
-        Description = 'mid 配下の gc.log* から JVM 別の評価・所見、停止時間・ヒープ推移の 8 グラフと詳細を出力します (多ファイル時は所要時間増)。'
+        Sheets      = 'GC分析 / GC所見 / GC考察 / GCグラフ / GC時系列 / GC停止分析 / GC停止上位 / GC一覧 / GC原因別 / GC解説'
+        Description = 'mid 配下の gc.log* から JVM 別の評価・所見、停止時間・ヒープ推移などの 10 グラフと詳細 (GC考察) を出力します (多ファイル時は所要時間増)。'
         DefaultCli  = $false
         DefaultGui  = $true
     },
@@ -703,6 +703,116 @@ function Get-ListTimeEstimate {
         $items.Add([pscustomobject]@{ Limit = [long]$lim; OutRows = [long]$out; Seconds = $sec; OverExcel = $over; Text = ('{0} … {1}' -f $label, (Format-ListSeconds $sec)) })
     }
     return [pscustomobject]@{ Basis = $basis; Items = $items.ToArray(); Rows = $Rows; ListRows = $ListRows }
+}
+
+#region ---------- GC考察の判定しきい値 (-GcRuleFile。CLI と画面で共用) ----------
+
+function Get-GcDefaultRules {
+    # GC考察 (詳細分析) の判定しきい値の既定値。-GcRuleFile の JSON で項目ごとに変更できる (-GcPauseTargetMs は PauseTargetMs より優先)
+    $rules = [ordered]@{
+        PauseTargetMs = 200.0              # 停止時間の目標 (G1 の -XX:MaxGCPauseMillis の既定値)。ログに -XX:MaxGCPauseMillis があればその値
+        TargetExceedNotePct = 5.0          # 目標を超えた停止の割合: 注意
+        TargetExceedWarnPct = 10.0         #                         警告
+        P99WarnMs = 500.0                  # 停止時間の P99: 目標超過で注意、この値以上で警告
+        TypeMixedRatio = 2.0               # Mixed GC の平均停止が Young GC (Normal) の平均のこの倍数以上: 注意
+        RemarkNoteMs = 100.0               # Remark / Cleanup の最大停止: 注意
+        PhasePreNotePct = 20.0             # Young / Mixed GC の停止に占める前処理 (Pre Evacuate + Merge Heap Roots) の割合: 注意
+        PhasePostNotePct = 30.0            # Young / Mixed GC の停止に占める後処理 + その他 (Post Evacuate + Other) の割合: 注意
+        FullLiveWarnPct = 70.0             # Full GC 後のヒープ (最大ヒープに対する割合): 警告
+        FullLiveCritPct = 85.0             #                                              重大
+        MixedLiveR2 = 0.6                  # Mixed GC の終了時点のヒープの増加傾向: 決定係数がこの値以上
+        MixedLiveHeapPct = 5.0             #   かつ 期間中の増加量が最大ヒープのこの割合以上: 警告
+        MixedLiveMinPoints = 4             #   判定に必要な Mixed GC の終了時点の数
+        ConcCycleNoteSec = 30.0            # 並行サイクル (マーキング) の最大時間: 注意
+        IhopNotePct = 80.0                 # 並行マーキング開始時のヒープ使用率 (平均) が最大ヒープのこの割合以上 (開始が遅い): 注意
+        HeapResizeNoteCount = 10           # ヒープ容量 (確保済み) の変化の回数 (初期 < 最大の場合): 注意
+        BucketOverheadNotePct = 10.0       # 集計単位の区間ごとの GC オーバーヘッド (停止時間 ÷ 区間): 注意
+        BucketOverheadWarnPct = 20.0       #                                                           警告
+        TtspNoteMs = 100.0                 # 安全点に到達するまでの時間 (TTSP) の最大: 注意
+        TtspWarnMs = 1000.0                #                                          警告
+        NonGcSafepointNoteMs = 200.0       # GC 以外の安全点の停止の最大: 注意
+        ParallelEffNotePct = 50.0          # (User + Sys) ÷ Real ÷ 並列ワーカー数 (50 ms 以上の停止の平均) がこの割合未満: 注意
+        CorrPauseMs = 500.0                # access_log との突合せ: 区間内の最大停止がこの値以上 (または Full GC・退避失敗あり) の区間を GC 高負荷とする
+        Corr5xxRatio = 2.0                 #   GC 高負荷区間の 5xx の割合が、その他の区間のこの倍数以上
+        Corr5xxMin = 3                     #   かつ GC 高負荷区間の 5xx がこの件数以上: 注意
+    }
+    return $rules
+}
+
+$GcRuleComments = [ordered]@{
+    PauseTargetMs = '停止時間の目標 (G1 の -XX:MaxGCPauseMillis の既定値)。ログに -XX:MaxGCPauseMillis があればその値'
+        TargetExceedNotePct = '目標を超えた停止の割合: 注意'
+        TargetExceedWarnPct = '目標を超えた停止の割合: 警告'
+        P99WarnMs = '停止時間の P99: 目標超過で注意、この値以上で警告'
+        TypeMixedRatio = 'Mixed GC の平均停止が Young GC (Normal) の平均のこの倍数以上: 注意'
+        RemarkNoteMs = 'Remark / Cleanup の最大停止: 注意'
+        PhasePreNotePct = 'Young / Mixed GC の停止に占める前処理 (Pre Evacuate + Merge Heap Roots) の割合: 注意'
+        PhasePostNotePct = 'Young / Mixed GC の停止に占める後処理 + その他 (Post Evacuate + Other) の割合: 注意'
+        FullLiveWarnPct = 'Full GC 後のヒープ (最大ヒープに対する割合): 警告'
+        FullLiveCritPct = 'Full GC 後のヒープ (最大ヒープに対する割合): 重大'
+        MixedLiveR2 = 'Mixed GC の終了時点のヒープの増加傾向: 決定係数がこの値以上'
+        MixedLiveHeapPct = 'かつ 期間中の増加量が最大ヒープのこの割合以上: 警告'
+        MixedLiveMinPoints = '判定に必要な Mixed GC の終了時点の数'
+        ConcCycleNoteSec = '並行サイクル (マーキング) の最大時間: 注意'
+        IhopNotePct = '並行マーキング開始時のヒープ使用率 (平均) が最大ヒープのこの割合以上 (開始が遅い): 注意'
+        HeapResizeNoteCount = 'ヒープ容量 (確保済み) の変化の回数 (初期 < 最大の場合): 注意'
+        BucketOverheadNotePct = '集計単位の区間ごとの GC オーバーヘッド (停止時間 ÷ 区間): 注意'
+        BucketOverheadWarnPct = '集計単位の区間ごとの GC オーバーヘッド (停止時間 ÷ 区間): 警告'
+        TtspNoteMs = '安全点に到達するまでの時間 (TTSP) の最大: 注意'
+        TtspWarnMs = '安全点に到達するまでの時間 (TTSP) の最大: 警告'
+        NonGcSafepointNoteMs = 'GC 以外の安全点の停止の最大: 注意'
+        ParallelEffNotePct = '(User + Sys) ÷ Real ÷ 並列ワーカー数 (50 ms 以上の停止の平均) がこの割合未満: 注意'
+        CorrPauseMs = 'access_log との突合せ: 区間内の最大停止がこの値以上 (または Full GC・退避失敗あり) の区間を GC 高負荷とする'
+        Corr5xxRatio = 'GC 高負荷区間の 5xx の割合が、その他の区間のこの倍数以上'
+        Corr5xxMin = 'かつ GC 高負荷区間の 5xx がこの件数以上: 注意'
+}
+function Read-GcRuleFile {
+    # -GcRuleFile の JSON ({ "項目名": 数値, ... }) を読み、既定値のしきい値に上書きした結果を返す。
+    # ファイルがない・JSON として読めない・値の形式が不正な場合は Error に内容を返す (呼び出し側でエラーにする)。
+    # 不明な項目は Unknown に入れて無視する (呼び出し側で警告する)。相対パスは PowerShell の現在の場所が基準
+    param([string]$Path)
+    $res = [pscustomobject]@{ Path = ''; Rules = (Get-GcDefaultRules); Applied = [ordered]@{}; Unknown = @(); Error = '' }
+    if ([string]::IsNullOrEmpty($Path)) { return $res }
+    # (.NET の [IO.File] はプロセスの作業フォルダーを基準にするため変換する)
+    try { $full = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path) }
+    catch { $res.Error = ('ファイルのパスの形式が正しくありません: {0}' -f $Path); return $res }
+    $res.Path = $full
+    if ([IO.Directory]::Exists($full)) { $res.Error = ('ファイルではなくフォルダーが指定されています: {0}' -f $Path); return $res }
+    if (-not [IO.File]::Exists($full)) { $res.Error = ('ファイルが見つかりません: {0}' -f $Path); return $res }
+    try { $json = [IO.File]::ReadAllText($full, [Text.Encoding]::UTF8) | ConvertFrom-Json }
+    catch { $res.Error = ('JSON を読み取れません ({0}): {1}' -f $Path, $_.Exception.Message); return $res }
+    # (PowerShell では [string] や数値も -is [pscustomobject] が真になるため、型の名前で判定する)
+    if ($null -eq $json -or $json.GetType().FullName -ne 'System.Management.Automation.PSCustomObject') { $res.Error = ('{{ "項目名": 数値, ... }} の形式の JSON で指定してください: {0}' -f $Path); return $res }
+    $unknown = New-Object System.Collections.Generic.List[string]
+    foreach ($prop in $json.PSObject.Properties) {
+        if (-not $res.Rules.Contains($prop.Name)) { $unknown.Add([string]$prop.Name); continue }
+        $val = 0.0
+        if ($null -eq $prop.Value -or $prop.Value -is [bool] -or $prop.Value -is [array] -or $prop.Value -is [pscustomobject] -or
+            -not [double]::TryParse([string]$prop.Value, [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$val) -or
+            $val -lt 0 -or [double]::IsNaN($val) -or [double]::IsInfinity($val)) {
+            $res.Error = ('{0} の値 ({1}) は 0 以上の数値で指定してください' -f $prop.Name, $prop.Value)
+            return $res
+        }
+        $res.Rules[$prop.Name] = $val
+        $res.Applied[$prop.Name] = $val
+    }
+    $res.Unknown = $unknown.ToArray()
+    return $res
+}
+
+function Write-GcRuleTemplate {
+    # すべての項目と既定値を含む -GcRuleFile のひな形 (JSON) を書き出す (UTF-8。項目の説明は GUI の [ひな形を保存...] で表示する)
+    param([string]$Path)
+    $rules = Get-GcDefaultRules
+    $sb = New-Object System.Text.StringBuilder
+    [void]$sb.Append("{`n")
+    $keys = @($rules.Keys)
+    for ($i = 0; $i -lt $keys.Length; $i++) {
+        $comma = if ($i -lt $keys.Length - 1) { ',' } else { '' }
+        [void]$sb.Append(('  "{0}": {1}{2}' -f $keys[$i], ([double]$rules[$keys[$i]]).ToString('0.####', [Globalization.CultureInfo]::InvariantCulture), $comma)).Append("`n")
+    }
+    [void]$sb.Append("}`n")
+    [IO.File]::WriteAllText($Path, $sb.ToString(), (New-Object System.Text.UTF8Encoding($false)))
 }
 
 #endregion

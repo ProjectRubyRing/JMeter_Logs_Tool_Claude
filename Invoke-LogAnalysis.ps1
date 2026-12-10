@@ -480,55 +480,12 @@ $GcUnitCandidates = @(1, 2, 5, 10, 15, 30, 60, 120, 180, 360, 720, 1440)   # GC�
 $GcMaxBuckets = 600           # GC時系列: 1 JVM あたりの区間数の目安 (自動で集計単位を決める場合)
 $GcRestartUptimeMs = 5000     # JVM の稼働時間がこの値 (ミリ秒) 以上巻き戻った場合を JVM の再起動とみなす
 $GcBaselineMinutes = 10       # 生存データ量・増加傾向の算出に使う区間 (分): 区間ごとの GC 後ヒープの最小値を使う
-# GC考察 (詳細分析) の判定しきい値。-GcRuleFile の JSON で項目ごとに変更できる (-GcPauseTargetMs は PauseTargetMs より優先)
-$GcRules = [ordered]@{
-    PauseTargetMs = 200.0              # 停止時間の目標 (G1 の -XX:MaxGCPauseMillis の既定値)。ログに -XX:MaxGCPauseMillis があればその値
-    TargetExceedNotePct = 5.0          # 目標を超えた停止の割合: 注意
-    TargetExceedWarnPct = 10.0         #                         警告
-    P99WarnMs = 500.0                  # 停止時間の P99: 目標超過で注意、この値以上で警告
-    TypeMixedRatio = 2.0               # Mixed GC の平均停止が Young GC (Normal) の平均のこの倍数以上: 注意
-    RemarkNoteMs = 100.0               # Remark / Cleanup の最大停止: 注意
-    PhasePreNotePct = 20.0             # Young / Mixed GC の停止に占める前処理 (Pre Evacuate + Merge Heap Roots) の割合: 注意
-    PhasePostNotePct = 30.0            # Young / Mixed GC の停止に占める後処理 + その他 (Post Evacuate + Other) の割合: 注意
-    FullLiveWarnPct = 70.0             # Full GC 後のヒープ (最大ヒープに対する割合): 警告
-    FullLiveCritPct = 85.0             #                                              重大
-    MixedLiveR2 = 0.6                  # Mixed GC の終了時点のヒープの増加傾向: 決定係数がこの値以上
-    MixedLiveHeapPct = 5.0             #   かつ 期間中の増加量が最大ヒープのこの割合以上: 警告
-    MixedLiveMinPoints = 4             #   判定に必要な Mixed GC の終了時点の数
-    ConcCycleNoteSec = 30.0            # 並行サイクル (マーキング) の最大時間: 注意
-    IhopNotePct = 80.0                 # 並行マーキング開始時のヒープ使用率 (平均) が最大ヒープのこの割合以上 (開始が遅い): 注意
-    HeapResizeNoteCount = 10           # ヒープ容量 (確保済み) の変化の回数 (初期 < 最大の場合): 注意
-    BucketOverheadNotePct = 10.0       # 集計単位の区間ごとの GC オーバーヘッド (停止時間 ÷ 区間): 注意
-    BucketOverheadWarnPct = 20.0       #                                                           警告
-    TtspNoteMs = 100.0                 # 安全点に到達するまでの時間 (TTSP) の最大: 注意
-    TtspWarnMs = 1000.0                #                                          警告
-    NonGcSafepointNoteMs = 200.0       # GC 以外の安全点の停止の最大: 注意
-    ParallelEffNotePct = 50.0          # (User + Sys) ÷ Real ÷ 並列ワーカー数 (50 ms 以上の停止の平均) がこの割合未満: 注意
-    CorrPauseMs = 500.0                # access_log との突合せ: 区間内の最大停止がこの値以上 (または Full GC・退避失敗あり) の区間を GC 高負荷とする
-    Corr5xxRatio = 2.0                 #   GC 高負荷区間の 5xx の割合が、その他の区間のこの倍数以上
-    Corr5xxMin = 3                     #   かつ GC 高負荷区間の 5xx がこの件数以上: 注意
-}
-$GcRuleNotes = [ordered]@{}            # GC解説に表示する、変更されたしきい値の説明
-if ($GcRuleFile.Length -gt 0) {
-    # (相対パスは PowerShell の現在の場所が基準。.NET の [IO.File] はプロセスの作業フォルダーを基準にするため変換する)
-    $gcRulePath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($GcRuleFile)
-    if (-not [IO.File]::Exists($gcRulePath)) { throw ('-GcRuleFile のファイルが見つかりません: {0}' -f $GcRuleFile) }
-    try { $gcRuleJson = [IO.File]::ReadAllText($gcRulePath, [Text.Encoding]::UTF8) | ConvertFrom-Json }
-    catch { throw ('-GcRuleFile の JSON を読み取れません ({0}): {1}' -f $GcRuleFile, $_.Exception.Message) }
-    if ($null -eq $gcRuleJson -or $gcRuleJson -is [array] -or $gcRuleJson -isnot [pscustomobject]) { throw ('-GcRuleFile は {{ "項目名": 数値, ... }} の形式の JSON で指定してください: {0}' -f $GcRuleFile) }
-    foreach ($gcRuleProp in $gcRuleJson.PSObject.Properties) {
-        if (-not $GcRules.Contains($gcRuleProp.Name)) {
-            Write-Warning ('-GcRuleFile: 不明な項目 {0} は無視します (指定できる項目: {1})' -f $gcRuleProp.Name, (@($GcRules.Keys) -join ', '))
-            continue
-        }
-        $gcRuleVal = 0.0
-        if (-not [double]::TryParse([string]$gcRuleProp.Value, [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$gcRuleVal) -or $gcRuleVal -lt 0) {
-            throw ('-GcRuleFile: {0} の値 ({1}) は 0 以上の数値で指定してください' -f $gcRuleProp.Name, $gcRuleProp.Value)
-        }
-        $GcRules[$gcRuleProp.Name] = $gcRuleVal
-        $GcRuleNotes[$gcRuleProp.Name] = $gcRuleVal
-    }
-}
+# GC考察 (詳細分析) の判定しきい値 ($GcRules)・-GcRuleFile の読み取りは LogArchive.ps1 (画面と共用)
+$GcRuleLoad = Read-GcRuleFile $GcRuleFile
+if ($GcRuleLoad.Error.Length -gt 0) { throw ('-GcRuleFile の ' + $GcRuleLoad.Error) }
+foreach ($gcRuleUnknown in $GcRuleLoad.Unknown) { Write-Warning ('-GcRuleFile: 不明な項目 {0} は無視します (指定できる項目: {1})' -f $gcRuleUnknown, (@($GcRuleLoad.Rules.Keys) -join ', ')) }
+$GcRules = $GcRuleLoad.Rules
+$GcRuleNotes = $GcRuleLoad.Applied     # GC解説に表示する、変更されたしきい値の説明
 $GcPauseTargetFixed = $false           # 停止時間の目標をパラメーター・ルールファイルで指定したか (指定がなければ GC ログの -XX:MaxGCPauseMillis を使う)
 if ($GcPauseTargetMs -gt 0) { $GcRules['PauseTargetMs'] = [double]$GcPauseTargetMs; $GcPauseTargetFixed = $true }
 elseif ($GcRuleNotes.Contains('PauseTargetMs')) { $GcPauseTargetFixed = $true }
