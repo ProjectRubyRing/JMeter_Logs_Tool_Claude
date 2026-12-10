@@ -304,7 +304,8 @@ continuation NEEDLE
     $period = $sheets['サマリー'].row | Where-Object { $_.FirstChild.InnerText -eq 'ログの全期間 (参考)' }
     Assert-Equal '2026/11/11 09:30:12 ～ 2026/11/11 10:20:34' $period.c[1].InnerText '全ログの時刻範囲'
     $win = $sheets['サマリー'].row | Where-Object { $_.FirstChild.InnerText -eq '対象期間' }
-    Assert-Equal $true ($win.c[1].InnerText.StartsWith('2026/11/11 00:00:00 ～ 2026/11/11 10:20:34 (ログの終了日の 0:00 ～ 終了時刻')) '対象期間 = 終了日の 0:00 ～ 終了時刻'
+    Assert-Equal $true ($win.c[1].InnerText.StartsWith('2026/11/11 00:00:00 ～ 2026/11/11 10:20:34 (開始時刻 ～ 終了時刻')) '対象期間 = 終了日の 0:00 ～ 終了時刻'
+    Assert-Equal $true $win.c[1].InnerText.Contains('開始時刻 = ログの終了日の 0:00 (既定)') '対象期間: 開始時刻は既定 (終了日の 0:00)'
     Assert-Equal 'なし' ($sheets['サマリー'].row | Where-Object { $_.FirstChild.InnerText -eq '対象期間外 (集計から除外)' }).c[1].InnerText '1 日分のログは除外なし'
     $gc = Get-TableRow $sheets['GC分析']
     Assert-Equal '2' $gc['GC 回数(停止)'] 'GC 回数'
@@ -733,6 +734,85 @@ continuation NEEDLE
     Assert-Equal ([datetime]'2026-12-03 00:00').ToOADate() ([double](Get-CellText $pWin['タスク負荷時間帯'] 'A7')) 'タスク負荷時間帯: 対象期間 (終了日の 0:00) から表示'
     Assert-Equal 'AP エラー 1 件 / タスク負荷 (行・リクエスト) 2 件 / MW アクセス (リクエスト) 2 件' ($pWin['サマリー'].row | Where-Object { $_.FirstChild.InnerText -eq '対象期間外 (集計から除外)' }).c[1].InnerText 'サマリー: 対象期間外として除いた件数'
 
+    # 対象期間の開始時刻の変更 (-AnalysisStart。画面では -StartTimeSelector のダイアログ): 終了時刻 (ログの最終時刻) は変わらず、
+    # すべてのシート・グラフの時間軸が開始時刻に従う。区間の区切りは 0:00 起点で、最初の区間は開始時刻を含む区間
+    [void](& $analyzer -ZipPath $periodZip -OutputPath $report -AnalysisStart '2026-12-03 09:30')
+    Test-WorkbookStructure $report
+    $aSheets = Read-Report $report
+    $aWin = ($aSheets['サマリー'].row | Where-Object { $_.FirstChild.InnerText -eq '対象期間' }).c[1].InnerText
+    Assert-Equal $true $aWin.StartsWith('2026/12/03 09:30:00 ～ 2026/12/03 14:20:00 (開始時刻 ～ 終了時刻') "解析開始 09:30: サマリーの対象期間 (実際: $aWin)"
+    Assert-Equal $true ($aWin.Contains('開始時刻 = 指定 (パラメーター -AnalysisStart。既定のログの終了日の 0:00 = 2026/12/03 00:00 から変更)') -and $aWin.Contains('終了時刻 = 読み込んだ出力対象のログのタイムスタンプの最大値')) '解析開始 09:30: 指定したことと既定値・終了時刻の説明'
+    Assert-Equal '指定開始 12/03 9:30 ～' (Get-CellText $aSheets['グラフ'] 'F3') '解析開始 09:30: グラフの表示期間'
+    Assert-Equal $true (Get-CellText $aSheets['グラフ'] 'I3').Contains('指定した開始時刻 (2026/12/03 09:30) から') '解析開始 09:30: グラフの時間軸の説明'
+    $agd = $aSheets['グラフデータ']
+    Assert-Equal '09:00' (Get-CellText $agd 'A11') '解析開始 09:30: 1 時間の先頭は開始時刻を含む 09:00 の区間'
+    Assert-Equal '14:00' (Get-CellText $agd 'A16') '解析開始 09:30: 1 時間の最後は最終時刻を含む区間'
+    Assert-Equal $null (Get-CellText $agd 'A17') '解析開始 09:30: 1 時間は最終時刻を含む区間で終わる'
+    Assert-Equal '09:30' (Get-CellText $agd 'G11') '解析開始 09:30: 30 分の先頭'
+    Assert-Equal '14:00' (Get-CellText $agd 'G20') '解析開始 09:30: 30 分の最後'
+    Assert-Equal '09:30' (Get-CellText $agd 'M11') '解析開始 09:30: 10 分の先頭'
+    Assert-Equal '14:20' (Get-CellText $agd 'M40') '解析開始 09:30: 10 分の最後'
+    Assert-Equal $null (Get-CellText $agd 'M41') '解析開始 09:30: 10 分は最終時刻を含む区間で終わる'
+    Assert-Equal '1' (Get-CellText $agd 'B16') '解析開始 09:30: 14:17 のエラーは 14:00 の区間'
+    Assert-Equal $true (Get-CellText $agd 'A4').Contains('2026/12/03 09:30') '解析開始 09:30: グラフデータの見出しに開始時刻'
+    $atd = $aSheets['タスク負荷データ']
+    Assert-Equal ([datetime]'2026-12-03 09:00').ToOADate() ([double](Get-CellText $atd 'A11')) '解析開始 09:30: タスク負荷データの先頭は開始時刻を含む 09:00 の区間'
+    Assert-Equal ([datetime]'2026-12-03 14:00').ToOADate() ([double](Get-CellText $atd 'A16')) '解析開始 09:30: タスク負荷データの最後'
+    Assert-Equal $null (Get-CellText $atd 'A17') '解析開始 09:30: タスク負荷データはグラフと同じ区間数'
+    Assert-Equal $true (Get-CellText $atd 'A2').Contains('指定した開始時刻 (2026/12/03 09:30) から') '解析開始 09:30: タスク負荷データの説明'
+    Assert-Equal ([datetime]'2026-12-03 09:00').ToOADate() ([double](Get-CellText $aSheets['タスク負荷時間帯'] 'A7')) '解析開始 09:30: タスク負荷時間帯は開始時刻を含む 09:00 の時間帯から'
+    Assert-Equal 'AP エラー 1 件 / タスク負荷 (行・リクエスト) 2 件 / MW アクセス (リクエスト) 2 件' ($aSheets['サマリー'].row | Where-Object { $_.FirstChild.InnerText -eq '対象期間外 (集計から除外)' }).c[1].InnerText '解析開始 09:30: 対象期間外の件数 (前日分)'
+    # 開始時刻をずらすと、その前の記録は全シートで除外される (14:18 開始 → 14:17 のエラーは除外、14:20 のアクセスは残る)
+    [void](& $analyzer -ZipPath $periodZip -OutputPath $report -AnalysisStart '2026-12-03 14:18')
+    $a2 = Read-Report $report
+    Assert-Equal $false $a2['AP_エラー一覧'].InnerText.Contains('e2') '解析開始 14:18: 14:17 のエラーは一覧から除外'
+    Assert-Equal '0' ($a2['サマリー'].row | Where-Object { $_.FirstChild.InnerText -eq '合計' }).c[2].InnerText '解析開始 14:18: サマリーの AP エラー件数'
+    Assert-Equal 'AP エラー 2 件 / タスク負荷 (行・リクエスト) 2 件 / MW アクセス (リクエスト) 2 件' ($a2['サマリー'].row | Where-Object { $_.FirstChild.InnerText -eq '対象期間外 (集計から除外)' }).c[1].InnerText '解析開始 14:18: 対象期間外の件数'
+    Assert-Equal '14:00' (Get-CellText $a2['グラフデータ'] 'A11') '解析開始 14:18: 1 時間の先頭は 14:00'
+    Assert-Equal $null (Get-CellText $a2['グラフデータ'] 'A12') '解析開始 14:18: 1 時間は 1 区間'
+    Assert-Equal '14:10' (Get-CellText $a2['グラフデータ'] 'M11') '解析開始 14:18: 10 分の先頭は 14:10'
+    Assert-Equal '14:20' (Get-CellText $a2['グラフデータ'] 'M12') '解析開始 14:18: 10 分の最後は 14:20'
+    # 終了日より前の日付も指定できる (複数日: 時間軸は MM/dd HH:mm 形式。前日の記録も集計に含む)
+    [void](& $analyzer -ZipPath $periodZip -OutputPath $report -AnalysisStart '2026-12-02 09:00')
+    Test-WorkbookStructure $report
+    $a3 = Read-Report $report
+    Assert-Equal '指定開始 12/02 9:00 ～' (Get-CellText $a3['グラフ'] 'F3') '解析開始 前日 09:00: グラフの表示期間'
+    Assert-Equal '12/02 09:00' (Get-CellText $a3['グラフデータ'] 'A11') '解析開始 前日 09:00: 1 時間の先頭 (複数日は MM/dd HH:mm)'
+    Assert-Equal '12/03 14:00' (Get-CellText $a3['グラフデータ'] 'A40') '解析開始 前日 09:00: 1 時間の最後'
+    Assert-Equal $null (Get-CellText $a3['グラフデータ'] 'A41') '解析開始 前日 09:00: 1 時間は最終時刻を含む区間で終わる'
+    Assert-Equal '1' (Get-CellText $a3['グラフデータ'] 'B11') '解析開始 前日 09:00: 前日 09:41 のエラーも集計'
+    Assert-Equal '1' (Get-CellText $a3['グラフデータ'] 'B40') '解析開始 前日 09:00: 14:17 のエラー'
+    Assert-Equal $true ($a3['AP_エラー一覧'].InnerText.Contains('e1') -and $a3['AP_エラー一覧'].InnerText.Contains('e2')) '解析開始 前日 09:00: 前日のエラーも一覧に出力'
+    Assert-Equal 'なし' ($a3['サマリー'].row | Where-Object { $_.FirstChild.InnerText -eq '対象期間外 (集計から除外)' }).c[1].InnerText '解析開始 前日 09:00: 除外なし'
+    Assert-Equal ([datetime]'2026-12-02 09:00').ToOADate() ([double](Get-CellText $a3['タスク負荷データ'] 'A11')) '解析開始 前日 09:00: タスク負荷データの先頭'
+    Assert-Equal ([datetime]'2026-12-02 09:00').ToOADate() ([double](Get-CellText $a3['タスク負荷時間帯'] 'A7')) '解析開始 前日 09:00: タスク負荷時間帯の先頭'
+    # 既定と同じ時刻 (終了日の 0:00) の指定は「既定」のまま。終了時刻以降は指定できない
+    [void](& $analyzer -ZipPath $periodZip -OutputPath $report -AnalysisStart '2026-12-03 00:00')
+    Assert-Equal $true (((Read-Report $report)['サマリー'].row | Where-Object { $_.FirstChild.InnerText -eq '対象期間' }).c[1].InnerText.Contains('開始時刻 = ログの終了日の 0:00 (既定)')) '解析開始 = 既定と同じ: 既定のまま'
+    Assert-Fails { & $analyzer -ZipPath $periodZip -OutputPath $report -AnalysisStart '2026-12-03 14:21' } '終了時刻'
+    Assert-Fails { & $analyzer -ZipPath $periodZip -OutputPath $report -AnalysisStart '2026-12-03 14:20' } '終了時刻'
+    # 画面のダイアログ (-StartTimeSelector): 既定の開始時刻・終了時刻・ログの最初の時刻を渡し、返された開始時刻を使う
+    $selRec = @{}
+    $selBlock = { param($DefaultStart, $EndTime, $Earliest) $selRec['Default'] = $DefaultStart; $selRec['End'] = $EndTime; $selRec['Earliest'] = $Earliest; return [datetime]'2026-12-03 10:00' }.GetNewClosure()
+    [void](& $analyzer -ZipPath $periodZip -OutputPath $report -StartTimeSelector $selBlock)
+    Assert-Equal ([datetime]'2026-12-03 00:00') $selRec['Default'] 'ダイアログ: 既定の開始時刻は終了日の 0:00'
+    Assert-Equal ([datetime]'2026-12-03 14:20:00') $selRec['End'] 'ダイアログ: 終了時刻はログのタイムスタンプの最大値'
+    Assert-Equal ([datetime]'2026-12-02 09:40:00') $selRec['Earliest'] 'ダイアログ: ログの最初のタイムスタンプ'
+    $selSheets = Read-Report $report
+    Assert-Equal '指定開始 12/03 10:00 ～' (Get-CellText $selSheets['グラフ'] 'F3') 'ダイアログで指定した開始時刻をグラフに反映'
+    Assert-Equal $true (($selSheets['サマリー'].row | Where-Object { $_.FirstChild.InnerText -eq '対象期間' }).c[1].InnerText.Contains('開始時刻 = 指定 (画面で指定。')) 'ダイアログで指定したことをサマリーに出力'
+    $selRec.Clear()
+    $selDefault = { param($DefaultStart, $EndTime, $Earliest) return $DefaultStart }
+    [void](& $analyzer -ZipPath $periodZip -OutputPath $report -StartTimeSelector $selDefault)
+    Assert-Equal '終了日 12/03 0:00 ～' (Get-CellText (Read-Report $report)['グラフ'] 'F3') 'ダイアログで既定のまま (OK): 終了日の 0:00'
+    $selCancel = { param($DefaultStart, $EndTime, $Earliest) return $null }
+    Assert-Fails { & $analyzer -ZipPath $periodZip -OutputPath $report -StartTimeSelector $selCancel } '解析を中止しました'
+    # -AnalysisStart を指定した場合はダイアログを呼び出さない
+    $selRec.Clear()
+    [void](& $analyzer -ZipPath $periodZip -OutputPath $report -AnalysisStart '2026-12-03 11:00' -StartTimeSelector $selBlock)
+    Assert-Equal 0 $selRec.Count '-AnalysisStart 指定時はダイアログを呼び出さない'
+    Assert-Equal '指定開始 12/03 11:00 ～' (Get-CellText (Read-Report $report)['グラフ'] 'F3') '-AnalysisStart が優先'
+
     # dbloader0log-<IP> (ローテートされず前日以前の行が残るログ) の対象期間外のエラー・警告・SQL・検索一致は、どのシートにも出力しない
     $dbZip = Join-Path $caseDir 'dbloader-window.zip'
     New-LogZip $dbZip ([ordered]@{
@@ -744,7 +824,7 @@ continuation NEEDLE
     $db = Read-Report $report
     $dbSum = $db['サマリー']
     $dbWin = ($dbSum.row | Where-Object { $_.FirstChild.InnerText -eq '対象期間' }).c[1].InnerText
-    Assert-Equal $true $dbWin.StartsWith('2026/12/03 00:00:00 ～ 2026/12/03 14:20:00 (ログの終了日の 0:00 ～ 終了時刻') "dbloader: 対象期間 (実際: $dbWin)"
+    Assert-Equal $true $dbWin.StartsWith('2026/12/03 00:00:00 ～ 2026/12/03 14:20:00 (開始時刻 ～ 終了時刻') "dbloader: 対象期間 (実際: $dbWin)"
     Assert-Equal $true $dbWin.Contains('front/logs/api/app.log の 2026/12/03 14:20:00') "dbloader: 終了時刻のファイル (実際: $dbWin)"
     Assert-Equal 'AP エラー 1 件 / AP 警告 1 件 / SQL 1 件 / 検索結果 2 件' ($dbSum.row | Where-Object { $_.FirstChild.InnerText -eq '対象期間外 (集計から除外)' }).c[1].InnerText 'dbloader: 対象期間外として除いた件数'
     Assert-Equal '2026/11/28 10:00:00 ～ 2026/12/03 14:20:00' ($dbSum.row | Where-Object { $_.FirstChild.InnerText -eq 'ログの全期間 (参考)' }).c[1].InnerText 'dbloader: ログの全期間 (参考)'
@@ -1368,6 +1448,13 @@ continuation NEEDLE
             if (-not $script:Ui.TraceXmlPanel.Enabled) { throw 'trace 再選択時に XML 形式パネルが有効化されていません' }
             $reqTrace = Get-RunRequest
             if ($reqTrace.TraceXmlMode -ne 'Raw') { throw "TraceXmlMode 不一致 ($($reqTrace.TraceXmlMode))" }
+            # 対象期間の開始時刻: 既定はログを読み込んだあとのダイアログで確認 (チェックあり)。外すと確認しない
+            if ($reqTrace.AskStartTime -ne $true) { throw '対象期間の開始時刻の確認の既定がチェックありではありません' }
+            if ($script:Ui.AskStart.Text -ne 'ログを読み込んだあとに、対象期間の開始時刻を確認・変更する') { throw "開始時刻の確認チェックの文言が想定外です ($($script:Ui.AskStart.Text))" }
+            if ($script:StartTimeDialog -isnot [scriptblock] -or $script:StartTimeDialog.Ast.ParamBlock.Parameters.Count -ne 3) { throw '開始時刻のダイアログ (-StartTimeSelector に渡すスクリプトブロック) の引数が 3 つ (既定の開始時刻・終了時刻・ログの最初の時刻) ではありません' }
+            $script:Ui.AskStart.Checked = $false
+            if ((Get-RunRequest).AskStartTime -ne $false) { throw '開始時刻の確認のチェックを外しても AskStartTime が false になりません' }
+            $script:Ui.AskStart.Checked = $true
             # 一覧の出力上限: 既定は全件 (0)。候補ごとに推定行数と処理時間の目安を表示する
             if ($reqTrace.MaxTraceXmlRows -ne 0 -or $reqTrace.MaxAccessRows -ne 0) { throw "出力上限の既定が全件 (0) ではありません ($($reqTrace.MaxTraceXmlRows) / $($reqTrace.MaxAccessRows))" }
             $limText = [string]$script:Ui.TraceXmlLimit.SelectedItem
@@ -1581,6 +1668,7 @@ continuation NEEDLE
     Invoke-BothModes $equivZip 'C# と PowerShell の一致 (タスク負荷のみ)' @{ Section = 'task' }
     Invoke-BothModes $equivZip 'C# と PowerShell の一致 (MW アクセス集計のみ)' @{ Section = 'mwaccess' }
     Invoke-BothModes $featZip 'C# と PowerShell の一致 (features.zip)' @{ Section = 'all' }
+    Invoke-BothModes $featZip 'C# と PowerShell の一致 (対象期間の開始時刻を変更)' @{ Section = 'all'; AnalysisStart = [datetime]'2026-12-02 05:00:27' }
     Invoke-BothModes $taskZip 'C# と PowerShell の一致 (task.zip)'
     Invoke-BothModes $zipPath 'C# と PowerShell の一致 (logs.zip)' @{ GcLog = $true; SearchText = 'NEEDLE'; MaxDetailRows = 1 }
     # 正規表現にできない複数の検索語 (大文字・小文字を区別せず、大文字・小文字のある全角文字を含む): C# は一致しない行を先に除き、PowerShell は全行で Write-HitRecord を呼ぶ

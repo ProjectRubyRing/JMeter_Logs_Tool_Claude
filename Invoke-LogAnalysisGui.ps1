@@ -21,6 +21,10 @@
         一覧に出力するのは、tracelog_XML一覧は ErrorFlag が 0 以外、accesslog一覧は CA_ERRORFLG が 0 以外の行だけです
         (出力上限と推定行数は、その行数についての値です)。
         一覧の条件や出力上限にかかわらず、概要シート (ErrorFlag / CA_ERRORFLG の時間帯別件数分布) は正常な行を含む全件で集計します。
+      - 「ログを読み込んだあとに、対象期間の開始時刻を確認・変更する」(既定: チェックあり) をチェックして実行すると、
+        ログを読み込んで終了時刻 (出力対象のログのタイムスタンプの最大値。変更できません) が決まったあとに、開始時刻を確認・変更する
+        ダイアログを表示します (Invoke-LogAnalysis.ps1 の -StartTimeSelector / -AnalysisStart)。既定の開始時刻はログの終了日の 0:00 です。
+        指定した開始時刻から終了時刻までの記録だけを、すべてのシートとグラフで集計します。チェックを外すと、確認せずに既定で解析します。
       - 出力先フォルダーの既定値は、このスクリプトと同じフォルダーの output フォルダーです。
         出力ファイル名は LogReport_<ECSサービス名>_<コンテナ名>_yyyyMMdd_HHmmss.xlsx が自動で付きます。
 
@@ -589,6 +593,18 @@ function New-MainForm {
     $outBrowse.Margin = New-Object System.Windows.Forms.Padding(0, $gap, 0, 0)
     Add-GridRow $leftCol @($outBox, $outBrowse)
     Add-GridRow $leftCol @((New-Label 'ファイル名は LogReport_<ECSサービス名>_<コンテナ名>_<実行日時>.xlsx が自動で付きます。' $fontSmall $ColorMuted $gap $leftWidth)) -Span
+
+    # 対象期間の開始時刻 (既定はログの終了日の 0:00)。終了時刻はログを読み込むまで決まらないため、読み込み後のダイアログで確認・変更する
+    $askStart = New-Object System.Windows.Forms.CheckBox
+    $ui.AskStart = $askStart
+    $askStart.Name = 'AskStartTimeCheck'
+    $askStart.Text = 'ログを読み込んだあとに、対象期間の開始時刻を確認・変更する'
+    $askStart.Font = $fontSmall
+    $askStart.AutoSize = $true
+    $askStart.Checked = $true
+    $askStart.Margin = New-Object System.Windows.Forms.Padding(0, $em, 0, 0)
+    Add-GridRow $leftCol @($askStart) -Span
+    Add-GridRow $leftCol @((New-Label '対象期間は「開始時刻 ～ 終了時刻」です。終了時刻はログのタイムスタンプの最大値 (読み込み後に確定。変更不可)、開始時刻の既定はログの終了日の 0:00 です。チェックを外すと、確認せずに既定で解析します。' $fontSmall $ColorMuted 0 $leftWidth)) -Span
 
     # ===== 右カラム: 4. 出力する Excel ブックの内容 (シート構成の選択) =====
     $rightCol = New-Grid @($rightWidth) 'RightPanel'
@@ -1227,6 +1243,7 @@ function Get-RunRequest {
         TraceSelected = $traceSelected; AccessSelected = $accessSelected
         TraceXmlMode = $traceXmlMode; TraceXmlText = $traceXmlText
         AccessXmlMode = $accessXmlMode; AccessXmlText = $accessXmlText
+        AskStartTime = [bool]$ui.AskStart.Checked
     }
 }
 
@@ -1273,6 +1290,144 @@ function Show-RunNotice {
 
 #region ---------- 解析の実行 ----------
 
+# 対象期間の開始時刻を確認・変更するダイアログ (Invoke-LogAnalysis.ps1 の -StartTimeSelector に渡す)。
+#   ログを読み込んで終了時刻が決まったあとに呼び出される。引数: 既定の開始時刻 (ログの終了日の 0:00)・終了時刻 (変更不可)・
+#   ログの最初のタイムスタンプ ($null あり)。戻り値: 採用する開始時刻 ([datetime])。中止した場合は $null (解析を中止する)
+#   (別のスクリプトから呼ばれるため、この中では画面の部品や関数に依存せず、自分で完結させている)
+$script:StartTimeDialog = {
+    param([datetime]$DefaultStart, [datetime]$EndTime, $Earliest)
+    $fmtFull = 'yyyy/MM/dd HH:mm:ss'
+    $dlg = New-Object System.Windows.Forms.Form
+    $dlg.Name = 'StartTimeDialog'
+    $dlg.Text = '対象期間の開始時刻'
+    $dlg.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::FixedDialog
+    $dlg.MaximizeBox = $false
+    $dlg.MinimizeBox = $false
+    $dlg.StartPosition = [System.Windows.Forms.FormStartPosition]::CenterScreen
+    $dlg.Font = [System.Drawing.SystemFonts]::MessageBoxFont
+    $dlg.AutoScaleMode = [System.Windows.Forms.AutoScaleMode]::Font
+    $dlg.TopMost = $true
+    $em = $dlg.Font.Height
+    $width = $em * 34
+
+    $earliestText = '(時刻を特定できませんでした)'
+    if ($null -ne $Earliest) { $earliestText = ([datetime]$Earliest).ToString($fmtFull) }
+    $info = New-Object System.Windows.Forms.Label
+    $info.Name = 'StartTimeInfo'
+    $info.AutoSize = $true
+    $info.MaximumSize = New-Object System.Drawing.Size($width, 0)
+    $info.Location = New-Object System.Drawing.Point($em, $em)
+    $info.Text = ("ログを読み込みました。解析する期間は「開始時刻 ～ 終了時刻」です。`n`n" +
+        "終了時刻 : {0} (読み込んだ出力対象のログのタイムスタンプの最大値。変更できません)`n" +
+        "ログの最初の時刻 : {1}`n" +
+        "既定の開始時刻 : {2} (ログの終了日の 0:00)`n`n" +
+        "開始時刻を変更すると、すべてのシート・グラフ・件数が、その開始時刻から終了時刻までの記録で集計されます。" +
+        "終了日より前の日付も選べます (複数日の期間になります)。グラフの集計単位の区切りは 0:00 起点で、最初の区間は開始時刻を含む区間です。") -f $EndTime.ToString($fmtFull), $earliestText, $DefaultStart.ToString('yyyy/MM/dd HH:mm')
+    $dlg.Controls.Add($info)
+
+    $infoHeight = $info.GetPreferredSize((New-Object System.Drawing.Size($width, 0))).Height
+    $top = $em * 2 + $infoHeight
+    $cap = New-Object System.Windows.Forms.Label
+    $cap.Text = '開始時刻:'
+    $cap.AutoSize = $true
+    $cap.Location = New-Object System.Drawing.Point($em, ($top + 3))
+    $dlg.Controls.Add($cap)
+    $datePick = New-Object System.Windows.Forms.DateTimePicker
+    $datePick.Name = 'StartDatePicker'
+    $datePick.Format = [System.Windows.Forms.DateTimePickerFormat]::Short
+    $datePick.Width = $em * 9
+    $datePick.Location = New-Object System.Drawing.Point(($em * 6), $top)
+    $maxDate = $EndTime.Date
+    $minDate = $DefaultStart.Date
+    if ($null -ne $Earliest -and ([datetime]$Earliest).Date -lt $minDate) { $minDate = ([datetime]$Earliest).Date }
+    if ($minDate -lt [datetime]'1753-01-01') { $minDate = [datetime]'1753-01-01' }
+    $datePick.MinDate = $minDate
+    $datePick.MaxDate = $maxDate
+    $datePick.Value = $DefaultStart.Date
+    $dlg.Controls.Add($datePick)
+    $timePick = New-Object System.Windows.Forms.DateTimePicker
+    $timePick.Name = 'StartTimePicker'
+    $timePick.Format = [System.Windows.Forms.DateTimePickerFormat]::Custom
+    $timePick.CustomFormat = 'HH:mm'
+    $timePick.ShowUpDown = $true
+    $timePick.Width = $em * 5
+    $timePick.Location = New-Object System.Drawing.Point(($em * 16), $top)
+    $timePick.Value = [datetime]'2000-01-01 00:00'
+    $dlg.Controls.Add($timePick)
+    $reset = New-Object System.Windows.Forms.Button
+    $reset.Name = 'StartTimeResetButton'
+    $reset.Text = '既定 (終了日の 0:00) に戻す'
+    $reset.AutoSize = $true
+    $reset.Location = New-Object System.Drawing.Point(($em * 22), ($top - 2))
+    $dlg.Controls.Add($reset)
+
+    $result = New-Object System.Windows.Forms.Label
+    $result.Name = 'StartTimeResult'
+    $result.AutoSize = $true
+    $result.MaximumSize = New-Object System.Drawing.Size($width, 0)
+    $result.Location = New-Object System.Drawing.Point($em, ($top + $em * 2 + 4))
+    $dlg.Controls.Add($result)
+
+    $ok = New-Object System.Windows.Forms.Button
+    $ok.Name = 'StartTimeOkButton'
+    $ok.Text = 'この開始時刻で解析する'
+    $ok.AutoSize = $true
+    $ok.Location = New-Object System.Drawing.Point(($em * 9), ($top + $em * 5))
+    $cancel = New-Object System.Windows.Forms.Button
+    $cancel.Name = 'StartTimeCancelButton'
+    $cancel.Text = '解析を中止'
+    $cancel.AutoSize = $true
+    $cancel.Location = New-Object System.Drawing.Point(($em * 22), ($top + $em * 5))
+    $cancel.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
+    $dlg.Controls.Add($ok)
+    $dlg.Controls.Add($cancel)
+    $dlg.CancelButton = $cancel
+    $dlg.AcceptButton = $ok
+    $dlg.ClientSize = New-Object System.Drawing.Size(($width + $em * 2), ($top + $em * 8))
+
+    # 選んだ開始時刻 (分単位) を求める
+    $getStart = {
+        $d = $datePick.Value.Date
+        $t = $timePick.Value
+        return $d.AddHours($t.Hour).AddMinutes($t.Minute)
+    }.GetNewClosure()
+    $refresh = {
+        $s = & $getStart
+        if ($s -ge $EndTime) {
+            $result.ForeColor = [System.Drawing.Color]::Firebrick
+            $result.Text = ('開始時刻は終了時刻 ({0}) より前にしてください。' -f $EndTime.ToString($fmtFull))
+        }
+        else {
+            $result.ForeColor = [System.Drawing.SystemColors]::ControlText
+            $note = ''
+            if ($s -ne $DefaultStart) { $note = ' (既定から変更)' }
+            $result.Text = ('対象期間: {0} ～ {1}{2}' -f $s.ToString('yyyy/MM/dd HH:mm'), $EndTime.ToString($fmtFull), $note)
+        }
+    }.GetNewClosure()
+    $datePick.Add_ValueChanged($refresh)
+    $timePick.Add_ValueChanged($refresh)
+    $reset.Add_Click({
+            $datePick.Value = $DefaultStart.Date
+            $timePick.Value = [datetime]'2000-01-01 00:00'
+            & $refresh
+        }.GetNewClosure())
+    $ok.Add_Click({
+            $s = & $getStart
+            if ($s -ge $EndTime) {
+                [void][System.Windows.Forms.MessageBox]::Show($dlg, ('開始時刻は終了時刻 ({0}) より前にしてください。' -f $EndTime.ToString($fmtFull)), '対象期間の開始時刻', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Warning)
+                return
+            }
+            $dlg.DialogResult = [System.Windows.Forms.DialogResult]::OK
+        }.GetNewClosure())
+    & $refresh
+    $answer = $null
+    try {
+        if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { $answer = & $getStart }
+    }
+    finally { $dlg.Dispose() }
+    return $answer
+}
+
 function Invoke-AnalysisRun {
     # Invoke-LogAnalysis.ps1 を実行する (進行状況はコンソール画面に表示される)
     param($Request)
@@ -1287,6 +1442,8 @@ function Invoke-AnalysisRun {
     if ($Request.TraceSelected) { Write-Host ('  tracelog XML     : {0} ／ 出力上限 {1}' -f $Request.TraceXmlText, $Request.TraceLimitText) }
     if ($Request.AccessSelected) { Write-Host ('  accesslog XML    : {0} ／ 出力上限 {1}' -f $Request.AccessXmlText, $Request.AccessLimitText) }
     Write-Host ('  出力先フォルダー : {0}' -f $Request.OutputDir)
+    if ($Request.AskStartTime) { Write-Host '  対象期間の開始   : ログを読み込んだあとに確認します (既定はログの終了日の 0:00)' }
+    else { Write-Host '  対象期間の開始   : ログの終了日の 0:00 (既定)' }
     Write-Host $line -ForegroundColor DarkCyan
     Set-ConsoleTitle ('{0} - 解析中: {1}' -f $AppTitle, [System.IO.Path]::GetFileName($Request.ZipPath))
 
@@ -1298,6 +1455,7 @@ function Invoke-AnalysisRun {
         OutputPath = $Request.OutputDir
         PassThru   = $true
     }
+    if ($Request.AskStartTime) { $params['StartTimeSelector'] = $script:StartTimeDialog }
     if ($Request.TraceSelected) { $params['TraceXmlMode'] = $Request.TraceXmlMode; $params['MaxTraceXmlRows'] = [int]$Request.MaxTraceXmlRows }
     if ($Request.AccessSelected) { $params['AccessXmlMode'] = $Request.AccessXmlMode; $params['MaxAccessRows'] = [int]$Request.MaxAccessRows }
     $result = [pscustomobject]@{ Success = $false; Report = $null; Elapsed = [TimeSpan]::Zero; WarningCount = 0; Message = '' }

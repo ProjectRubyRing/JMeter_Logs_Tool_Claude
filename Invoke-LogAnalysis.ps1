@@ -117,10 +117,25 @@
 
 .PARAMETER PeriodDays
     (互換のため受け付けますが、使用しません。) グラフ・グラフデータ・タスク負荷グラフ・タスク負荷データの時間軸は、
-    ログの終了日 (最終時刻の日付) の 0:00 から、ログの最終時刻を含む区間までに固定です。
-    すべての分析・一覧シートとサマリーの件数も、同じ対象期間 (ログの終了日の 0:00 ～ 終了時刻) の記録だけを集計します。
+    対象期間の開始時刻 (既定はログの終了日 (最終時刻の日付) の 0:00。-AnalysisStart / 画面で変更可) から、
+    ログの最終時刻を含む区間までに固定です。
+    すべての分析・一覧シートとサマリーの件数も、同じ対象期間 (開始時刻 ～ 終了時刻) の記録だけを集計します。
     終了時刻 = 読み込んだ出力対象のログ (検索のみのファイルは除く) のタイムスタンプの最大値。期間外として除いた件数は
     サマリーの解析条件「対象期間外 (集計から除外)」と、対象ファイルシートの「対象期間外 (除外件数)」に出力します。
+
+.PARAMETER AnalysisStart
+    対象期間の開始時刻 (例: '2026-12-03 09:00')。省略時は、ログの終了日 (終了時刻の日付) の 0:00 です。
+    終了時刻 (読み込んだ出力対象のログのタイムスタンプの最大値) は変更できません。開始時刻は分単位に切り捨てます。
+    終了日より前の日付も指定できます (複数日にわたる期間になり、グラフの時間軸は MM/dd HH:mm 形式になります)。
+    終了時刻以降の時刻を指定した場合はエラーにします。すべての分析・一覧シート・サマリーの件数と、各種グラフの時間軸が、
+    この開始時刻に従います。グラフの集計単位の区切りは 0:00 を起点とし、最初の区間は開始時刻を含む区間
+    (開始時刻より前の記録は期間外のため集計しません) から始めます。サマリーの解析条件に、指定した開始時刻と既定値を出力します。
+    画面 (Invoke-LogAnalysisGui.ps1) から実行した場合は、ログを読み込んだあとに表示するダイアログで指定できます。
+
+.PARAMETER StartTimeSelector
+    (画面用) ログを読み込んで終了時刻が決まったあとに呼び出すスクリプトブロック。引数は 既定の開始時刻・終了時刻・
+    ログの最初のタイムスタンプ (ない場合は $null) の 3 つで、採用する開始時刻 ([datetime]) を返します
+    ($null を返した場合は解析を中止します)。-AnalysisStart を指定した場合は呼び出しません。
 
 .PARAMETER MaxDetailRows
     エラー一覧／警告一覧の各シートに出力する最大行数 (既定値 50000)。
@@ -185,7 +200,7 @@
 .PARAMETER TaskBucketMinutes
     タスク負荷グラフ・タスク負荷データシートの時系列の集計単位 (分)。0 (既定値) の場合は、グラフの初期表示の
     集計単位 (既定 1 時間。-BucketHours / -BucketMinutes で変更) と同じです。10 / 30 / 60 分を想定しています (1～1440 を指定可能)。
-    時系列の期間はグラフと同じで、ログの終了日の 0:00 から、ログの最終時刻を含む区間までです。
+    時系列の期間はグラフと同じで、対象期間の開始時刻 (既定はログの終了日の 0:00) から、ログの最終時刻を含む区間までです。
     ピーク 1 分・ピーク 1 時間の集計と、タスク負荷時間帯シート (1 時間ごと) には影響しません。
 
 .PARAMETER LogEncoding
@@ -265,6 +280,10 @@ param(
 
     [ValidateSet('0', '1', '3', '7', '14')]
     [int]$PeriodDays = 0,
+
+    [datetime]$AnalysisStart,
+
+    [scriptblock]$StartTimeSelector,
 
     [ValidateRange(1, 1000000)]
     [int]$MaxDetailRows = 50000,
@@ -3076,7 +3095,7 @@ function Write-TaskLoadRecord {
 }
 
 function Add-WinOut {
-    # 対象期間 (ログの終了日の 0:00 ～ 終了時刻) の外として集計から除いた件数を数える (種類ごと・ファイルごと)
+    # 対象期間 (開始時刻 ～ 終了時刻) の外として集計から除いた件数を数える (種類ごと・ファイルごと)
     param($File, [string]$Key, [long]$Count)
     $script:WinOut[$Key] = [long]$script:WinOut[$Key] + $Count
     $File.WinOut += $Count
@@ -5486,7 +5505,7 @@ function Get-GcFindings {
                 $sit = ('対象期間の測定なし (評価不可)。対象期間外として除外された GC が {0:N0} 件' -f $Jvm.OutWinGc)
                 if ($Jvm.OutWinSp -gt 0) { $sit += ('、安全点停止が {0:N0} 件' -f $Jvm.OutWinSp) }
                 $sit += 'ありますが、対象期間内に GC・安全点の測定記録がありません。'
-                $reason = 'ログに含まれる GC の記録がすべて対象期間 (終了日の 0:00 ～ 終了時刻) の外です。'
+                $reason = 'ログに含まれる GC の記録がすべて対象期間 (開始時刻 ～ 終了時刻) の外です。'
             }
             elseif ($st.NoTime -gt 0) {
                 $sit = ('対象期間の測定なし (評価不可)。時刻・稼働時間のない GC の行が {0:N0} 件ありますが、時刻を特定できる測定記録がありません。' -f $st.NoTime)
@@ -8282,7 +8301,7 @@ function Write-TaskChartSheet {
     $cs = "'" + $script:TaskSheetChart + "'"
     $unitText = $script:taskUnitText
     Write-XlsxRow $sheet 1 @('タスク負荷グラフ (タスクごとのリクエスト数と、1 タスクに集中した場合の負荷)') @($script:S_TITLE) 27
-    Write-XlsxRow $sheet 2 @(('{0} ／ 時系列は {1}ごとに集計 (ログの終了日の 0:00 から。グラフシートと同じ時間帯) ／ 元データは「{2}」シート、1 時間ごとの表は「{3}」シート' -f $script:scopeNote, $unitText, $script:TaskSheetData, $script:TaskSheetHourly)) @($script:S_NOTE)
+    Write-XlsxRow $sheet 2 @(('{0} ／ 時系列は {1}ごとに集計 ({4} から。グラフシートと同じ時間帯) ／ 元データは「{2}」シート、1 時間ごとの表は「{3}」シート' -f $script:scopeNote, $unitText, $script:TaskSheetData, $script:TaskSheetHourly, $script:WinStartPhrase)) @($script:S_NOTE)
     Write-XlsxRow $sheet 3 @('1 タスクに集中した場合 = 同時刻の全タスクの合計 (すべてのリクエストが 1 つのタスクに届いた場合の負荷) ／ 均等に分散した場合 = 各時刻の全タスクの合計を、その時刻に稼働していたタスクで均等に分けた件数 (タスクの入れ替わりと時間帯による増減を考慮) ／ access_log と tracelog で対応付けたタスクは同じ色') @($script:S_NOTE)
 
     # ----- 全サービスの比較 -----
@@ -8448,7 +8467,15 @@ function Write-TaskHourlySheet {
     foreach ($pl in $plans) {
         $g = $pl.G
         $nS = $pl.NS
-        $bk = Get-TaskBuckets $g $unit $pl.Shown $pl.Others 0 (([datetime]::new($g.WinFirst)).Date.Ticks) $g.WinLast
+        $hfirst = ([datetime]::new($g.WinFirst)).Date.Ticks
+        if ($script:WinOn) {
+            # 対象期間の開始時刻を含む時間帯 (1 時間または 1 日) の先頭から出力する (既定の 0:00 開始は従来と同じ)
+            $hsD = ([datetime]::new($script:WinStart)).Date.Ticks
+            $hsOff = $script:WinStart - $hsD
+            $hsFloor = $hsD + ($hsOff - ($hsOff % $unit))
+            if ($hsFloor -gt $hfirst) { $hfirst = $hsFloor }
+        }
+        $bk = Get-TaskBuckets $g $unit $pl.Shown $pl.Others 0 $hfirst $g.WinLast
         Write-TaskSection $sheet $r ('■ {0}  ({1}ごと)' -f $g.Label, $script:taskHourText) $nCols
         $hv = New-Object object[] $nCols
         $hs = New-Object int[] $nCols
@@ -8845,7 +8872,7 @@ function Write-TaskDataSheet {
     $sheet = Open-XlsxSheet -Zip $Xlsx -Name $script:TaskSheetData -ColWidths $widths
     $sheet.Def.TitleRow = 0
     Write-XlsxRow $sheet 1 @('タスク負荷データ (タスク負荷グラフの元データ)') @($script:S_TITLE) 27
-    Write-XlsxRow $sheet 2 @(('{0} ／ 時系列は {1}ごとに集計 (ログの終了日の 0:00 から、ログの最終時刻を含む区間まで。グラフシートと同じ時間帯。すべてのシートが同じ対象期間)' -f $script:scopeNote, $script:taskUnitText)) @($script:S_NOTE)
+    Write-XlsxRow $sheet 2 @(('{0} ／ 時系列は {1}ごとに集計 ({2} から、ログの最終時刻を含む区間まで。グラフシートと同じ時間帯。すべてのシートが同じ対象期間)' -f $script:scopeNote, $script:taskUnitText, $script:WinStartPhrase)) @($script:S_NOTE)
     Write-XlsxRow $sheet 3 @(('※「{0}」シートのグラフがこの表を行・列の位置で参照しています。行・列の挿入・削除・並べ替えはしないでください (絞り込みは可能)。' -f $script:TaskSheetChart)) @($script:S_NOTE)
     Write-TaskSection $sheet 4 '■ 全サービスの比較 (ピーク 1 分・タスクごとの割合)' 7
     $hdr = $script:S_HEADER
@@ -12326,9 +12353,49 @@ $winEndFile = $null
 foreach ($f in $files) {
     if ($f.Analyze -and $f.NeedRead -and $f.SpanLast -gt $script:WinEnd) { $script:WinEnd = $f.SpanLast; $winEndFile = $f }
 }
+# 対象期間の開始時刻: 既定は終了日の 0:00。-AnalysisStart、または画面のダイアログ (-StartTimeSelector) で変更できる (終了時刻は変更できない)
+$script:WinStartCustom = $false
+$script:WinStartPhrase = 'ログの終了日の 0:00'
+$winStartText = ''
+$winDefaultStart = [long]0
+$winEarliest = [long]0
+foreach ($f in $files) {
+    if ($f.Analyze -and $f.NeedRead -and $f.SpanFirst -gt 0 -and ($winEarliest -eq 0 -or $f.SpanFirst -lt $winEarliest)) { $winEarliest = $f.SpanFirst }
+}
 if ($script:WinEnd -gt 0) {
     $script:WinOn = $true
-    $script:WinStart = ([datetime]::new($script:WinEnd)).Date.Ticks
+    $winDefaultStart = ([datetime]::new($script:WinEnd)).Date.Ticks
+    $script:WinStart = $winDefaultStart
+    $winChosen = $null
+    $winStartSource = ''
+    if ($PSBoundParameters.ContainsKey('AnalysisStart')) {
+        $winChosen = $AnalysisStart
+        $winStartSource = 'パラメーター -AnalysisStart'
+    }
+    elseif ($null -ne $StartTimeSelector) {
+        $winEarliestDt = $null
+        if ($winEarliest -gt 0) { $winEarliestDt = [datetime]::new($winEarliest) }
+        $winAnswer = @(& $StartTimeSelector ([datetime]::new($winDefaultStart)) ([datetime]::new($script:WinEnd)) $winEarliestDt) | Where-Object { $null -ne $_ } | Select-Object -Last 1
+        if ($null -eq $winAnswer) { throw '解析を中止しました (対象期間の開始時刻の確認で中止されました)。' }
+        $winChosen = [datetime]$winAnswer
+        $winStartSource = '画面で指定'
+    }
+    if ($null -ne $winChosen) {
+        $winChosenTicks = $winChosen.Ticks - ($winChosen.Ticks % $MinuteTicks)     # 開始時刻は分単位に切り捨てる
+        if ($winChosenTicks -ge $script:WinEnd) {
+            throw ('対象期間の開始時刻 ({0}) は、終了時刻 ({1}) より前の時刻を指定してください。終了時刻は読み込んだ出力対象のログのタイムスタンプの最大値で、変更できません。' -f ([datetime]::new($winChosenTicks)).ToString('yyyy/MM/dd HH:mm'), ([datetime]::new($script:WinEnd)).ToString('yyyy/MM/dd HH:mm:ss'))
+        }
+        if ($winChosenTicks -ne $winDefaultStart) {
+            $script:WinStartCustom = $true
+            $script:WinStart = $winChosenTicks
+            $script:WinStartPhrase = ('指定した開始時刻 ({0})' -f ([datetime]::new($winChosenTicks)).ToString('yyyy/MM/dd HH:mm'))
+            $winStartText = ('開始時刻 = 指定 ({0}。既定のログの終了日の 0:00 = {1} から変更)' -f $winStartSource, ([datetime]::new($winDefaultStart)).ToString('yyyy/MM/dd HH:mm'))
+        }
+    }
+    if (-not $script:WinStartCustom) { $winStartText = '開始時刻 = ログの終了日の 0:00 (既定)' }
+}
+elseif ($PSBoundParameters.ContainsKey('AnalysisStart')) {
+    Write-Warning '-AnalysisStart は使用しません。時刻を特定できるログがないため、期間で絞り込んでいません。'
 }
 
 Write-Host '[3/4] 解析結果を集計しています'
@@ -12388,13 +12455,13 @@ $logPeriodText = '不明 (時刻を特定できるログなし)'
 if ($hasLogPeriod) {
     $logPeriodText = '{0} ～ {1}' -f $periodFirst.ToString('yyyy/MM/dd HH:mm:ss'), $periodLast.ToString('yyyy/MM/dd HH:mm:ss')
 }
-# 対象期間 (ログの終了日の 0:00 ～ 終了時刻)。ファイル全体の期間は「ログの全期間 (参考)」として残す
+# 対象期間 (開始時刻 ～ 終了時刻。開始時刻の既定はログの終了日の 0:00)。ファイル全体の期間は「ログの全期間 (参考)」として残す
 $logFullText = $logPeriodText
 $winRangeText = '全期間 (時刻を特定できるログがないため、期間で絞り込んでいません)'
 $winEndText = '-'
 if ($script:WinOn) {
     $winRangeText = '{0} ～ {1}' -f ([datetime]::new($script:WinStart)).ToString('yyyy/MM/dd HH:mm:ss'), ([datetime]::new($script:WinEnd)).ToString('yyyy/MM/dd HH:mm:ss')
-    $winEndText = ('終了時刻 = 読み込んだ出力対象のログのタイムスタンプの最大値 ({0} の {1})' -f $winEndFile.ZipPath, ([datetime]::new($script:WinEnd)).ToString('yyyy/MM/dd HH:mm:ss'))
+    $winEndText = ('{0} ／ 終了時刻 = 読み込んだ出力対象のログのタイムスタンプの最大値 ({1} の {2})' -f $winStartText, $winEndFile.ZipPath, ([datetime]::new($script:WinEnd)).ToString('yyyy/MM/dd HH:mm:ss'))
     if ($hasLogPeriod) {
         if ($periodFirst.Ticks -lt $script:WinStart) { $periodFirst = [datetime]::new($script:WinStart) }
         if ($periodLast.Ticks -gt $script:WinEnd) { $periodLast = [datetime]::new($script:WinEnd) }
@@ -12429,6 +12496,9 @@ $firstDayText = '不明'
 if ($hasLogPeriod) { $lastDayText = $periodLast.ToString('yyyy/MM/dd'); $firstDayText = $periodFirst.ToString('yyyy/MM/dd') }
 # 表示期間の決め方 (グラフ・グラフデータ・タスク負荷グラフ・タスク負荷データ・サマリーの注記で共通)
 $periodRuleText = ('時間軸は、ログの終了日 ({0}) の 0:00 から、ログの最終時刻を含む区間までです (すべての分析・一覧シートも同じ対象期間で集計しています)' -f $lastDayText)
+if ($script:WinStartCustom) {
+    $periodRuleText = ('時間軸は、{0} から、ログの最終時刻を含む区間までです (すべての分析・一覧シートも同じ対象期間で集計しています。区間の区切りは 0:00 起点で、最初の区間は開始時刻を含む区間 (開始時刻より前の記録は集計しません))' -f $script:WinStartPhrase)
+}
 
 # グラフ (時間帯別の推移) の集計単位
 #   1 時間 / 30 分 / 10 分 (-BucketMinutes などで標準以外の単位を指定した場合はその単位も) ごとに集計して「グラフデータ」シートに表を出力し、
@@ -12438,9 +12508,14 @@ $periodRuleText = ('時間軸は、ログの終了日 ({0}) の 0:00 から、�
 #     (対象期間の外の記録は集計の時点で除いているため、$graphOutside は通常 0。残った場合はグラフシートに注記する)
 $firstMinute = $periodFirst.Ticks - ($periodFirst.Ticks % $MinuteTicks)
 $lastMinute = $periodLast.Ticks - ($periodLast.Ticks % $MinuteTicks)
-$graphDayFirst = $periodLast.Date.Ticks
-$spanMinutes = [long](($lastMinute - $graphDayFirst) / $MinuteTicks) + 1
-$sameDay = $true
+#   開始時刻 ($graphStart) は対象期間の開始時刻 (既定は終了日の 0:00)。区間の区切りの起点 ($graphDayFirst) は開始時刻の日付の 0:00 で、
+#   集計単位ごとに、開始時刻を含む区間の先頭 (起点から単位ごとに切り下げた時刻) から表示する
+$graphStart = $periodLast.Date.Ticks
+if ($script:WinOn) { $graphStart = $script:WinStart - ($script:WinStart % $MinuteTicks) }
+$graphDayFirst = ([datetime]::new($graphStart)).Date.Ticks
+if ($lastMinute -lt $graphStart) { $lastMinute = $graphStart }
+$spanMinutes = [long](($lastMinute - $graphStart) / $MinuteTicks) + 1
+$sameDay = ($graphDayFirst -eq $periodLast.Date.Ticks)
 $graphOutside = 0
 
 function Get-UnitText {
@@ -12452,10 +12527,11 @@ function Get-UnitText {
 }
 
 function New-GraphUnit {
-    # 集計単位 (分) の区間の定義。区間はログの終了日の 0:00 から単位ごとに区切る
+    # 集計単位 (分) の区間の定義。区間は開始時刻の日付の 0:00 から単位ごとに区切り、開始時刻を含む区間から始める
     param([int]$Minutes)
     $ticks = [long]$Minutes * $script:MinuteTicks
-    $first = $script:graphDayFirst
+    $off = $script:graphStart - $script:graphDayFirst
+    $first = $script:graphDayFirst + ($off - ($off % $ticks))
     $buckets = [long][Math]::Floor(($script:lastMinute - $first) / [double]$ticks) + 1
     $text = Get-UnitText $Minutes
     if ($Minutes -ge 1440) { $fmt = 'yyyy/MM/dd' }
@@ -12541,10 +12617,12 @@ foreach ($u in $graphUnits) {
 }
 
 # グラフの表示期間: 終了日 (ログの最終時刻の日付の 0:00 ～ 最終時刻を含む区間) の 1 つだけ (切り替えなし)
-#   開始を終了日の 0:00 に固定したため、以前の すべて / 直近 N 日間 は廃止した (-PeriodDays は互換のため受け付けるが無視する)
+#   開始を対象期間の開始時刻 (既定は終了日の 0:00) に固定したため、以前の すべて / 直近 N 日間 は廃止した (-PeriodDays は互換のため受け付けるが無視する)
 #   Start: 期間の開始時刻 (Ticks) / Counts: [区分|コンテナ|サービス] = 期間内の件数
-if ($PeriodDays -gt 1) { Write-Warning ('-PeriodDays {0} は使用しません。グラフの表示期間は、ログの終了日の 0:00 から最終時刻までに固定です。' -f $PeriodDays) }
-$graphPeriods.Add([pscustomobject]@{ Days = 1; Text = '終了日'; Start = [long]$graphDayFirst; Counts = @{} })
+if ($PeriodDays -gt 1) { Write-Warning ('-PeriodDays {0} は使用しません。グラフの表示期間は、対象期間の開始時刻 (既定: ログの終了日の 0:00) から最終時刻までに固定です。' -f $PeriodDays) }
+$graphPeriodText = '終了日'
+if ($script:WinStartCustom) { $graphPeriodText = '指定開始' }
+$graphPeriods.Add([pscustomobject]@{ Days = 1; Text = $graphPeriodText; Start = [long]$graphStart; Counts = @{} })
 foreach ($pair in $script:SeriesMap.GetEnumerator()) {
     foreach ($gp in $graphPeriods) {
         $n = 0
@@ -12668,6 +12746,13 @@ if ($taskGroups.Length -gt 0) {
     $taskDispLast = $periodLast.Ticks
     foreach ($g in $taskGroups) { if ($g.WinLast -gt $taskDispLast) { $taskDispLast = $g.WinLast } }
     $taskDispFirst = ([datetime]::new($taskDispLast)).Date.Ticks
+    if ($script:WinOn -and $script:WinStart -le $taskDispLast) {
+        # 対象期間の開始時刻を含む区間の先頭 (0:00 起点で単位ごとに切り下げ)。既定 (終了日の 0:00) は従来と同じ
+        $tdOrigin = ([datetime]::new($script:WinStart)).Date.Ticks
+        $tdOff = $script:WinStart - $tdOrigin
+        $tdUnit = [long]$taskUnit * $MinuteTicks
+        $taskDispFirst = $tdOrigin + ($tdOff - ($tdOff % $tdUnit))
+    }
     foreach ($g in $taskGroups) { $g.DispFirst = $taskDispFirst; $g.DispLast = $taskDispLast }
     $taskSpanMin = [long](($taskDispLast - $taskDispFirst) / $MinuteTicks) + 1
     if ([Math]::Ceiling($taskSpanMin / [double]$taskUnit) -gt 5000) {
@@ -12719,7 +12804,7 @@ $traceXmlCondText = ('ファイル名に {0} を含むアプリケーション�
 $accessCondText = ('ファイル名に {0} を含むアプリケーションログ ({1:N0} ファイル) ／ 出力形式: {2} ／ {3:N0} 行のうち CA_ERRORFLG が 0 以外 (異常) の {5:N0} 件のみ一覧に出力 (XML の項目 {4:N0} 列)' -f $AccessFileWord, $accessFiles.Length, $accessXmlModeText, $script:AccessTotal, $script:AccessColNames.Count, $script:AccessFlagErr)
 $traceCondText = ('ファイル名に {0} を含むログ ({1:N0} ファイル) のうち、{2} を含み、かつ {3} のいずれかを含む行' -f $TraceFileWord, $traceFiles.Length, $TraceRequired, ($TraceKeywords -join ' / '))
 $mwAccessCondText = ('mid/<ECSタスクID>/access_log* ({0:N0} ファイル) ／ 合計 {1:N0} 件 (JMeter {2:N0} / ヘルスチェック {3:N0} / 通常リクエスト {4:N0}) ／ IP別・時間帯別・ステータス別・詳細集計で出力' -f $mwAccessFiles.Length, $script:MwAccessTotal, $script:MwAccessCatTotals[0], $script:MwAccessCatTotals[1], $script:MwAccessCatTotals[2])
-$taskCondText = ('tracelog {0:N0} ファイル (ファイル名の IP アドレスをタスクとし、{1} と {2} を含む行を 1 リクエストとして数える。ない場合は {3}) ／ access_log {4:N0} ファイル (mid/<ECSタスクID>/ 配下のファイル名が {5} で始まるログの 1 行を 1 リクエストとして数える。{6} を含む行と、パスが {7} の行 (JMeter の User-Agent の行を除く) は、リクエスト数・4xx・5xx から除く) ／ 時系列グラフの集計単位: {8} (-TaskBucketMinutes。省略時はグラフの初期表示の単位)・期間: ログの終了日の 0:00 ～ ログの最終時刻 (グラフと同じ)' -f $taskTraceFiles.Length, $TraceRequired, $TraceKeywords[0], (($TraceKeywords | Select-Object -Skip 1) -join ' / '), $taskAccessFiles.Length, $TaskAccessPrefix, $TaskHealthWord, $MwAccessHealthPath, $taskUnitText)
+$taskCondText = ('tracelog {0:N0} ファイル (ファイル名の IP アドレスをタスクとし、{1} と {2} を含む行を 1 リクエストとして数える。ない場合は {3}) ／ access_log {4:N0} ファイル (mid/<ECSタスクID>/ 配下のファイル名が {5} で始まるログの 1 行を 1 リクエストとして数える。{6} を含む行と、パスが {7} の行 (JMeter の User-Agent の行を除く) は、リクエスト数・4xx・5xx から除く) ／ 時系列グラフの集計単位: {8} (-TaskBucketMinutes。省略時はグラフの初期表示の単位)・期間: ' + $script:WinStartPhrase + ' ～ ログの最終時刻 (グラフと同じ)' -f $taskTraceFiles.Length, $TraceRequired, $TraceKeywords[0], (($TraceKeywords | Select-Object -Skip 1) -join ' / '), $taskAccessFiles.Length, $TaskAccessPrefix, $TaskHealthWord, $MwAccessHealthPath, $taskUnitText)
 $script:TaskDrawing = $null
 
 function Get-NoteHeight {
@@ -12957,7 +13042,7 @@ function Get-LogReportNotes {
     $timed = 0
     foreach ($f in $files) { if ($f.NeedRead -and $null -ne $f.First) { $timed++ } }
     $untimedRead = $readFileCount - $timed
-    $periodNote = ('対象期間は {0} (ログの終了日の 0:00 ～ 終了時刻) です。{1}。すべてのシートの件数はこの期間の記録だけを集計しています (時刻不明の記録は残しています)。対象期間外として除いた件数: {2}。ログの全期間 (参考) は {3}、時刻を特定できたファイルは {4:N0} / {5:N0} です。' -f $winRangeText, $winEndText, $winOutText, $logFullText, $timed, $readFileCount)
+    $periodNote = ('対象期間は {0} (開始時刻 ～ 終了時刻) です。{1}。すべてのシートの件数はこの期間の記録だけを集計しています (時刻不明の記録は残しています)。対象期間外として除いた件数: {2}。ログの全期間 (参考) は {3}、時刻を特定できたファイルは {4:N0} / {5:N0} です。' -f $winRangeText, $winEndText, $winOutText, $logFullText, $timed, $readFileCount)
     if ($untimedRead -gt 0) { $periodNote += (' 読み込んだうち時刻のない {0:N0} ファイルはログ期間に含まれません。' -f $untimedRead) }
     if ($skipFileCount -gt 0) { $periodNote += (' このほか、選択したカテゴリの対象外のため読み込みを省略した {0:N0} ファイル (処理区分「スキップ」) があり、未読のため時刻判定の対象外です。' -f $skipFileCount) }
     $periodNote += ' 時刻のないエラー行に補った日付は、件数には残し、ログ期間からは除いています。'
@@ -13101,7 +13186,7 @@ function Write-LogWorkbook {
     if ($graphSwitchable) { $graphUnitNote = ('{0} (「グラフ」シートのプルダウンで {1} に切り替えられます)' -f $bucketText, ($unitTexts -join ' / ')) }
     elseif ($droppedUnits.Count -gt 0) { $graphUnitNote = ('{0} (ログ期間が長いため、この単位のみで集計しています)' -f $bucketText) }
     $graphPeriodNote = ('{0} ({1})' -f $periodTexts[$periodInit], $periodRuleText)
-    if ($graphOutside -gt 0) { $graphPeriodNote += (' ／ 終了日より前のエラー・警告 {0:N0} 件はグラフの対象外' -f $graphOutside) }
+    if ($graphOutside -gt 0) { $graphPeriodNote += (' ／ 表示の開始時刻より前のエラー・警告 {0:N0} 件はグラフの対象外' -f $graphOutside) }
     $sqlCondLine = '出力しない (SQL クエリは未選択のため解析していません)'
     if ($script:optSql) { $sqlCondLine = ('SQL 文のあとにカンマ区切りで出力されている実値を ? に埋め込み、そのまま実行できる SQL 文として SQL一覧シートに出力 (置換済 {0:N0} 件 / 未置換 {1:N0} 件)' -f $script:SqlBindCounts[1], $script:SqlBindCounts[2]) }
     $traceCondLine = '出力しない (tracelog 抽出・XML は未選択のため解析していません)'
@@ -13118,7 +13203,7 @@ function Write-LogWorkbook {
         @('対象コンテナ', $scopeContainerText),
         @('対象 ECS サービス', $scopeServiceText),
         @('出力カテゴリ', $selectedSectionText),
-        @('対象期間', ('{0} (ログの終了日の 0:00 ～ 終了時刻。すべての分析・一覧シート・件数はこの期間で集計) ／ {1}' -f $winRangeText, $winEndText)),
+        @('対象期間', ('{0} (開始時刻 ～ 終了時刻。開始時刻の既定はログの終了日の 0:00。すべての分析・一覧シート・件数はこの期間で集計) ／ {1}' -f $winRangeText, $winEndText)),
         @('対象期間外 (集計から除外)', $winOutText),
         @('ログの全期間 (参考)', $logFullText),
         @('対象ファイル数 / 総行数', $fileCountText),
@@ -13378,7 +13463,7 @@ function Write-LogWorkbook {
 
     $r += 2
     Write-XlsxRow $sheet $r @('■ シート構成', $null, $null, $null, $null, $null, $null, $null) @($S_SECTION, $S_SECTION, $S_SECTION, $S_SECTION, $S_SECTION, $S_SECTION, $S_SECTION, $S_SECTION) 22
-    $graphGuide = ('エラー／警告の発生件数グラフ (時間帯別・ECS サービス別)。表示期間はログの終了日の 0:00 から最終時刻まで ({0})' -f $lastDayText)
+    $graphGuide = ('エラー／警告の発生件数グラフ (時間帯別・ECS サービス別)。表示期間は{1} から最終時刻まで ({0})' -f $lastDayText, $script:WinStartPhrase)
     if ($graphSwitchable) { $graphGuide += ('。時間帯別のグラフの集計単位 ({0}) も切り替えられます' -f ($unitTexts -join ' / ')) }
     $sheetGuide = @(
         @('グラフ', $graphGuide),
@@ -13425,7 +13510,7 @@ function Write-LogWorkbook {
     if ($hasSearch) {
         $sheetGuide += , @('検索結果', '-SearchText で指定した文字列を含む行の一覧 (時刻・ファイル・行番号)')
     }
-    $sheetGuide += , @('グラフデータ', 'グラフの元データ (表示期間 (ログの終了日) の ECS サービス別件数・集計単位ごとの時間帯別件数)')
+    $sheetGuide += , @('グラフデータ', 'グラフの元データ (表示期間 (対象期間の開始時刻から最終時刻まで) の ECS サービス別件数・集計単位ごとの時間帯別件数)')
     if ($script:optTask -and $taskGroups.Length -gt 0) { $sheetGuide += , @($TaskSheetData, 'タスク負荷グラフの元データ (全サービスの比較・サービスごとのタスク別の時系列)') }
     $sheetGuide += , @('対象ファイル', '読み込んだログファイルの一覧 (ログ形式・行数・期間・件数)')
     $sheetGuide += , @(($MwErrRawAnalysis + ' / ' + $MwErrRawList), 'グレーアウト (参考): ミドルウェアログのエラーの、1 行マージ前の分析・一覧 (ログ 1 行ごと)')
@@ -13563,20 +13648,20 @@ function Write-LogWorkbook {
     Write-XlsxRow $sheet 2 @(('{0} ／ ログ期間: {1} (元データは「{2}」シート)' -f $scopeNote, $logPeriodText, $dataSheetName)) @($S_NOTE)
     # 3 行目: 集計単位 (C3。選択肢が 1 つの場合は表示のみ) と表示期間 (F3:G3 を結合) のプルダウン
     $hint = ('← ▼ から選ぶと集計単位が切り替わります。{0}' -f $periodRuleText)
-    if ($graphOutside -gt 0) { $hint += (' ／ 終了日より前のエラー・警告 {0:N0} 件はグラフの対象外です' -f $graphOutside) }
+    if ($graphOutside -gt 0) { $hint += (' ／ 表示の開始時刻より前のエラー・警告 {0:N0} 件はグラフの対象外です' -f $graphOutside) }
     $unitStyle = $S_UNIT_INPUT
     if (-not $graphSwitchable) {
         $unitStyle = $S_UNIT_LABEL
         if ($droppedUnits.Count -gt 0) { $hint += (' (ログ期間が長いため、集計単位は {0} のみ)' -f $bucketText) }
     }
-    $periodCellText = ('{0} {1} 0:00 ～' -f $periodSel.Text, ([datetime]::new($periodSel.Start)).ToString('MM/dd'))
+    $periodCellText = ('{0} {1} ～' -f $periodSel.Text, ([datetime]::new($periodSel.Start)).ToString('MM/dd H:mm'))
     Write-XlsxRow $sheet 3 @('時間帯の集計単位', $null, $bucketText, $null, '表示期間', $periodCellText, $null, $null, $hint) @($S_UNIT_LABEL, -1, $unitStyle, -1, $S_UNIT_LABEL, $S_UNIT_LABEL, $S_UNIT_LABEL, -1, $S_NOTE) 24
     $dvFormat = '<dataValidation type="list" allowBlank="1" showInputMessage="1" showErrorMessage="1" errorTitle="{0}" error="一覧から選択してください。" promptTitle="{0}" prompt="{1}" sqref="{2}"><formula1>"{3}"</formula1></dataValidation>'
     $validations = New-Object System.Collections.Generic.List[string]
     if ($graphSwitchable) {
         $validations.Add(($dvFormat -f '時間帯の集計単位', ('{0} から選ぶと、時間帯別のグラフの集計単位が切り替わります。' -f ($unitTexts -join ' / ')), 'C3', ($unitTexts -join ',')))
     }
-    # 表示期間 (F3:G3) は終了日に固定のため、入力規則 (プルダウン) は設けない
+    # 表示期間 (F3:G3) は対象期間の開始時刻に固定のため、入力規則 (プルダウン) は設けない
     $validationXml = $null
     if ($validations.Count -gt 0) { $validationXml = ('<dataValidations count="{0}">' -f $validations.Count) + ($validations.ToArray() -join '') + '</dataValidations>' }
 
