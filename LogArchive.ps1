@@ -635,7 +635,9 @@ function Save-ListCalibration {
         }
         if ($null -ne $lockStream) {
             $lockStream.Dispose()
-            if ($null -ne $lockPath) {
+            # ロックファイルの削除は Windows だけ (他のプロセスが開いている間は削除に失敗するため安全)。
+            # Linux などでは、削除の直前に他のプロセスが開いたファイルと新しく作成したファイルの両方でロックを取得でき、更新が失われるため残す
+            if ($null -ne $lockPath -and [IO.Path]::DirectorySeparatorChar -eq '\') {
                 try { [IO.File]::Delete($lockPath) } catch { }
             }
         }
