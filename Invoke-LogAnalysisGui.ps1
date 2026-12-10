@@ -440,10 +440,10 @@ function New-GcSettingsPanel {
     $target.Value = 0
     $target.Width = $em * 5
     $target.Margin = New-Object System.Windows.Forms.Padding(0, 0, $Gap, 0)
-    $note1 = New-Label '0 = 自動 (GC ログの -XX:MaxGCPauseMillis、なければ 200 ms)' $SmallFont $ColorMuted
+    $note1 = New-Label '0 = 自動 (ルールファイル → GC ログ → 200 ms)' $SmallFont $ColorMuted
     $note1.Margin = New-Object System.Windows.Forms.Padding(0, 4, 0, 0)
     foreach ($c in @($cap1, $target, $note1)) { $row1.Controls.Add($c) }
-    $tip1 = 'GC考察・GC停止分析・GCグラフで「目標超過」を判定する停止時間の目標 (ms)。0 (自動) の場合は、GC ログの CommandLine flags の -XX:MaxGCPauseMillis の値、なければ G1 の既定値 200 ms を使います (判定ルールファイルの PauseTargetMs より優先します)。'
+    $tip1 = 'GC考察・GC停止分析・GCグラフで「目標超過」を判定する停止時間の目標 (ms)。正の指定値、判定ルールファイルの PauseTargetMs、GC ログの -XX:MaxGCPauseMillis、既定値 200 ms の順に適用します。'
     foreach ($c in @($cap1, $target, $note1)) { $tips.SetToolTip($c, $tip1) }
     Add-GridRow $grid @($row1)
 
@@ -493,7 +493,7 @@ function New-GcSettingsPanel {
     $tmpl.Font = $SmallFont
     $tmpl.Margin = New-Object System.Windows.Forms.Padding(0)
     $tmpl.Add_Click({ Save-GcRuleTemplate })
-    $tip3 = ('GC考察の判定のしきい値を変更する JSON ファイル ({ "項目名": 数値, ... })。空欄なら既定値を使います。[ひな形を保存...] で、すべての項目 ({0} 項目) と既定値を書き出したファイルを作れます。' -f $GcRuleComments.Count)
+    $tip3 = ('GC考察の判定のしきい値を変更する JSON ファイル ({{ "項目名": 数値, ... }})。空欄なら既定値を使います。[ひな形を保存...] で、すべての項目 ({0} 項目) と既定値を書き出したファイルを作れます。' -f $GcRuleComments.Count)
     foreach ($c in @($cap3, $ruleBox, $browse)) { $tips.SetToolTip($c, $tip3) }
     $tips.SetToolTip($tmpl, 'すべてのしきい値の項目と既定値を含む JSON ファイルを保存します。値を書き換えて [参照...] で選ぶと、そのしきい値で判定します (変更しない項目は削除してもかまいません)。')
     Add-GridRow $row3 @($cap3, $ruleBox, $browse, $clear, $tmpl)
@@ -1605,7 +1605,7 @@ function Invoke-AnalysisRun {
     if ($Request.AccessSelected) { Write-Host ('  accesslog XML    : {0} ／ 出力上限 {1}' -f $Request.AccessXmlText, $Request.AccessLimitText) }
     Write-Host ('  出力先フォルダー : {0}' -f $Request.OutputDir)
     if ($Request.GcSelected) {
-        $gcTargetText = '自動 (GC ログの -XX:MaxGCPauseMillis、なければ 200 ms)'
+        $gcTargetText = '自動 (ルールファイル → GC ログ → 200 ms)'
         if ($Request.GcPauseTargetMs -gt 0) { $gcTargetText = ('{0:N0} ms' -f $Request.GcPauseTargetMs) }
         $gcRuleShown = '既定値'
         if ($Request.GcRuleFile.Length -gt 0) { $gcRuleShown = $Request.GcRuleFile }

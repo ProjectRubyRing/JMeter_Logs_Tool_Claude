@@ -517,7 +517,7 @@ continuation NEEDLE
     Assert-Equal 'GC 1 件' $longOut '対象期間外の GC の件数'
 
     # 割り当て速度は測定した間隔で割り、昇格の割合は割り当て量に対する比にする。
-    # ヒープのない Remark が間にあると、ログ全体の経過時間 (10 秒) と測定できた間隔 (5 秒) がずれる。
+    # 欠測をまたぐヒープ差分を除外し、測定済みの 5 秒だけで割り当てと昇格の速度を求める。
     $rateZip = Join-Path $caseDir 'rate.zip'
     New-LogZip $rateZip @{
         'front/logs/api/mid/fast/gc.log' = @'
@@ -527,11 +527,12 @@ continuation NEEDLE
 '@
         'front/logs/api/mid/promo/gc.log' = @'
 [2026-11-11T10:00:00.000+0900][0.000s][info][gc,heap] Heap region size: 1M
-[2026-11-11T10:00:00.000+0900][0.000s][info][gc] GC(1) Old regions: 10->10
+[2026-11-11T10:00:00.000+0900][0.000s][info][gc] GC(1) Old regions: 0->10
 [2026-11-11T10:00:00.000+0900][0.000s][info][gc] GC(1) Pause Young (Normal) (G1 Evacuation Pause) 20M->10M(2000M) 5.0ms
-[2026-11-11T10:00:05.000+0900][5.000s][info][gc] GC(2) Pause Remark 4.0ms
-[2026-11-11T10:00:10.000+0900][10.000s][info][gc] GC(3) Old regions: 10->260
-[2026-11-11T10:00:10.000+0900][10.000s][info][gc] GC(3) Pause Young (Normal) (G1 Evacuation Pause) 1010M->272M(2000M) 5.0ms
+[2026-11-11T10:00:02.000+0900][2.000s][info][gc] GC(2) Pause Remark 4.0ms
+[2026-11-11T10:00:05.000+0900][5.000s][info][gc] GC(3) Pause Remark 50M->10M(2000M) 4.0ms
+[2026-11-11T10:00:10.000+0900][10.000s][info][gc] GC(4) Old regions: 10->260
+[2026-11-11T10:00:10.000+0900][10.000s][info][gc] GC(4) Pause Young (Normal) (G1 Evacuation Pause) 1010M->272M(2000M) 5.0ms
 '@
     }
     [void](& $analyzer -ZipPath $rateZip -OutputPath $report -GcLog)
@@ -542,8 +543,8 @@ continuation NEEDLE
         $rateJvm[$record['ECS タスクID']] = $record
     }
     Assert-Equal 1000 ([math]::Round([double]$rateJvm.fast['割り当て速度平均 (MB/秒)'])) '10 秒で 10,000 MB の割り当て速度'
-    Assert-Equal 200 ([math]::Round([double]$rateJvm.promo['割り当て速度平均 (MB/秒)'])) 'ヒープを測れなかった Remark の 5 秒を分母に含めない'
-    Assert-Equal 50 ([math]::Round([double]$rateJvm.promo['昇格速度平均 (MB/秒)'])) '昇格速度は割り当てと同じ測定間隔'
+    Assert-Equal 200 ([math]::Round([double]$rateJvm.promo['割り当て速度平均 (MB/秒)'])) 'ヒープ値が欠けた Remark をまたぐ 40 MB と 5 秒は測定対象外'
+    Assert-Equal 50 ([math]::Round([double]$rateJvm.promo['昇格速度平均 (MB/秒)'])) '昇格と割り当てが両方測定できた間隔の速度 (最初の GC の 10 MB を除外)'
     $findingRows = @((Get-SheetRows $rate['GC所見']).ToArray())
     $fastFinding = @($findingRows | Where-Object { $_['E'] -eq 'fast' -and $_['F'] -eq '割り当て速度が高い' })
     Assert-Equal 1 $fastFinding.Count '割り当て速度の所見'
@@ -2565,6 +2566,9 @@ continuation NEEDLE
     Assert-Equal '警告' $j21Ins['停止時間の分布と目標']['判定'] 'J21: P99 1,200 ms (>= 500 ms) で停止時間の分布は警告'
     Assert-Equal $true $j21Ins['停止時間の分布と目標']['根拠 (GC ログの数値)'].Contains('P50 15.0 ms ／ P90 350.0 ms ／ P99 1,200.0 ms') "J21: 停止時間の P50 / P90 / P99 ($($j21Ins['停止時間の分布と目標']['根拠 (GC ログの数値)']))"
     Assert-Equal $true $j21Ins['停止時間の分布と目標']['根拠 (GC ログの数値)'].Contains('目標 200 ms 超過 2 回') 'J21: 目標 (G1 既定 200 ms) の超過 2 回'
+    Assert-Equal $true $j21Ins['停止時間の分布と目標']['根拠 (GC ログの数値)'].Contains('目標を超えた停止の累計 1,550.0 ms') 'J21: 目標超過の累計停止時間'
+    Assert-Equal $true $j21Ins['停止時間の分布と目標']['考察'].Contains('P99 は最大値と同じ') 'J21: 少数サンプルの P99 の説明'
+    Assert-Equal $true $j21Ins['Full GC と Full GC 後のヒープ']['根拠 (GC ログの数値)'].Contains('正味の回収量 平均 210.0 MB') 'J21: 同じ Full GC 前後のヒープ差'
     Assert-Equal '重大' $j21Ins['Full GC と Full GC 後のヒープ']['判定'] 'J21: G1 の Full GC は重大'
     Assert-Equal $true $j21Ins['Full GC と Full GC 後のヒープ']['根拠 (GC ログの数値)'].Contains('マーク 500.0 ms (42%)') 'J21: Full GC の Phase 1 (マーク) の時間と割合'
     Assert-Equal $true $j21Ins['Full GC と Full GC 後のヒープ']['考察'].Contains('78.1%') 'J21: Full GC 後のヒープ (生存データ) 78.1% を考察に記載'
@@ -2574,7 +2578,8 @@ continuation NEEDLE
     Assert-Equal $true $j21Ins['並行マーキング (並行サイクル)']['根拠 (GC ログの数値)'].Contains('Concurrent Mark P50 500 ms') 'J21: Concurrent Mark の時間'
     Assert-Equal '評価不可' $j21Ins['Mixed GC 後のヒープの推移 (リークの指標)']['判定'] 'J21: Mixed GC の連続が 4 点未満は評価不可'
     Assert-Equal '注意' $j21Ins['安全点 (safepoint) の停止と到達時間 (TTSP)']['判定'] 'J21: TTSP 150 ms (>= 100 ms) は注意'
-    Assert-Equal '注意' $j21Ins['GC の CPU 時間と並列度']['判定'] 'J21: 長い停止の並列度 41% (< 50%) は注意'
+    Assert-Equal '注意' $j21Ins['GC の CPU 時間と並列度']['判定'] 'J21: 長い停止の実ワーカー数に対する並列度が低い'
+    Assert-Equal $true $j21Ins['GC の CPU 時間と並列度']['根拠 (GC ログの数値)'].Contains('記録あり 1/2 回') 'J21: 実ワーカー数のない Full GC を並列度の評価から除外'
     Assert-Equal $true $j21Ins['ヒープの構成とサイジング']['根拠 (GC ログの数値)'].Contains('初期 512 MB') 'J21: gc,init の Heap Initial Capacity'
     Assert-Equal '注意' $j21Ins['access_log との突合せ (同じ ECS タスク・同じ区間)']['判定'] 'J21: GC 高負荷区間に 5xx が集中 (注意)'
     Assert-Equal $true $j21Ins['access_log との突合せ (同じ ECS タスク・同じ区間)']['根拠 (GC ログの数値)'].Contains('5xx 8 (40.00%)') 'J21: 突合せの 5xx 件数・割合'
@@ -2588,6 +2593,7 @@ continuation NEEDLE
     foreach ($r in (Get-TableRows $j21Rep['GC停止分析'])) { $j21Ps[$r['種別']] = $r }
     $j21All = $j21Ps['全体 (すべての停止)']
     Assert-Equal '17,15,350,1200,1200,2' (($j21All['回数'], $j21All['P50(ms)'], $j21All['P90(ms)'], $j21All['P99(ms)'], $j21All['最大(ms)'], $j21All['目標超過(回)']) -join ',') 'J21: GC停止分析 全体の回数・P50・P90・P99・最大・目標超過'
+    Assert-Equal '1200,1.55' (($j21All['P95 (ms)'], $j21All['目標超過の停止時間 合計 (秒)']) -join ',') 'J21: GC停止分析の P95 と目標超過の累計'
     Assert-Equal '2,13,0,0,1,0,1' ((@('分布 (回)10 ms 未満', '分布 (回)10～50', '分布 (回)50～100', '分布 (回)100～200', '分布 (回)200～500', '分布 (回)500～1,000', '分布 (回)1,000 ms 以上') | ForEach-Object { $j21All[$_] }) -join ',') 'J21: GC停止分析 全体の分布'
     Assert-Equal '1' $j21Ps['Pause Young (Prepare Mixed)']['回数'] 'J21: Prepare Mixed を種別として集計'
     Assert-Equal '2' $j21Ps['Pause Young (Mixed)']['回数'] 'J21: Mixed GC 2 回'
@@ -2598,11 +2604,54 @@ continuation NEEDLE
     Assert-Equal 17 $j21Top.Count 'J21: GC停止上位は停止 17 件 (上位 20 件以内)'
     Assert-Equal 'Pause Full,1200,500,200,200,300,6' (($j21Top[0]['種別'], $j21Top[0]['停止時間(ms)'], $j21Top[0]['Full GCマーク (ms)'], $j21Top[0]['Full GC準備 (ms)'], $j21Top[0]['Full GC 参照の更新 (ms)'], $j21Top[0]['Full GC コンパクション (ms)'], $j21Top[0]['目標の倍数']) -join ',') 'J21: GC停止上位 1 位は Full GC (Phase 1～4)'
     Assert-Equal '退避失敗' $j21Top[1]['フラグ'] 'J21: GC停止上位 2 位は退避失敗のフラグ'
+    Assert-Equal '2' $j21Top[1]['実ワーカー数'] 'J21: 停止上位の実ワーカー数'
     $j21Gs = Get-SheetRows $j21Rep['GC時系列']
     $j21Hdr = @($j21Gs | Where-Object { @($_.Values | Where-Object { $_ -like '*P99*' }).Count -gt 0 })
     Assert-Equal $true ($j21Hdr.Count -gt 0) 'J21: GC時系列に P99 の列'
     Assert-Equal $true (@($j21Hdr[0].Values | Where-Object { $_ -like '*access_log*' -or $_ -like '*5xx*' }).Count -gt 0) 'J21: GC時系列に access_log (5xx) の列 (-Section task)'
     Invoke-BothModes $j21Zip 'J21 C#/PS 一致 (JDK 21 G1 統合ログ)' @{ Section = @('gc', 'task') }
+
+    # 高負荷区間に 5xx があっても、比較区間にリクエストが記録されていなければ評価不可。
+    $corrZip = Join-Path $caseDir 'gc-corr-no-baseline.zip'
+    $hotAccess = (($j21Acc.ToString().Split([char]10)) | Where-Object { $_.Contains(':10:05:') }) -join [char]10
+    New-LogZip $corrZip @{
+        'front/logs/api/mid/task-j21/gc.log' = $j21Log
+        'front/logs/api/mid/task-j21/access_log.log' = $hotAccess
+    }
+    $corrOut = Join-Path $caseDir 'gc-corr-no-baseline.xlsx'
+    [void](& $analyzer -ZipPath $corrZip -OutputPath $corrOut -Section gc, task -GcBucketMinutes 1)
+    $corrRep = Read-Report $corrOut
+    $corrRow = (Get-TableRows $corrRep['GC考察']) | Where-Object { $_['観点'] -like 'access_log との突合せ*' }
+    Assert-Equal '評価不可' $corrRow['判定'] '5xx の比較先にリクエストがない'
+    Assert-Equal $true $corrRow['根拠 (GC ログの数値)'].Contains('5xx 8 (40.00%)') '5xx の比較先がない場合も高負荷側の測定値を表示'
+
+
+    # 並行サイクルの開始行あり・終了行のみ・Undo Cycle を混ぜて Full GC との重なりを確認。
+    $cycleZip = Join-Path $caseDir 'gc-cycle-bounds.zip'
+    New-LogZip $cycleZip @{
+        'front/logs/api/mid/cycles/gc.log' = @'
+[2026-12-03T10:00:00.000+0900][0.000s][info][gc] Using G1
+[2026-12-03T10:00:10.000+0900][10.000s][info][gc] GC(1) Concurrent Mark Cycle
+[2026-12-03T10:00:12.000+0900][12.000s][info][gc] GC(2) Pause Full (G1 Compaction Pause) 200M->100M(1024M) 800ms
+[2026-12-03T10:00:14.000+0900][14.000s][info][gc] GC(1) Concurrent Mark Cycle 4000ms
+[2026-12-03T10:00:18.000+0900][18.000s][info][gc] GC(4) Pause Full (G1 Compaction Pause) 200M->110M(1024M) 800ms
+[2026-12-03T10:00:20.000+0900][20.000s][info][gc] GC(3) Concurrent Mark Cycle 4000ms
+[2026-12-03T10:00:20.000+0900][20.000s][info][gc] GC(5) Pause Full (G1 Compaction Pause) 200M->120M(1024M) 800ms
+[2026-12-03T10:00:25.000+0900][25.000s][info][gc] GC(6) Concurrent Undo Cycle
+[2026-12-03T10:00:26.000+0900][26.000s][info][gc] GC(7) Pause Full (G1 Compaction Pause) 100M->90M(1024M) 800ms
+[2026-12-03T10:00:29.000+0900][29.000s][info][gc] GC(6) Concurrent Undo Cycle 4000ms
+[2026-12-03T10:01:00.000+0900][0.000s][info][gc] Using G1
+[2026-12-03T10:01:01.000+0900][1.000s][info][gc] GC(0) Pause Full (G1 Compaction Pause) 300M->300M(1024M) 800ms
+'@
+    }
+    $cycleOut = Join-Path $caseDir 'gc-cycle-bounds.xlsx'
+    [void](& $analyzer -ZipPath $cycleZip -OutputPath $cycleOut -Section gc)
+    $cycleRep = Read-Report $cycleOut
+    $cycleFull = (Get-TableRows $cycleRep['GC考察']) | Where-Object { $_['観点'] -eq 'Full GC と Full GC 後のヒープ' }
+    Assert-Equal $true $cycleFull['根拠 (GC ログの数値)'].Contains('並行サイクルの途中の Full GC 2 回') '先行区間の復元、終了境界、Undo を区別'
+    Assert-Equal $true $cycleFull['根拠 (GC ログの数値)'].Contains('使用量の減少なし 1 回') 'Full GC 前後で差がゼロの回数'
+    Assert-Equal $true $cycleFull['考察'].Contains('最大 3 回連続で増加') 'Full GC 後のヒープ増加は再起動や途中の減少を越えてつなげない'
+    Invoke-BothModes $cycleZip 'G1 並行マーキングの終了区間' @{ Section = 'gc' }
 
     # J21: -GcPauseTargetMs で停止時間の目標を変更 (Full GC 1,200 ms だけが 1,000 ms を超える)
     $j21OutT = Join-Path $caseDir 'j21-target.xlsx'
@@ -2667,7 +2716,7 @@ continuation NEEDLE
 
     # G1: 画面 (WinForms)。Linux では GUI を読み込まないため、Windows でのみ実行する
     if ([System.Environment]::OSVersion.Platform -eq [System.PlatformID]::Win32NT) {
-        . $guiDefs
+        . ([scriptblock]::Create($guiDefs))
         $g1Form = New-MainForm $secZip
         try {
             $g1Form.CreateControl()

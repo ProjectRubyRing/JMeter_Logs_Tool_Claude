@@ -396,7 +396,7 @@ $MaxContLinesSql = 200       # 複数行 SQL の最大行数
 $MaxCellChars = 32000
 $MaxSheetRows = 1048576       # Excel ワークシートの行数 (タイトル・ヘッダーも含む)
 $FormatSampleLines = 300     # ログ形式の判定に使う先頭行数
-$CkptMagic = 'LGCK11'        # 再開用ファイルの形式識別子 (保存内容を変更した場合は値を変えること)
+$CkptMagic = 'LGCK12'        # 再開用ファイルの形式識別子 (保存内容を変更した場合は値を変えること)
 
 # SQL のパラメーター (?) の置換の状態 (0: ? なし / 1: 実値に置換済 / 2: 実値を特定できないため未置換) の表示名
 $SqlBindLabels = @('-', '置換済', '未置換')
@@ -3496,6 +3496,7 @@ $GF_PROMOFAIL = 2     # 昇格失敗 (promotion failed)
 $GF_CMFAIL = 4        # concurrent mode failure (CMS)
 $GF_CONCSTART = 8     # 並行マーキングの開始 (Concurrent Start / initial-mark)
 $GF_MARKABORT = 16    # 並行マーキングの中止 (Concurrent Mark Abort)
+$GF_CONCEND = 32      # 並行サイクルの記録時刻が終了時刻 (開始行なし)
 $EpochTicks = ([datetime]::new(1970, 1, 1)).Ticks
 
 # 解析中のファイルの状態
@@ -4195,12 +4196,13 @@ function Read-GcUnifiedConcurrent {
     $x = $script:ReGcConc.Match($M)
     if ($x.Success) {
         $st = $null
-        $t0 = $Ticks; $u0 = $Uptime; $l0 = $LineNo
+        $t0 = $Ticks; $u0 = $Uptime; $l0 = $LineNo; $flags = $script:GF_CONCEND
         if ($script:GcCycleStart.TryGetValue($Id, [ref]$st)) {
+            $flags = 0
             $t0 = [long]$st[0]; $u0 = [double]$st[1]; $l0 = [int]$st[2]
             [void]$script:GcCycleStart.Remove($Id)
         }
-        Write-GcConcRecord $t0 $u0 $l0 $Id $x.Groups['name'].Value ([double]::Parse($x.Groups['ms'].Value, $script:Inv)) 0 $M
+        Write-GcConcRecord $t0 $u0 $l0 $Id $x.Groups['name'].Value ([double]::Parse($x.Groups['ms'].Value, $script:Inv)) $flags $M
         return
     }
     if ($M.StartsWith('Concurrent Mark Abort', $ord)) {
@@ -4505,7 +4507,8 @@ $GA_EVAC = 25; $GA_HUMGC = 26; $GA_SYSGC = 27; $GA_SPSUM = 28; $GA_SPMAX = 29; $
 $GA_ALLOCMS = 32          # 割り当て量を測定した間隔 (ミリ秒)。速度は割り当て量 ÷ この間隔であり、60 秒では割らない
 $GA_TGTX = 33             # 停止時間の目標 (GcRules.PauseTargetMs) を超えた停止の回数
 $GA_TTSPMAX = 34          # 安全点に到達するまでの時間 (TTSP) の最大 (ms)
-$GaCount = 35
+$GA_PROMOMS = 35; $GA_PROMOMEASURED = 36  # 割り当てと昇格の両方を測定できた間隔と昇格量
+$GaCount = 37
 $GaTemplate = New-Object double[] $GaCount
 foreach ($i in @($GA_PMAX, $GA_HBMAX, $GA_HAMIN, $GA_HAMAX, $GA_HCMAX, $GA_YALAST, $GA_OALAST, $GA_HUMLAST, $GA_METALAST, $GA_METACLAST, $GA_SPMAX, $GA_LASTT, $GA_TTSPMAX)) {
     $GaTemplate[$i] = [double]::NaN
@@ -4513,7 +4516,7 @@ foreach ($i in @($GA_PMAX, $GA_HBMAX, $GA_HAMIN, $GA_HAMAX, $GA_HCMAX, $GA_YALAS
 $GaMaxFields = @($GA_PMAX, $GA_HBMAX, $GA_HAMAX, $GA_HCMAX, $GA_SPMAX, $GA_LASTT, $GA_TTSPMAX)
 $GaLastFields = @($GA_YALAST, $GA_OALAST, $GA_HUMLAST, $GA_METALAST, $GA_METACLAST)
 $GaSumFields = @($GA_CNT, $GA_YOUNG, $GA_MIXED, $GA_FULL, $GA_CONCP, $GA_OTHER, $GA_CONC, $GA_PSUM, $GA_HASUM, $GA_HACNT,
-    $GA_ALLOC, $GA_ALLOCMS, $GA_PROMO, $GA_USER, $GA_SYS, $GA_REAL, $GA_EVAC, $GA_HUMGC, $GA_SYSGC, $GA_SPSUM, $GA_SPCNT, $GA_TGTX)
+    $GA_ALLOC, $GA_ALLOCMS, $GA_PROMO, $GA_PROMOMS, $GA_PROMOMEASURED, $GA_USER, $GA_SYS, $GA_REAL, $GA_EVAC, $GA_HUMGC, $GA_SYSGC, $GA_SPSUM, $GA_SPCNT, $GA_TGTX)
 
 # 所見の重要度
 $SevInfo = 0; $SevNote = 1; $SevWarn = 2; $SevCrit = 3
@@ -4581,7 +4584,7 @@ function Get-GcJvm {
         Safepoints = (New-Object System.Collections.Generic.List[object])
         Infos = [ordered]@{}
         Minutes = (New-Object 'System.Collections.Generic.SortedDictionary[long,double[]]')
-        Done = $false
+        Done = $false; UptimeOnly = $false
         Deep = $null; Insights = $null      # GC の詳細分析 (Complete-GcDeep) と GC考察 (Get-GcInsights)
     }
     $jvm.Files.Add($File.RelPath)
@@ -4825,7 +4828,7 @@ function Get-GcPercentile {
 function New-GcDeep {
     param($Jvm)
     $target = [double]$script:GcRules['PauseTargetMs']
-    $targetSrc = 'GcRules の既定値 (G1 の -XX:MaxGCPauseMillis の既定値)'
+    $targetSrc = 'ツールの既定値 (G1 の -XX:MaxGCPauseMillis の既定値に準拠)'
     if ($script:GcPauseTargetFixed) { $targetSrc = '指定値 (-GcPauseTargetMs / -GcRuleFile)' }
     else {
         $flags = ''
@@ -4839,7 +4842,6 @@ function New-GcDeep {
         Target = $target; TargetSrc = $targetSrc; TopN = $topN
         Types = (New-Object 'System.Collections.Generic.Dictionary[string,System.Collections.Generic.List[double]]')
         TypeCat = (New-Object 'System.Collections.Generic.Dictionary[string,int]')
-        All = (New-Object 'System.Collections.Generic.List[double]')
         EvacP = (New-Object 'System.Collections.Generic.List[double]')
         HumP = (New-Object 'System.Collections.Generic.List[double]')
         PauseMin = (New-Object 'System.Collections.Generic.Dictionary[long,System.Collections.Generic.List[double]]')
@@ -4850,14 +4852,17 @@ function New-GcDeep {
         ConcMark = (New-Object 'System.Collections.Generic.List[double]')
         ConcRebuild = (New-Object 'System.Collections.Generic.List[double]')
         ConcUndo = 0; ConcMaxTicks = [long]0; ConcMax = [double]::NaN
-        Cycles = (New-Object 'System.Collections.Generic.List[long[]]')
+        MarkingEnds = [System.Collections.Generic.SortedDictionary[long,long]]::new()
         MixedRun = 0; MixedLastHa = [double]::NaN; MixedLastTicks = [long]0
         MixedPhases = 0; MixedInPhases = 0; MixedReclaim = 0.0; MixedReclaimCnt = 0
         PostMixed = (New-Object 'System.Collections.Generic.List[double[]]')
-        PostFull = (New-Object 'System.Collections.Generic.List[double[]]')
+        PostFullCnt = 0; PostFullFirst = [double]::NaN; PostFullLast = [double]::NaN
+        PostFullMax = [double]::NaN; PostFullMaxTicks = [long]0
+        FullPrevHa = [double]::NaN; FullRising = 0; FullLongestRise = 0
+        FullPairCnt = 0; FullBeforeSum = 0.0; FullReclaimSum = 0.0; FullNoReductionCnt = 0
         IhopHb = (New-Object 'System.Collections.Generic.List[double]')
         HcPrev = [double]::NaN; HcChanges = 0; HcMin = [double]::NaN; HcMax = [double]::NaN
-        ParCnt = 0; ParSum = 0.0
+        ParCnt = 0; ParSum = 0.0; ParEffCnt = 0; ParEffSum = 0.0
         Ttsp = (New-Object 'System.Collections.Generic.List[double]')
         TtspMax = [double]::NaN; TtspMaxTicks = [long]0; TtspMaxOp = ''; TtspGe = 0
         NonGcCnt = 0; NonGcSum = 0.0; NonGcMax = [double]::NaN; NonGcMaxTicks = [long]0; NonGcMaxOp = ''
@@ -4881,6 +4886,8 @@ function Reset-GcDeepRun {
     param($D)
     Complete-GcMixedPhase $D -Drop
     $D.HcPrev = [double]::NaN
+    $D.FullPrevHa = [double]::NaN
+    $D.FullRising = 0
 }
 
 function Add-GcDeepPause {
@@ -4888,7 +4895,6 @@ function Add-GcDeepPause {
     $p = $N[$script:GN_PAUSE]
     $ha = $N[$script:GN_HA]
     if (-not [double]::IsNaN($p)) {
-        $D.All.Add($p)
         $lst = $null
         if (-not $D.Types.TryGetValue($Type, [ref]$lst)) {
             $lst = New-Object 'System.Collections.Generic.List[double]'
@@ -4916,7 +4922,12 @@ function Add-GcDeepPause {
         }
         # GC スレッドの並列度 (50 ms 以上の停止: (User + Sys) ÷ Real)
         $rr = $N[$script:GN_REAL]; $ru = $N[$script:GN_USER]; $rs = $N[$script:GN_SYS]
-        if ($rr -ge 0.05 -and -not [double]::IsNaN($ru) -and -not [double]::IsNaN($rs)) { $D.ParCnt++; $D.ParSum += ($ru + $rs) / $rr }
+        if ($rr -ge 0.05 -and -not [double]::IsNaN($ru) -and -not [double]::IsNaN($rs)) {
+            $parallelism = ($ru + $rs) / $rr
+            $D.ParCnt++; $D.ParSum += $parallelism
+            $workers = $N[$script:GN_WORK]
+            if ($workers -gt 0) { $D.ParEffCnt++; $D.ParEffSum += $parallelism / $workers * 100 }
+        }
     }
     # G1 のフェーズ別の時間 (Young / Mixed GC)
     if (($Cat -eq $script:GcCatYoung -or $Cat -eq $script:GcCatMixed) -and -not [double]::IsNaN($N[$script:GN_PEVAC]) -and -not [double]::IsNaN($p)) {
@@ -4937,7 +4948,21 @@ function Add-GcDeepPause {
             $D.FpCnt++
             if (-not [double]::IsNaN($p)) { $D.FpPauseSum += $p }
         }
-        if (-not [double]::IsNaN($ha)) { $D.PostFull.Add([double[]]@([double]$Ticks, $ha)) }
+        if ([double]::IsNaN($ha)) { $D.FullRising = 0 }
+        else {
+            $D.PostFullCnt++
+            if ($D.PostFullCnt -eq 1) { $D.PostFullFirst = $ha }
+            $D.PostFullLast = $ha
+            if ([double]::IsNaN($D.PostFullMax) -or $ha -gt $D.PostFullMax) { $D.PostFullMax = $ha; $D.PostFullMaxTicks = $Ticks }
+            if ($ha -gt $D.FullPrevHa) { $D.FullRising++ } else { $D.FullRising = 1 }
+            if ($D.FullRising -gt $D.FullLongestRise) { $D.FullLongestRise = $D.FullRising }
+            $hb = $N[$script:GN_HB]
+            if (-not [double]::IsNaN($hb)) {
+                $D.FullPairCnt++; $D.FullBeforeSum += $hb; $D.FullReclaimSum += $hb - $ha
+                if ($ha -ge $hb) { $D.FullNoReductionCnt++ }
+            }
+        }
+        $D.FullPrevHa = $ha
         Complete-GcMixedPhase $D -Drop          # Full GC で Old 領域が回収されるため、Mixed GC の連続は打ち切る
     }
     elseif ($Cat -eq $script:GcCatMixed) {
@@ -4945,12 +4970,12 @@ function Add-GcDeepPause {
         $D.MixedInPhases++
         $ob = $N[$script:GN_OB]; $oa = $N[$script:GN_OA]
         if (-not [double]::IsNaN($ob) -and -not [double]::IsNaN($oa)) { $D.MixedReclaim += [Math]::Max(0.0, $ob - $oa); $D.MixedReclaimCnt++ }
-        if (-not [double]::IsNaN($ha)) { $D.MixedLastHa = $ha; $D.MixedLastTicks = $Ticks }
+        $D.MixedLastHa = $ha; $D.MixedLastTicks = $Ticks
     }
     elseif ($Cat -eq $script:GcCatYoung -and $D.MixedRun -gt 0) {
         Complete-GcMixedPhase $D
     }
-    # 並行マーキング開始時のヒープ使用量 (実際の開始しきい値。最大ヒープに対する割合は Complete-GcDeep で求める)
+    # Concurrent Start の GC 前の全ヒープ使用量。Old 領域を基準とする IHOP のしきい値とは別の観測値。
     if (($Flags -band $script:GF_CONCSTART) -ne 0 -and -not [double]::IsNaN($N[$script:GN_HB])) { $D.IhopHb.Add($N[$script:GN_HB]) }
     # ヒープ容量 (確保済み) の変化 (初期ヒープ < 最大ヒープの場合の拡張・縮小)
     $hc = $N[$script:GN_HC]
@@ -4963,11 +4988,19 @@ function Add-GcDeepPause {
 }
 
 function Add-GcDeepConc {
-    param($D, [long]$Ticks, [string]$Type, [double[]]$N)
+    param($D, [long]$Ticks, [string]$Type, [int]$Flags, [double[]]$N)
     $dur = $N[$script:GN_DUR]       # (変数名は大文字・小文字を区別しないため、$D と別の名前にする)
     if (-not [double]::IsNaN($dur)) {
         $D.ConcDur.Add($dur)
-        $D.Cycles.Add([long[]]@($Ticks, ($Ticks + [long]($dur * 10000))))
+        if ($dur -gt 0 -and $Type -cin @('Concurrent Mark Cycle', 'Concurrent Cycle', 'concurrent-mark')) {
+            $durationTicks = [long]($dur * 10000)
+            $from = $Ticks; $until = $Ticks + $durationTicks
+            if (($Flags -band $script:GF_CONCEND) -ne 0 -or $Type -ceq 'concurrent-mark') {
+                $from = $Ticks - $durationTicks; $until = $Ticks
+            }
+            $storedEnd = 0L
+            if (-not $D.MarkingEnds.TryGetValue($from, [ref]$storedEnd) -or $until -gt $storedEnd) { $D.MarkingEnds[$from] = $until }
+        }
         if ([double]::IsNaN($D.ConcMax) -or $dur -gt $D.ConcMax) { $D.ConcMax = $dur; $D.ConcMaxTicks = $Ticks }
     }
     if (-not [double]::IsNaN($N[$script:GN_CMARK])) { $D.ConcMark.Add($N[$script:GN_CMARK]) }
@@ -5007,7 +5040,7 @@ function Get-GcPauseStats {
     param([string]$Name, [int]$Cat, $List, [double]$Target)
     $a = $List.ToArray()
     [Array]::Sort($a)
-    $sum = 0.0; $over = 0
+    $sum = 0.0; $over = 0; $overSum = 0.0
     $edges = $script:GcHistEdges
     $ne = $edges.Length
     $hist = New-Object int[] ($ne + 1)
@@ -5015,7 +5048,7 @@ function Get-GcPauseStats {
     foreach ($v in $a) {
         # (並べ替え済みのため、分布の区分は前の値の区分から進めるだけでよい。1 件ごとに関数を呼ばない)
         $sum += $v
-        if ($v -gt $Target) { $over++ }
+        if ($v -gt $Target) { $over++; $overSum += $v }
         while ($bin -lt $ne -and $v -ge $edges[$bin]) { $bin++ }
         $hist[$bin]++
     }
@@ -5024,8 +5057,8 @@ function Get-GcPauseStats {
     if ($n -gt 0) { $avg = $sum / $n; $max = $a[$n - 1] }
     return @{
         Name = $Name; Cat = $Cat; Cnt = $n; Sum = $sum; Avg = $avg
-        P50 = (Get-GcPercentile $a 50); P90 = (Get-GcPercentile $a 90); P99 = (Get-GcPercentile $a 99); Max = $max
-        Over = $over; Hist = $hist
+        P50 = (Get-GcPercentile $a 50); P90 = (Get-GcPercentile $a 90); P95 = (Get-GcPercentile $a 95); P99 = (Get-GcPercentile $a 99); Max = $max
+        Over = $over; OverSum = $overSum; Hist = $hist
     }
 }
 
@@ -5054,8 +5087,9 @@ function Get-GcRegression {
 
 function Complete-GcDeep {
     # 詳細分析の統計値を求める (Complete-GcJvm の最後に呼ぶ。HeapMax・RunStart・Full GC の一覧が確定した後)
-    param($D, $Jvm, $St)
-    Complete-GcMixedPhase $D
+    param($D, $Jvm, $St, $Overall)
+    # ログ末尾・対象期間末尾では Mixed GC の連続が終わったか確認できない。
+    Complete-GcMixedPhase $D -Drop
     $target = $D.Target
     # 種別ごとの停止時間 (区分の順、同じ区分は回数の多い順) と、全体・退避失敗・Humongous の停止
     $names = New-Object 'System.Collections.Generic.List[string]'
@@ -5065,30 +5099,36 @@ function Complete-GcDeep {
     $arr = $names.ToArray()
     [Array]::Sort($keys, $arr, [StringComparer]::Ordinal)
     $stats = New-Object 'System.Collections.Generic.List[object]'
-    $stats.Add((Get-GcPauseStats '全体 (すべての停止)' -1 $D.All $target))
+    $stats.Add($Overall)
     foreach ($nm in $arr) { $stats.Add((Get-GcPauseStats $nm $D.TypeCat[$nm] $D.Types[$nm] $target)) }
     if ($D.EvacP.Count -gt 0) { $stats.Add((Get-GcPauseStats '(再掲) 退避失敗 (to-space exhausted) を伴う停止' -2 $D.EvacP $target)) }
     if ($D.HumP.Count -gt 0) { $stats.Add((Get-GcPauseStats '(再掲) Humongous 割り当てによる停止' -2 $D.HumP $target)) }
     $D.Stats = $stats.ToArray()
-    $D.Types = $null; $D.All = $null; $D.EvacP = $null; $D.HumP = $null
+    $D.Types = $null; $D.EvacP = $null; $D.HumP = $null
 
     # 並行サイクル
     $D.ConcDurStats = Get-GcPauseStats '並行サイクル' $script:GcCatConc $D.ConcDur ([double]::MaxValue)
     $D.ConcMarkStats = Get-GcPauseStats 'Concurrent Mark' $script:GcCatConc $D.ConcMark ([double]::MaxValue)
     $D.ConcRebuildStats = Get-GcPauseStats 'Rebuild Remembered Sets' $script:GcCatConc $D.ConcRebuild ([double]::MaxValue)
-    # 並行サイクルの途中 (マーキングの完了前) に発生した Full GC
+    # Full GC と G1 の並行マーキングサイクルを、それぞれの時刻順に一度ずつ走査する。
     $D.FullInCycle = 0; $D.FullInCycleFirst = [long]0
-    foreach ($f in $St.Fulls) {
-        $ft = [long]$f[0]
-        foreach ($cy in $D.Cycles) {
-            if ($ft -ge $cy[0] -and $ft -le $cy[1]) {
+    if ($Jvm.IsG1 -and $St.Fulls.Count -gt 0 -and $D.MarkingEnds.Count -gt 0) {
+        $cycles = $D.MarkingEnds.GetEnumerator()
+        $hasCycle = $cycles.MoveNext()
+        $furthestEnd = 0L
+        foreach ($f in $St.Fulls) {
+            $ft = [long]$f[0]
+            while ($hasCycle -and $cycles.Current.Key -le $ft) {
+                $furthestEnd = [Math]::Max($furthestEnd, $cycles.Current.Value)
+                $hasCycle = $cycles.MoveNext()
+            }
+            if ($ft -lt $furthestEnd) {
                 $D.FullInCycle++
                 if ($D.FullInCycleFirst -eq 0) { $D.FullInCycleFirst = $ft }
-                break
             }
         }
     }
-    $D.Cycles = $null
+    $D.MarkingEnds = $null
 
     # 並行マーキング開始時のヒープ使用率 (最大ヒープに対する割合)
     $D.IhopAvgPct = [double]::NaN; $D.IhopMaxPct = [double]::NaN
@@ -5114,20 +5154,6 @@ function Complete-GcDeep {
     $D.MixedTrend.First = [double]::NaN; $D.MixedTrend.Last = [double]::NaN
     if ($ys.Count -gt 0) { $D.MixedTrend.First = $ys[0]; $D.MixedTrend.Last = $ys[$ys.Count - 1] }
 
-    # Full GC 後のヒープ (生存データ量の実測値)
-    $D.PostFullFirst = [double]::NaN; $D.PostFullLast = [double]::NaN; $D.PostFullMax = [double]::NaN; $D.PostFullMaxTicks = [long]0
-    $D.PostFullRising = $false
-    if ($D.PostFull.Count -gt 0) {
-        $D.PostFullFirst = $D.PostFull[0][1]
-        $D.PostFullLast = $D.PostFull[$D.PostFull.Count - 1][1]
-        foreach ($pt in $D.PostFull) { if ([double]::IsNaN($D.PostFullMax) -or $pt[1] -gt $D.PostFullMax) { $D.PostFullMax = $pt[1]; $D.PostFullMaxTicks = [long]$pt[0] } }
-        if ($D.PostFull.Count -ge 3) {
-            $rising = $true
-            for ($i = 1; $i -lt $D.PostFull.Count; $i++) { if ($D.PostFull[$i][1] -le $D.PostFull[$i - 1][1]) { $rising = $false; break } }
-            $D.PostFullRising = $rising
-        }
-    }
-
     # 安全点に到達するまでの時間 (TTSP)
     $ta = $D.Ttsp.ToArray()
     [Array]::Sort($ta)
@@ -5136,6 +5162,7 @@ function Complete-GcDeep {
     $D.TtspP99 = Get-GcPercentile $ta 99
     $D.Ttsp = $null
     $D.ParEff = [double]::NaN
+    if ($D.ParEffCnt -gt 0) { $D.ParEff = $D.ParEffSum / $D.ParEffCnt }
     if ($D.ParCnt -gt 0) { $D.ParAvg = $D.ParSum / $D.ParCnt } else { $D.ParAvg = [double]::NaN }
 
     # JVM の設定 (gc,init / CommandLine flags) のヒープの構成
@@ -5158,7 +5185,6 @@ function Complete-GcDeep {
     $D.CpuAvail = 0
     $m = [regex]::Match([string]$Jvm.Cpus, '(?<t>\d+) total, (?<a>\d+) available')
     if ($m.Success) { $D.CpuAvail = [int]$m.Groups['a'].Value }
-    if ($D.Workers -gt 0 -and -not [double]::IsNaN($D.ParAvg)) { $D.ParEff = $D.ParAvg / $D.Workers * 100 }
 }
 
 function Complete-GcJvm {
@@ -5231,7 +5257,8 @@ function Complete-GcJvm {
     $hbMax = [double]::NaN; $hcMax = [double]::NaN; $humMax = [double]::NaN
     $fulls = New-Object System.Collections.Generic.List[object]
     $metaFirst = [double]::NaN; $metaLast = [double]::NaN; $metaMax = [double]::NaN; $metaCMax = [double]::NaN
-    $allocSum = 0.0; $allocMs = 0.0; $promoSum = 0.0
+    $allocSum = 0.0; $allocMs = 0.0; $allocCnt = 0
+    $promoSum = 0.0; $promoAllocSum = 0.0; $promoMs = 0.0; $promoCnt = 0
     $youngIntSum = 0.0; $youngIntCnt = 0; $lastYoungTicks = [long]0
     $evac = 0; $promoFail = 0; $cmFail = 0; $markAbort = 0; $humGc = 0; $sysGc = 0; $metaGc = 0; $lastDitch = 0; $diagGc = 0
     $evacFirst = [long]0; $sysTimes = New-Object System.Collections.Generic.List[long]
@@ -5334,7 +5361,7 @@ function Complete-GcJvm {
                 $markAbort++
                 if ($evacFirst -eq 0) { $evacFirst = $ticks }
             }
-            Add-GcDeepConc $deep $ticks $type $nn
+            Add-GcDeepConc $deep $ticks $type $flags $nn
             if ($null -ne $row) {
                 if (($flags -band $script:GF_MARKABORT) -ne 0) { $row[44] = '並行マーキング中止'; $used[44] = $true }
             }
@@ -5407,12 +5434,13 @@ function Complete-GcJvm {
         $alloc = [double]::NaN
         $interval = [double]::NaN
         if ($prevPauseTicks -gt 0) { $interval = ($ticks - $prevPauseTicks) / 10000000.0 }
-        if (-not [double]::IsNaN($hb) -and -not [double]::IsNaN($prevHa) -and $prevPauseTicks -gt 0) {
+        if (-not [double]::IsNaN($hb) -and -not [double]::IsNaN($prevHa) -and $interval -gt 0) {
             $alloc = $hb - $prevHa
             if ($alloc -lt 0) { $alloc = 0 }
             $allocSum += $alloc
             $deltaMs = ($ticks - $prevPauseTicks) / 10000.0
             $allocMs += $deltaMs
+            $allocCnt++
             # 測定した間隔を、その間隔が終わった分に載せる。速度は後で間隔の実長で割る。
             $agg[$script:GA_ALLOC] += $alloc
             $agg[$script:GA_ALLOCMS] += $deltaMs
@@ -5428,9 +5456,13 @@ function Complete-GcJvm {
                 $promo = [Math]::Max(0.0, ($yb - $ya) - ($hb - $ha))
             }
             if (-not [double]::IsNaN($promo)) {
-                $promoSum += $promo
                 $agg[$script:GA_PROMO] += $promo
                 $hasPromo = $true
+                if (-not [double]::IsNaN($alloc)) {
+                    $promoSum += $promo; $promoAllocSum += $alloc; $promoMs += $deltaMs; $promoCnt++
+                    $agg[$script:GA_PROMOMS] += $deltaMs
+                    $agg[$script:GA_PROMOMEASURED] += $promo
+                }
             }
         }
         if ($cat -eq $script:GcCatYoung -or $cat -eq $script:GcCatMixed) {
@@ -5482,7 +5514,8 @@ function Complete-GcJvm {
             if ($script:ReGcDiagCause.IsMatch($cause)) { $diagGc++ }
         }
         if ($cat -eq $script:GcCatFull) { $fulls.Add(@($ticks, $p, $cause, $type, $ha)) }
-        if (-not [double]::IsNaN($ha)) { $prevHa = $ha }
+        # ヒープ値のない停止をまたぐと、前回値と経過時間の起点がずれる。
+        $prevHa = $ha
         $prevPauseTicks = $ticks
         $agg[$script:GA_LASTT] = [double]$ticks
         Add-GcCause $causes $cat $type $cause $p $ticks
@@ -5529,8 +5562,7 @@ function Complete-GcJvm {
     }
     $elapsedMs = 0.0
     if ($last -gt $first) { $elapsedMs = ($last - $first) / 10000.0 }
-    $sorted = $pauses.ToArray()
-    [Array]::Sort($sorted)
+    $overall = Get-GcPauseStats '全体 (すべての停止)' -1 $pauses $deep.Target
     $tp = [double]::NaN
     if ($elapsedMs -gt 0) { $tp = [Math]::Max(0.0, 100 * (1 - $pauseSum / $elapsedMs)) }
 
@@ -5599,7 +5631,7 @@ function Complete-GcJvm {
         Cnt = $cnt; PauseCount = $pauses.Count; PauseSum = $pauseSum; ElapsedMs = $elapsedMs
         PauseGe200 = $pauseGe200; PauseGe500 = $pauseGe500; PauseGe1000 = $pauseGe1000
         PauseAvg = $(if ($pauses.Count -gt 0) { $pauseSum / $pauses.Count } else { [double]::NaN })
-        P50 = (Get-GcPercentile $sorted 50); P95 = (Get-GcPercentile $sorted 95); P99 = (Get-GcPercentile $sorted 99)
+        P50 = $overall.P50; P95 = $overall.P95; P99 = $overall.P99
         MaxP = $maxP; MaxPTicks = $maxPTicks; MaxPType = $maxPType; MaxPCause = $maxPCause
         MaxNF = $maxNF; MaxNFTicks = $maxNFTicks; MaxNFType = $maxNFType; MaxNFCause = $maxNFCause
         Throughput = $tp; WorstTp = $worstTp; WorstTpTicks = $worstTpTicks
@@ -5609,9 +5641,10 @@ function Complete-GcJvm {
         Slope = $slope; R2 = $r2; TrendFrom = $trendFrom; TrendTo = $trendTo; TrendSpan = $trendSpan; TrendPoints = $bx.Count
         MetaFirst = $metaFirst; MetaLast = $metaLast; MetaMax = $metaMax; MetaCMax = $metaCMax
         AllocRate = $(if ($allocMs -gt 0) { $allocSum / ($allocMs / 1000) } else { [double]::NaN }); AllocPeak = $allocPeak; AllocPeakTicks = $allocPeakTicks
-        AllocSum = $allocSum
-        # 昇格速度の分母は割り当て速度と同じ測定間隔。ログ全体の経過時間で割ると、ヒープを測れなかった停止の分だけ割合が小さくなる。
-        PromoRate = $(if ($allocMs -gt 0 -and $hasPromo) { $promoSum / ($allocMs / 1000) } else { [double]::NaN }); PromoSum = $promoSum
+        AllocSum = $allocSum; AllocCnt = $allocCnt; AllocMs = $allocMs
+        # 昇格速度・割合は、同じ間隔で割り当て量と昇格量の両方を測定できた標本に限る。
+        PromoRate = $(if ($promoMs -gt 0) { $promoSum / ($promoMs / 1000) } else { [double]::NaN }); PromoSum = $promoSum
+        PromoAllocRate = $(if ($promoMs -gt 0) { $promoAllocSum / ($promoMs / 1000) } else { [double]::NaN }); PromoAllocSum = $promoAllocSum; PromoCnt = $promoCnt
         YoungInterval = $(if ($youngIntCnt -gt 0) { $youngIntSum / $youngIntCnt } else { [double]::NaN })
         Evac = $evac; EvacFirst = $evacFirst; PromoFail = $promoFail; CmFail = $cmFail; MarkAbort = $markAbort
         HumGc = $humGc; SysGc = $sysGc; SysTimes = $sysTimes; MetaGc = $metaGc; LastDitch = $lastDitch; DiagGc = $diagGc
@@ -5621,7 +5654,7 @@ function Complete-GcJvm {
         NoTime = $noTime; Fulls = $fulls
     }
     $Jvm.Stats = $st
-    Complete-GcDeep $deep $Jvm $st
+    Complete-GcDeep $deep $Jvm $st $overall
     $Jvm.Deep = $deep
     $Jvm.HasAlloc = $hasAlloc; $Jvm.HasPromo = $hasPromo; $Jvm.HasMeta = $hasMeta; $Jvm.HasGen = $hasGen; $Jvm.HasHum = $hasHum
     $Jvm.HasCpu = $hasCpu; $Jvm.HasSp = ($spCnt -gt 0)
@@ -5903,10 +5936,10 @@ function Get-GcFindings {
                 'ヒープサイズ (Young 領域のサイズ) を大きくすると、GC の回数を減らせます。', ''))
     }
     $promoShare = [double]::NaN
-    if ($st.AllocSum -gt 0) { $promoShare = $st.PromoSum / $st.AllocSum * 100 }
-    if (-not [double]::IsNaN($st.PromoRate) -and -not [double]::IsNaN($st.AllocRate) -and $st.AllocRate -ge 1 -and $st.PromoSum -ge 100 -and $promoShare -ge 20) {
+    if ($st.PromoAllocSum -gt 0) { $promoShare = $st.PromoSum / $st.PromoAllocSum * 100 }
+    if (-not [double]::IsNaN($st.PromoRate) -and -not [double]::IsNaN($st.PromoAllocRate) -and $st.PromoAllocRate -ge 1 -and $st.PromoSum -ge 100 -and $promoShare -ge 20) {
         $list.Add(@($script:SevNote, 'Old 領域への昇格が多い',
-                ('ヒープの前後を測定できた GC の間隔で、割り当て量は {0} MB、そのうち Young GC で Old 領域へ昇格した量は {1} MB ({2}%) です。同じ間隔の平均は、割り当て速度 {3} MB/秒、昇格速度 {4} MB/秒です。割合は経過時間ではなく割り当て量に対する値です。' -f (Format-GcNum $st.AllocSum 0), (Format-GcNum $st.PromoSum 0), (Format-GcNum $promoShare 0), (Format-GcNum $st.AllocRate 1), (Format-GcNum $st.PromoRate 2)),
+                ('ヒープの前後を測定できた GC の間隔で、割り当て量は {0} MB、そのうち Young GC で Old 領域へ昇格した量は {1} MB ({2}%) です。同じ間隔の平均は、割り当て速度 {3} MB/秒、昇格速度 {4} MB/秒です。割合は経過時間ではなく割り当て量に対する値です。' -f (Format-GcNum $st.PromoAllocSum 0), (Format-GcNum $st.PromoSum 0), (Format-GcNum $promoShare 0), (Format-GcNum $st.PromoAllocRate 1), (Format-GcNum $st.PromoRate 2)),
                 '短時間で不要になるオブジェクトが Old 領域に移動している (Survivor 領域が小さい、または一定時間保持されるデータが多い) 可能性があります。Old 領域が早く埋まり、Mixed / Full GC が増える原因になります。',
                 'Young 領域・Survivor 領域のサイズ (-XX:SurvivorRatio、-XX:MaxTenuringThreshold) の見直しを検討してください。', ''))
     }
@@ -6114,8 +6147,8 @@ function Get-GcSeriesRows {
             }
             if ($j.HasPromo) {
                 $r[29] = $acc[$script:GA_PROMO]
-                $measuredMs = $acc[$script:GA_ALLOCMS]
-                if ($measuredMs -gt 0) { $r[30] = $acc[$script:GA_PROMO] / ($measuredMs / 1000) }
+                $measuredMs = $acc[$script:GA_PROMOMS]
+                if ($measuredMs -gt 0) { $r[30] = $acc[$script:GA_PROMOMEASURED] / ($measuredMs / 1000) }
             }
             if ($j.HasCpu) { $r[31] = $acc[$script:GA_USER]; $r[32] = $acc[$script:GA_SYS]; $r[33] = $acc[$script:GA_REAL] }
             $r[34] = [int]$acc[$script:GA_EVAC]; $r[35] = [int]$acc[$script:GA_HUMGC]; $r[36] = [int]$acc[$script:GA_SYSGC]
@@ -6135,7 +6168,7 @@ function Get-GcSeriesRows {
             if ($j.HasSp) { $r[44] = Get-GcCellValue $acc[$script:GA_TTSPMAX] }
             if ($null -ne $bAcc) {
                 $aa = $null
-                if ($bAcc.TryGetValue($bs, [ref]$aa)) { $r[45] = $aa[0]; $r[46] = $aa[1] } else { $r[45] = 0; $r[46] = 0 }
+                if ($bAcc.TryGetValue($bs, [ref]$aa)) { $r[45] = $aa[0]; $r[46] = $aa[1] }
             }
             if ($null -ne $j.Deep) { $r[47] = Get-GcCellValue $j.Deep.Target }
             $rows.Add($r)
@@ -6690,7 +6723,7 @@ function Get-GcChartSummaries {
 
     # 5. 割り当て速度・昇格速度 (MB/秒)
     $promoShare = [double]::NaN
-    if ($st.AllocSum -gt 0) { $promoShare = $st.PromoSum / $st.AllocSum * 100.0 }
+    if ($st.PromoAllocSum -gt 0) { $promoShare = $st.PromoSum / $st.PromoAllocSum * 100.0 }
     if ([double]::IsNaN($st.AllocRate) -and [double]::IsNaN($st.PromoRate)) {
         $out[5] = & $mkItem -1 '前後ヒープを測定できた連続 GC (2 回以上) がないため、割り当て速度・昇格速度のグラフは空です。' '連続したヒープ測定記録がないため評価できません。'
     }
@@ -6720,7 +6753,7 @@ function Get-GcChartSummaries {
         $rText = ($rp.ToArray() -join ' ／ ') + '。'
 
         $hasHighAlloc = (-not [double]::IsNaN($st.AllocRate) -and $st.AllocRate -ge 1000)
-        $hasHighPromo = (-not [double]::IsNaN($st.PromoRate) -and -not [double]::IsNaN($st.AllocRate) -and $st.AllocRate -ge 1 -and $st.PromoSum -ge 100 -and -not [double]::IsNaN($promoShare) -and $promoShare -ge 20)
+        $hasHighPromo = (-not [double]::IsNaN($st.PromoRate) -and -not [double]::IsNaN($st.PromoAllocRate) -and $st.PromoAllocRate -ge 1 -and $st.PromoSum -ge 100 -and -not [double]::IsNaN($promoShare) -and $promoShare -ge 20)
         $ep = New-Object System.Collections.Generic.List[string]
         if ($hasHighAlloc) {
             $ep.Add(('割り当て速度が平均 {0} MB/秒と高めです (目安: 1,000 MB/秒以上で注意)。一時オブジェクトの大量生成がないか確認してください。' -f (Format-GcNum $st.AllocRate 0)))
@@ -6932,8 +6965,16 @@ function Get-GcInsights {
         $lv = [Math]::Max($lv, $sevLong)
         $ev = ('停止 {0:N0} 回 ／ P50 {1} ms ／ P90 {2} ms ／ P99 {3} ms ／ 最大 {4} ms ／ 目標 {5} ms 超過 {6:N0} 回 ({7}%)' -f $overall.Cnt, (& $fmt $overall.P50 1), (& $fmt $overall.P90 1), (& $fmt $overall.P99 1), (& $fmt $overall.Max 1), (& $fmt $target 0), $overall.Over, (& $fmt $ovPct 2))
         $dis = New-Object System.Collections.Generic.List[string]
+        if ($overall.Sum -gt 0) {
+            $timeShare = $overall.OverSum / $overall.Sum * 100
+            $ev += (' ／ 目標を超えた停止の累計 {0} ms (全停止時間の {1}%)' -f (& $fmt $overall.OverSum 1), (& $fmt $timeShare 1))
+            if ($overall.Over -gt 0 -and $timeShare -ge 50 -and $ovPct -lt 50) {
+                $dis.Add(('回数では {0}% の目標超過が、停止時間の {1}% を占めています。頻度より長い停止の原因を優先して確認してください。' -f (& $fmt $ovPct 1), (& $fmt $timeShare 1)))
+            }
+        }
+        if ($overall.Cnt -lt 100) { $dis.Add('停止が 100 回未満のため、nearest-rank 法の P99 は最大値と同じです。') }
         if ($overall.P99 -le $target) { $dis.Add(('停止時間の 99% は {0} ms 以下で、目標 {1} ms の範囲に収まっています。' -f (& $fmt $overall.P99 1), (& $fmt $target 0))) }
-        else { $dis.Add(('停止時間の上位 1% (P99) が {0} ms で、目標 {1} ms を超えています。この停止の間は、すべてのリクエストの処理が止まります。' -f (& $fmt $overall.P99 1), (& $fmt $target 0))) }
+        else { $dis.Add(('P99 は {0} ms で、目標 {1} ms を超えています。停止と重なったリクエストでは JVM 内の処理が待たされる可能性があります。' -f (& $fmt $overall.P99 1), (& $fmt $target 0))) }
         if ($ovPct -ge $R.TargetExceedNotePct) { $dis.Add(('目標を超えた停止が {0}% あり、目標の設定に対して GC の負荷が高い状態です。' -f (& $fmt $ovPct 1))) }
         if ($sevLong -ge 1) { $dis.Add(('Full GC 以外の最大停止が {0} ms で、GC所見の「停止時間が長い」に該当します (少数の停止でも、その時刻のリクエストはタイムアウトの危険があります)。' -f (& $fmt $st.MaxNF 1))) }
         if ($overall.P99 -gt 0 -and $overall.Max -ge 5 * $overall.P99) {
@@ -7036,8 +7077,11 @@ function Get-GcInsights {
 
     # ----- 4. Full GC と Full GC 後のヒープ -----
     $nFull = $c[$script:GcCatFull]
-    $thr = ('G1 / CMS の Full GC: 重大 (System.gc()・診断操作のみは注意。GC所見と同じ) ／ Full GC 後のヒープが最大ヒープの {0}% 以上: 警告、{1}% 以上: 重大 ／ 3 回以上連続で Full GC 後のヒープが増加: 警告' -f (& $fmt $R.FullLiveWarnPct 0), (& $fmt $R.FullLiveCritPct 0))
-    if ($nFull -eq 0) {
+    $thr = ('G1 / CMS の Full GC: 重大 (System.gc()・診断操作のみは注意。GC所見と同じ) ／ Full GC 後のヒープが最大ヒープの {0}% 以上: 警告、{1}% 以上: 重大 ／ 同一稼働区間で 3 回以上連続して Full GC 後の使用量が増加: 警告' -f (& $fmt $R.FullLiveWarnPct 0), (& $fmt $R.FullLiveCritPct 0))
+    if ($nFull -eq 0 -and $overall.Cnt -eq 0) {
+        & $add 'full' 'Full GC と Full GC 後のヒープ' -1 'GC 停止の記録なし' $thr '対象期間内に GC 停止の測定値がないため、Full GC の発生状況は評価できません。' '-'
+    }
+    elseif ($nFull -eq 0) {
         & $add 'full' 'Full GC と Full GC 後のヒープ' 0 'Full GC 0 回' $thr '対象期間内に Full GC は発生していません。' '-'
     }
     else {
@@ -7045,17 +7089,24 @@ function Get-GcInsights {
         $ev = New-Object System.Collections.Generic.List[string]
         $ev.Add(('Full GC {0:N0} 回' -f $nFull))
         $dis = New-Object System.Collections.Generic.List[string]
-        if (-not [double]::IsNaN($d.PostFullMax)) {
+        if ($d.FullPairCnt -gt 0) {
+            $ev.Add(('前後のヒープを測定 {0:N0}/{1:N0} 回 ／ 正味の回収量 平均 {2} MB ／ 使用量の減少なし {3:N0} 回' -f $d.FullPairCnt, $nFull,
+                (& $fmt ($d.FullReclaimSum / $d.FullPairCnt) 1), $d.FullNoReductionCnt))
+            if ($d.FullBeforeSum -gt 0) { $ev.Add(('GC 前の使用量に対する正味の回収率 {0}%' -f (& $fmt ($d.FullReclaimSum / $d.FullBeforeSum * 100) 1))) }
+            if ($d.FullNoReductionCnt -gt 0) { $dis.Add('使用量の減少が見えない Full GC がありました。回収後の使用量の推移とログの容量値の丸めを考慮し、保持データの増加が続くかを確認してください。') }
+        }
+        else { $ev.Add('前後のヒープを測定できた回なし') }
+        if ($d.PostFullCnt -gt 0) {
             $ev.Add(('Full GC 後のヒープ 初回 {0} MB → 最後 {1} MB ／ 最大 {2} MB{3} ({4})' -f (& $fmt $d.PostFullFirst 1), (& $fmt $d.PostFullLast 1), (& $fmt $d.PostFullMax 1), (& $pct $d.PostFullMax), (Format-GcTime $d.PostFullMaxTicks)))
             if ($hasHeapMax) {
                 $lp = $d.PostFullMax / $heapMax * 100
                 if ($lp -ge $R.FullLiveCritPct) { $lv = [Math]::Max($lv, 3); $dis.Add(('Full GC の後でもヒープの {0}% が使用中で、回収できない生存データが最大ヒープに近づいています (ヒープ不足またはメモリリーク)。' -f (& $fmt $lp 1))) }
                 elseif ($lp -ge $R.FullLiveWarnPct) { $lv = [Math]::Max($lv, 2); $dis.Add(('Full GC の後でもヒープの {0}% が使用中で、生存データに対してヒープの余裕が少ない状態です。' -f (& $fmt $lp 1))) }
-                else { $dis.Add(('Full GC 後のヒープ (生存データの実測値) は最大ヒープの {0}% で、ヒープの大きさ自体は不足していません。Full GC は一時的な大量の割り当て・Humongous・マーキングの遅れなどで発生した可能性があります。' -f (& $fmt $lp 1))) }
+                else { $dis.Add(('Full GC 後のヒープ (生存データの実測値) は最大ヒープの {0}% です。この測定値だけでは継続的なヒープ圧迫を裏付けられません。割り当ての急増や Humongous 領域、並行サイクルの状況を確認してください。' -f (& $fmt $lp 1))) }
             }
-            if ($d.PostFullRising) {
+            if ($d.FullLongestRise -ge 3) {
                 $lv = [Math]::Max($lv, 2)
-                $dis.Add(('Full GC 後のヒープが {0} 回連続で増加しており、回収できないデータが増え続けています (メモリリークの可能性)。' -f $d.PostFull.Count))
+                $dis.Add(('同一の JVM 稼働区間で、Full GC 後の使用量が最大 {0} 回連続で増加しました。同程度の負荷でも増加が続く場合は、クラス別の保持量を比較してください。' -f $d.FullLongestRise))
             }
         }
         if ($d.FpCnt -gt 0) {
@@ -7070,7 +7121,7 @@ function Get-GcInsights {
         if ($d.FullInCycle -gt 0) {
             $lv = [Math]::Max($lv, 3)
             $ev.Add(('並行サイクルの途中の Full GC {0} 回 (初回 {1})' -f $d.FullInCycle, (Format-GcTime $d.FullInCycleFirst)))
-            $dis.Add('並行マーキングが終わる前にヒープが枯渇して Full GC になっています (マーキングの開始が遅い、またはマーキングが遅い)。')
+            $dis.Add('Full GC は並行マーキングサイクルの記録区間内に発生しています。直前のヒープ使用率と Full GC の原因を照合してください。')
         }
         $fi = Get-GcFullGcSummary $Jvm
         $causeParts = @($fi.ByCause.Keys | ForEach-Object { '{0} {1} 回' -f $_, $fi.ByCause[$_] })
@@ -7112,20 +7163,21 @@ function Get-GcInsights {
     }
 
     # ----- 7. 並行マーキング (並行サイクル) -----
-    $thr = ('並行マーキングの中止・マーキング中の Full GC: 重大 ／ 並行サイクルの最大 {0} 秒以上: 注意 ／ マーキング開始時のヒープ使用率 (平均) {1}% 以上: 注意' -f (& $fmt $R.ConcCycleNoteSec 0), (& $fmt $R.IhopNotePct 0))
+    $thr = ('並行マーキングの中止・マーキングサイクル中の Full GC: 重大 ／ 並行サイクルの最大 {0} 秒以上: 注意 ／ 開始時の全ヒープ使用率 (平均) {1}% 以上: 注意' -f (& $fmt $R.ConcCycleNoteSec 0), (& $fmt $R.IhopNotePct 0))
     if (-not $isG1) {
         & $add 'conc' '並行マーキング (並行サイクル)' -1 '-' $thr ('{0} のため対象外です (G1 の並行サイクルで判定します)。' -f $Jvm.Gc) '-'
     }
-    elseif ($d.ConcDurStats.Cnt -eq 0 -and $c[$script:GcCatConcPause] -eq 0) {
-        $msg = '並行サイクル (Concurrent Mark Cycle) は発生していません。Old 領域の使用率がマーキングの開始しきい値 (IHOP) に達していないことを示します。'
-        $lvc = 0
-        if ($c[$script:GcCatFull] -gt 0 -or $st.Evac -gt 0) { $msg += ' ただし Full GC・退避失敗が発生しているため、マーキングが開始される前にヒープが不足した可能性があります。'; $lvc = 1 }
+    elseif ($d.ConcDurStats.Cnt -eq 0 -and $c[$script:GcCatConcPause] -eq 0 -and $st.MarkAbort -eq 0) {
+        $msg = '対象期間内に並行サイクルの要約行を確認できません。ログの出力設定、ローテーション、期間端での記録切れを確認してください。'
+        $lvc = -1
+        if ($c[$script:GcCatFull] -gt 0 -or $st.Evac -gt 0) { $msg += ' Full GC・退避失敗は記録されているため、その直前のログで並行マーキングの開始有無を確認してください。'; $lvc = 1 }
         & $add 'conc' '並行マーキング (並行サイクル)' $lvc '並行サイクル 0 回' $thr $msg '-'
     }
     else {
         $cs = $d.ConcDurStats; $ms = $d.ConcMarkStats
         $ev = New-Object System.Collections.Generic.List[string]
-        $ev.Add(('並行サイクル {0:N0} 回 (P50 {1} ms・最大 {2} ms)' -f $cs.Cnt, (& $fmt $cs.P50 0), (& $fmt $cs.Max 0)))
+        if ($cs.Cnt -gt 0) { $ev.Add(('所要時間の記録あり {0:N0} 回 (P50 {1} ms・最大 {2} ms)' -f $cs.Cnt, (& $fmt $cs.P50 0), (& $fmt $cs.Max 0))) }
+        else { $ev.Add('並行サイクル全体の所要時間の記録なし') }
         if ($ms.Cnt -gt 0) { $ev.Add(('Concurrent Mark P50 {0} ms・最大 {1} ms' -f (& $fmt $ms.P50 0), (& $fmt $ms.Max 0))) }
         if ($d.ConcRebuildStats.Cnt -gt 0) { $ev.Add(('Rebuild Remembered Sets 最大 {0} ms' -f (& $fmt $d.ConcRebuildStats.Max 0))) }
         if (-not [double]::IsNaN($d.IhopAvgPct)) { $ev.Add(('マーキング開始時のヒープ使用率 平均 {0}%・最大 {1}% ({2:N0} 回)' -f (& $fmt $d.IhopAvgPct 1), (& $fmt $d.IhopMaxPct 1), $d.IhopCnt)) }
@@ -7137,12 +7189,12 @@ function Get-GcInsights {
         if ($d.ConcUndo -gt 0) { $ev.Add(('Concurrent Undo Cycle {0:N0} 回' -f $d.ConcUndo)) }
         $lv = 0
         $dis = New-Object System.Collections.Generic.List[string]
-        if ($st.MarkAbort -gt 0) { $lv = 3; $dis.Add('並行マーキングが Full GC により中止されています。') }
-        if ($d.FullInCycle -gt 0) { $lv = 3; $dis.Add(('並行サイクルの途中で Full GC が {0} 回発生しており、マーキングがヒープの消費に追いついていません。' -f $d.FullInCycle)) }
+        if ($st.MarkAbort -gt 0) { $lv = 3; $dis.Add('並行マーキングの中止が記録されています。同時刻の Full GC や直前の退避失敗を確認してください。') }
+        if ($d.FullInCycle -gt 0) { $lv = 3; $dis.Add(('並行マーキングサイクル中に Full GC が {0} 回発生しています。ヒープ消費の速さ、マーキングの進み方、Full GC の発生原因を照合してください。' -f $d.FullInCycle)) }
         if ($cs.Max -ge $R.ConcCycleNoteSec * 1000) { $lv = [Math]::Max($lv, 1); $dis.Add(('並行サイクルが最大 {0} 秒かかっています ({1})。マーキングが長いと、その間に Old 領域が埋まり退避失敗・Full GC の危険が高まります。' -f (& $fmt ($cs.Max / 1000) 1), (Format-GcTime $d.ConcMaxTicks))) }
-        if (-not [double]::IsNaN($d.IhopAvgPct) -and $d.IhopAvgPct -ge $R.IhopNotePct) { $lv = [Math]::Max($lv, 1); $dis.Add(('マーキングはヒープ使用率が平均 {0}% になってから開始しており、開始が遅い可能性があります。' -f (& $fmt $d.IhopAvgPct 1))) }
+        if (-not [double]::IsNaN($d.IhopAvgPct) -and $d.IhopAvgPct -ge $R.IhopNotePct) { $lv = [Math]::Max($lv, 1); $dis.Add(('開始時の全ヒープ使用率は平均 {0}% です。Old 領域を基準とする IHOP の設定値とは分母が異なるため、実際の開始条件は gc+ihop の記録で確認してください。' -f (& $fmt $d.IhopAvgPct 1))) }
         if ($d.MixedPhases -eq 0 -and $cs.Cnt -gt 0) { $dis.Add('並行サイクルの後に Mixed GC が発生していません (回収する価値のある Old 領域が少ない、または Concurrent Undo Cycle)。') }
-        if ($dis.Count -eq 0) { $dis.Add('並行マーキングは完了しており、中止・マーキング中の Full GC はありません。') }
+        if ($dis.Count -eq 0) { $dis.Add('観測した範囲では並行マーキングの中止やサイクル中の Full GC は記録されていません。') }
         & $add 'conc' '並行マーキング (並行サイクル)' $lv ($ev -join ' ／ ') $thr ($dis -join ' ') 'マーキングが間に合わない場合は -XX:InitiatingHeapOccupancyPercent を下げる (または -XX:-G1UseAdaptiveIHOP を確認)、-XX:ConcGCThreads を増やす、ECS タスクの CPU を確認してください。'
     }
 
@@ -7223,10 +7275,17 @@ function Get-GcInsights {
     }
     else {
         $lv = [Math]::Max(0, (Get-GcFindingSev $Jvm @('割り当て速度が高い', 'Young GC の頻度が高い', 'Old 領域への昇格が多い')))
-        $ev = ('割り当て 平均 {0} MB/秒・1 分ごとの最大 {1} MB/秒 ({2}) ／ Young GC の間隔 平均 {3} 秒' -f (& $fmt $st.AllocRate 1), (& $fmt $st.AllocPeak 1), (Format-GcTime $st.AllocPeakTicks), (& $fmt $st.YoungInterval 2))
-        if ($Jvm.HasPromo -and $st.AllocSum -gt 0) { $ev += (' ／ 昇格 平均 {0} MB/秒 (割り当て量の {1}%)' -f (& $fmt $st.PromoRate 2), (& $fmt ($st.PromoSum / $st.AllocSum * 100) 1)) }
-        $dis = '割り当て速度・昇格の割合はしきい値未満で、Young 領域で多くのオブジェクトが回収されています。'
+        $ev = ('割り当て 平均 {0} MB/秒・1 分ごとの最大 {1} MB/秒 ({2}) ／ 測定間隔 {3:N0} 件 (計 {4} 秒)' -f (& $fmt $st.AllocRate 1), (& $fmt $st.AllocPeak 1),
+            (Format-GcTime $st.AllocPeakTicks), $st.AllocCnt, (& $fmt ($st.AllocMs / 1000) 1))
+        if (-not [double]::IsNaN($st.YoungInterval)) { $ev += (' ／ Young / Mixed GC の間隔 平均 {0} 秒' -f (& $fmt $st.YoungInterval 2)) }
+        if ($st.PromoCnt -gt 0) {
+            $ev += (' ／ 昇格 平均 {0} MB/秒 (両方を測定した間隔 {1:N0} 件)' -f (& $fmt $st.PromoRate 2), $st.PromoCnt)
+            if ($st.PromoAllocSum -gt 0) { $ev += (' ／ 同じ間隔の昇格量 ÷ 割り当て量 {0}%' -f (& $fmt ($st.PromoSum / $st.PromoAllocSum * 100) 1)) }
+        }
+        else { $ev += ' ／ 昇格速度の測定に必要な組み合わせなし' }
+        $dis = '測定できた間隔では、割り当て・昇格のしきい値に該当する指標はありません。'
         if ($lv -gt 0) { $dis = '割り当てまたは昇格が多い状態です。昇格が多いと Old 領域が早く埋まり、並行マーキング・Mixed GC の頻度が上がります。詳細は GC所見シートを参照してください。' }
+        $dis += ' 割り当て速度は連続する停止間のヒープ使用量の差に基づく推定です。並行回収がある場合は実際の割り当て量より小さくなることがあります。'
         & $add 'alloc' '割り当て速度・昇格 (Young 領域の使われ方)' $lv $ev $thr $dis 'GCグラフの「割り当て速度・昇格速度」で、負荷 (リクエスト数) との対応を確認してください。'
     }
 
@@ -7260,7 +7319,7 @@ function Get-GcInsights {
     }
 
     # ----- 13. CPU 時間と並列度 -----
-    $thr = ('50 ms 以上の停止の 10% 以上で User + Sys < Real × 0.9: 警告 ／ Sys が User の 30% 以上: 注意 (GC所見と同じ) ／ 並列度 ÷ 並列ワーカー数 {0}% 未満: 注意' -f (& $fmt $R.ParallelEffNotePct 0))
+    $thr = ('50 ms 以上の停止の 10% 以上で User + Sys < Real × 0.9: 警告 ／ Sys が User の 30% 以上: 注意 (GC所見と同じ) ／ 停止ごとの並列度 ÷ 実ワーカー数の平均が {0}% 未満: 注意' -f (& $fmt $R.ParallelEffNotePct 0))
     if (-not $Jvm.HasCpu) {
         & $add 'cpu' 'GC の CPU 時間と並列度' -1 '-' $thr 'CPU 時間 (gc+cpu の User= Sys= Real= の行) がないため判定できません。' '-Xlog:gc* (gc+cpu=info を含む) で出力すると判定できます。'
     }
@@ -7271,13 +7330,16 @@ function Get-GcInsights {
         if (-not [double]::IsNaN($d.ParAvg)) {
             $ev += (' ／ 50 ms 以上の停止の並列度 (User+Sys)/Real 平均 {0} 倍' -f (& $fmt $d.ParAvg 2))
             if (-not [double]::IsNaN($d.ParEff)) {
-                $ev += (' (並列ワーカー {0} に対して {1}%)' -f $d.Workers, (& $fmt $d.ParEff 0))
-                if ($d.ParEff -lt $R.ParallelEffNotePct) { $lv = [Math]::Max($lv, 1); $dis.Add(('長い停止で GC スレッドの並列度が並列ワーカー数の {0}% にとどまっており、CPU の割り当て不足 (ECS の CPU 制限・スロットリング) やスレッド間の処理の偏りの可能性があります。' -f (& $fmt $d.ParEff 0))) }
+                $ev += (' ／ 実ワーカー数で割った並列度 平均 {0}% (記録あり {1:N0}/{2:N0} 回)' -f (& $fmt $d.ParEff 1), $d.ParEffCnt, $d.ParCnt)
+                if ($d.ParEff -lt $R.ParallelEffNotePct) { $lv = [Math]::Max($lv, 1); $dis.Add(('長い停止の CPU 時間を実際のワーカー数で割った割合は平均 {0}% です。直列フェーズやワーカー間の偏り、CPU 待ちでも低くなります。フェーズの内訳と、その時刻の CPU 制限・スロットリングを照合してください。' -f (& $fmt $d.ParEff 0))) }
             }
         }
         if ($dis.Count -eq 0) {
-            if ($lv -gt 0) { $dis.Add('CPU 不足またはカーネル時間の問題が見られます。詳細は GC所見シートを参照してください。') } else { $dis.Add('GC スレッドは CPU を使えており、CPU 不足の兆候は見られません。') }
+            if ($lv -gt 0) { $dis.Add('CPU 待ちまたはカーネル時間のしきい値に該当します。GC所見シートに根拠を記載しています。') }
+            elseif ($d.ParCnt -gt 0) { $dis.Add('記録された CPU 時間に、CPU 待ち・カーネル時間のしきい値に該当する兆候はありません。') }
         }
+        if ($d.ParEffCnt -eq 0) { $dis.Add('50 ms 以上の停止で CPU 時間と実ワーカー数が揃う記録がなく、ワーカー数に対する並列度は評価できません。') }
+        if ($d.ParCnt -eq 0 -and $lv -eq 0) { $lv = -1 }
         & $add 'cpu' 'GC の CPU 時間と並列度' $lv $ev $thr ($dis -join ' ') '停止が長かった時刻の ECS タスクの CPU 使用率・スロットリング (CloudWatch の CPUUtilization・cpu_throttled) を確認してください。'
     }
 
@@ -7330,14 +7392,17 @@ function Get-GcInsights {
     else { & $add 'restart' 'JVM の再起動' 0 '再起動 0 回' $thr '対象期間内に JVM の再起動はありません。' '-' }
 
     # ----- 17. access_log (同じ ECS タスク) との突合せ -----
-    $thr = ('GC 高負荷区間 = {0}区間内の最大停止 {1} ms 以上、または Full GC・退避失敗あり ／ GC 高負荷区間の 5xx の割合がその他の区間の {2} 倍以上 かつ 5xx {3} 件以上: 注意' -f $UnitText, (& $fmt $R.CorrPauseMs 0), (& $fmt $R.Corr5xxRatio 1), [int]$R.Corr5xxMin)
+    $thr = ('GC 高負荷区間 = {0}区間内の最大停止 {1} ms 以上、または Full GC・退避失敗あり ／ 両群にリクエストがあり、高負荷区間の 5xx 率が比較先より高く、{2} 倍以上かつ 5xx {3} 件以上: 注意' -f $UnitText, (& $fmt $R.CorrPauseMs 0), (& $fmt $R.Corr5xxRatio 1), [int]$R.Corr5xxMin)
     $hasAcc = $false
     for ($b = 0; $b -lt $Jvm.SeriesCount; $b++) { if ($null -ne $SeriesRows[$Jvm.SeriesFirst + $b][45]) { $hasAcc = $true; break } }
-    if (-not $hasAcc) {
-        & $add 'corr' 'access_log との突合せ (同じ ECS タスク・同じ区間)' -1 '-' $thr '同じ ECS タスクの access_log の集計がないため、GC の停止とリクエスト・5xx の関係を判定できません。' '-Section に task を含めて (画面では「タスク負荷分散」もチェックして) 実行すると、同じ ECS タスクの access_log の区間ごとのリクエスト数・5xx と突き合わせます。'
+    if ($Jvm.UptimeOnly) {
+        & $add 'corr' 'access_log との突合せ (同じ ECS タスク・同じ区間)' -1 'GC 時刻に ZIP 更新日時からの推定を含む' $thr 'GC と access_log の時刻を同じ区間で比較できる精度が確認できません。' 'GC ログに time デコレーターを追加し、access_log と同じタイムゾーンで出力してください。'
+    }
+    elseif (-not $hasAcc) {
+        & $add 'corr' 'access_log との突合せ (同じ ECS タスク・同じ区間)' -1 '-' $thr 'GC の時系列と重なる同一タスクの access_log の記録がなく、リクエスト・5xx の関係を評価できません。' '-Section に task を含めて (画面では「タスク負荷分散」もチェックして) 実行すると、同じ ECS タスクの access_log の区間ごとのリクエスト数・5xx と突き合わせます。'
     }
     else {
-        $hReq = 0L; $h5 = 0L; $hN = 0; $oReq = 0L; $o5 = 0L; $oN = 0
+        $hReq = 0L; $h5 = 0L; $hN = 0; $hWithReq = 0; $oReq = 0L; $o5 = 0L; $oN = 0; $oWithReq = 0
         $hot = New-Object System.Collections.Generic.List[string]
         for ($b = 0; $b -lt $Jvm.SeriesCount; $b++) {
             $row = $SeriesRows[$Jvm.SeriesFirst + $b]
@@ -7345,24 +7410,45 @@ function Get-GcInsights {
             $heavy = (($null -ne $row[13] -and [double]$row[13] -ge $R.CorrPauseMs) -or [int]$row[8] -gt 0 -or [int]$row[34] -gt 0)
             if ($heavy) {
                 $hN++; $hReq += $req; $h5 += $e5
-                if ($hot.Count -lt 5) { $hot.Add(('{0} (最大停止 {1} ms・リクエスト {2:N0}・5xx {3:N0})' -f ([datetime]$row[4]).ToString('MM/dd HH:mm'), (Format-GcNum ([double]$row[13]) 0), $req, $e5)) }
+                if ($req -gt 0) { $hWithReq++ }
+                if ($hot.Count -lt 5) {
+                    $maxText = '最大停止の記録なし'
+                    if ($null -ne $row[13]) { $maxText = ('最大停止 {0} ms' -f (& $fmt $row[13] 0)) }
+                    $reqText = 'リクエスト記録なし'
+                    if ($req -gt 0) { $reqText = ('リクエスト {0:N0}・5xx {1:N0}' -f $req, $e5) }
+                    $hot.Add(('{0} ({1}・{2})' -f ([datetime]$row[4]).ToString('MM/dd HH:mm'), $maxText, $reqText))
+                }
             }
-            else { $oN++; $oReq += $req; $o5 += $e5 }
+            else {
+                $oN++; $oReq += $req; $o5 += $e5
+                if ($req -gt 0) { $oWithReq++ }
+            }
         }
         $hRate = [double]::NaN; $oRate = [double]::NaN
         if ($hReq -gt 0) { $hRate = $h5 / $hReq * 100 }
         if ($oReq -gt 0) { $oRate = $o5 / $oReq * 100 }
-        $ev = ('GC 高負荷区間 {0:N0} 区間: リクエスト {1:N0}・5xx {2:N0} ({3}%) ／ その他 {4:N0} 区間: リクエスト {5:N0}・5xx {6:N0} ({7}%)' -f $hN, $hReq, $h5, (& $fmt $hRate 2), $oN, $oReq, $o5, (& $fmt $oRate 2))
-        if ($hot.Count -gt 0) { $ev += (' ／ 高負荷区間: ' + ($hot -join '、')) }
-        $lv = 0
-        $dis = ''
-        if ($hN -eq 0) { $dis = 'GC 高負荷区間はなく、GC の停止による 5xx の増加は見られません。' }
-        elseif ($h5 -ge [int]$R.Corr5xxMin -and -not [double]::IsNaN($hRate) -and ([double]::IsNaN($oRate) -or $oRate -eq 0 -or $hRate -ge $oRate * $R.Corr5xxRatio)) {
-            $lv = 1
-            $dis = ('GC 高負荷区間の 5xx の割合 ({0}%) が、その他の区間 ({1}%) より高く、GC の停止がエラー (タイムアウト等) の一因になっている可能性があります (同じ区間に起きたことを示すもので、因果関係は MW_エラー一覧・server.log で確認が必要です)。' -f (& $fmt $hRate 2), (& $fmt $oRate 2))
+        $hRateText = ''; $oRateText = ''
+        if ($hReq -gt 0) { $hRateText = (' ({0}%)' -f (& $fmt $hRate 2)) }
+        if ($oReq -gt 0) { $oRateText = (' ({0}%)' -f (& $fmt $oRate 2)) }
+        $ev = ('高負荷 {0:N0} 区間 (リクエストあり {1:N0}) ／ リクエスト {2:N0}・5xx {3:N0}{4} ／ その他 {5:N0} 区間 (リクエストあり {6:N0}) ／ リクエスト {7:N0}・5xx {8:N0}{9}' -f
+            $hN, $hWithReq, $hReq, $h5, $hRateText, $oN, $oWithReq, $oReq, $o5, $oRateText)
+        if ($hot.Count -gt 0) { $ev += (' ／ 高負荷区間 (先頭 {0:N0} 件) : {1}' -f $hot.Count, ($hot -join '、')) }
+        $lv = -1
+        if ($hN -eq 0) { $dis = '観測期間内に比較基準を満たす GC 高負荷区間がありません。' }
+        elseif ($hReq -eq 0) { $dis = '高負荷区間に比較できるリクエストがありません。' }
+        elseif ($oReq -eq 0) { $dis = '比較先の区間にリクエストがなく、5xx 率の差を判定できません。' }
+        else {
+            $lv = 0
+            $ev += (' ／ 5xx 率の差 {0} ポイント' -f (& $fmt ($hRate - $oRate) 2))
+            if ($oRate -gt 0) { $ev += (' (高負荷 ÷ その他 {0} 倍)' -f (& $fmt ($hRate / $oRate) 2)) }
+            if ($h5 -ge [int]$R.Corr5xxMin -and $hRate -gt $oRate -and $hRate -ge $oRate * $R.Corr5xxRatio) {
+                $lv = 1
+                $dis = 'GC 高負荷区間と 5xx の増加が同じ時間帯に見られます。GC 停止の時刻、HTTP エラーの内容、負荷の変化を照合してください。'
+                if ($o5 -eq 0) { $dis += ' 比較先にリクエストはありますが 5xx は 0 件のため、率の倍率は求めていません。' }
+            }
+            else { $dis = '両群の 5xx 率を比較し、注意のしきい値に達する差はありませんでした。' }
         }
-        else { $dis = 'GC 高負荷区間とその他の区間で、5xx の割合に大きな差はありません。' }
-        $dis += (' (時刻は各ログに記録された時刻のまま突き合わせています。{0}区間の単位で比較するため、区間内の前後関係は判定していません)' -f $UnitText)
+        $dis += (' (時刻は各ログの表示時刻を使うため、タイムゾーンの一致を確認してください。比較は{0}区間単位です)' -f $UnitText)
         & $add 'corr' 'access_log との突合せ (同じ ECS タスク・同じ区間)' $lv $ev $thr $dis 'GC時系列シートの access_log リクエスト数・5xx の列と、停止時間の合計・最大の列を並べて確認してください。'
     }
 
@@ -11861,7 +11947,7 @@ namespace LogAnalysisFast
         // GcCat*
         const int CatYoung = 0, CatMixed = 1, CatFull = 2, CatConcPause = 3, CatOther = 4, CatConc = 5, CatStart = 6, CatExit = 7;
         // GF_*
-        const int FEvacFail = 1, FConcStart = 8, FMarkAbort = 16;
+        const int FEvacFail = 1, FConcStart = 8, FMarkAbort = 16, FConcEnd = 32;
 
         public Regex ReDeco, RePauseSum, ReKind, ReParen, ReSubKind, ReConcPauseKind, ReRegion, ReGen, ReMeta, ReCpu, RePhase, ReWorkers;
         public Regex ReConc, ReConcStart, ReConcPhase, ReFullPhase, ReZgc, ReUsing, ReInfo, ReSafepoint, ReStopped, ReSize, ReYoungName;
@@ -12196,13 +12282,14 @@ namespace LogAnalysisFast
             if (x.Success)
             {
                 object[] st;
-                long t0 = ticks; double u0 = up; int l0 = line;
+                long t0 = ticks; double u0 = up; int l0 = line; int flags = FConcEnd;
                 if (cycleStart.TryGetValue(id, out st))
                 {
+                    flags = 0;
                     t0 = (long)st[0]; u0 = (double)st[1]; l0 = (int)st[2];
                     cycleStart.Remove(id);
                 }
-                WriteConc(t0, u0, l0, id, x.Groups["name"].Value, P(x.Groups["ms"].Value), 0, m);
+                WriteConc(t0, u0, l0, id, x.Groups["name"].Value, P(x.Groups["ms"].Value), flags, m);
                 return;
             }
             if (m.StartsWith("Concurrent Mark Abort", Ord)) { WriteConc(ticks, up, line, id, "Concurrent Mark Abort", double.NaN, FMarkAbort, m); return; }
@@ -16055,7 +16142,7 @@ function Write-LogWorkbook {
                 if ($s.Cat -eq -1) { $catName = '全体' } elseif ($s.Cat -eq -2) { $catName = '(再掲)' } elseif ($s.Cat -ge 0) { $catName = $GcCatNames[$s.Cat] }
                 $name = $s.Name
                 if ($isConcRow) { $name += ' (停止しない処理の時間)' }
-                $r = [object[]]::new(26)
+                $r = [object[]]::new(28)
                 $r[0] = $j.No; $r[1] = $j.Container; $r[2] = $j.Service; $r[3] = $j.Task; $r[4] = $catName; $r[5] = $name
                 $r[6] = $s.Cnt; $r[7] = $s.Sum / 1000
                 if (-not $isConcRow -and $allSum -gt 0) { $r[8] = $s.Sum / $allSum * 100 }
@@ -16065,6 +16152,11 @@ function Write-LogWorkbook {
                     for ($h = 0; $h -lt $s.Hist.Length; $h++) { $r[17 + $h] = $s.Hist[$h] }
                 }
                 $r[24] = $(if ($s.Cat -eq -1) { $dp.TargetSrc } else { '' })
+                $r[25] = $s.P95
+                if (-not $isConcRow) {
+                    $r[26] = $s.OverSum / 1000
+                    if ($s.Sum -gt 0) { $r[27] = $s.OverSum / $s.Sum * 100 }
+                }
                 $psRows.Add($r)
             }
         }
@@ -16088,8 +16180,11 @@ function Write-LogWorkbook {
         $cols.Add(@{ H = ('目標超過' + "`n" + 'の割合 (%)'); W = 9; S = $S_DEC2; I = 16 })
         for ($h = 0; $h -lt $GcHistLabels.Length; $h++) { $cols.Add(@{ H = ('分布 (回)' + "`n" + $GcHistLabels[$h]); W = 10; S = $S_INT; I = 17 + $h }) }
         $cols.Add(@{ H = '停止時間の目標の根拠'; W = 30; S = $S_WRAP; I = 24 })
+        $cols.Add(@{ H = 'P95 (ms)'; W = 10; S = $S_DEC1; I = 25 })
+        $cols.Add(@{ H = '目標超過の停止時間 合計 (秒)'; W = 21; S = $S_DEC2; I = 26 })
+        $cols.Add(@{ H = '停止時間に占める目標超過の割合 (%)'; W = 25; S = $S_DEC1; I = 27 })
         $note = ('{0} ／ {1:N0} 行 ／ JVM ごとに 全体 → 区分 (Young / Mixed / Full / 並行サイクルの停止 / その他) → 種別 (回数の多い順) → 再掲 (退避失敗・Humongous) → 並行サイクルの時間' -f $gcScopeNote, $psRows.Count)
-        $note2 = '※ P50 / P90 / P99 は nearest-rank 法 (並べ替えた停止時間の上位からの順位)。分布の区切りは 10 / 50 / 100 / 200 / 500 / 1,000 ms (下限を含み上限を含まない)。並行サイクルの行は、アプリケーションを停止しない処理の所要時間です。'
+        $note2 = '※ P50 / P90 / P95 / P99 は停止時間を短い順に並べて求めます (nearest-rank 法)。目標超過の停止時間は、目標を超えた各停止の全時間を合算します。分布の区切りは 10 / 50 / 100 / 200 / 500 / 1,000 ms (下限を含み上限を含まない)。並行サイクルの行は、アプリケーションを停止しない処理の所要時間です。'
         Write-TableSheet -Zip $xlsx -Name $GcSheetPause -Title 'GC 停止分析 (種別ごとの停止時間の分布)' -Note $note -NoteIsAlert $false -Columns $cols.ToArray() -Rows $psRows -Note2 $note2
 
         # --- GC停止上位: JVM ごとの停止時間の長い GC (時刻・種別・原因・ヒープ・フェーズ・CPU 時間) ---
@@ -16101,7 +16196,7 @@ function Write-LogWorkbook {
             foreach ($t in $dp.Top) {
                 $rank++
                 $nn = [double[]]$t[7]
-                $r = [object[]]::new(34)
+                $r = [object[]]::new(36)
                 $r[0] = $j.No; $r[1] = $rank; $r[2] = $j.Container; $r[3] = $j.Service; $r[4] = $j.Task
                 $r[5] = [datetime]::new([long]$t[1])
                 if ([double]$t[2] -ge 0) { $r[6] = [double]$t[2] / 1000 }
@@ -16123,6 +16218,8 @@ function Write-LogWorkbook {
                 if (($fl -band $GF_CONCSTART) -ne 0) { $ft.Add('並行マーキング開始') }
                 if ($ft.Count -gt 0) { $r[31] = $ft -join ' / ' }
                 $r[32] = [string]$t[8]; $r[33] = [int]$t[9]
+                $r[34] = Get-GcCellValue $nn[$GN_WORK]
+                if ($null -ne $r[30] -and $nn[$GN_WORK] -gt 0) { $r[35] = $r[30] / $nn[$GN_WORK] * 100 }
                 $tpRows.Add($r)
             }
         }
@@ -16160,7 +16257,9 @@ function Write-LogWorkbook {
             @{ H = ('並列度' + "`n" + '(User+Sys)/Real'); W = 12; S = $S_DEC2; I = 30 },
             @{ H = 'フラグ'; W = 18; S = $S_WRAP; I = 31 },
             @{ H = 'ファイル'; W = 30; S = $S_WRAP; I = 32 },
-            @{ H = '行'; W = 8; S = $S_INT; I = 33 }
+            @{ H = '行'; W = 8; S = $S_INT; I = 33 },
+            @{ H = '実ワーカー数'; W = 11; S = $S_INT; I = 34 },
+            @{ H = '並列度 ÷ 実ワーカー数 (%)'; W = 21; S = $S_DEC1; I = 35 }
         )
         $note = ('{0} ／ JVM ごとに停止時間の長い上位 {1:N0} 件 (-GcTopPauses) ／ {2:N0} 行' -f $gcScopeNote, [int]$GcTopPauses, $tpRows.Count)
         $note2 = '※ フェーズ (前処理 = Pre Evacuate + Merge Heap Roots / 退避 = Evacuate Collection Set / 後処理 = Post Evacuate / その他 = Other、Full GC の Phase 1～4) は、GC ログに gc+phases の行がある場合だけ表示します。同じ時刻のミドルウェアログ・access_log とあわせて確認してください。'
@@ -16256,22 +16355,25 @@ function Write-LogWorkbook {
             @('GC の区分', 'Mixed GC', 'G1 GC で、Young 領域に加えて、ゴミの多い Old 領域の一部をあわせて回収する停止です。並行マーキングサイクルのあとに数回続けて発生します。', 'Young GC より停止が長くなりやすい。'),
             @('GC の区分', 'Full GC', 'ヒープ全体を回収・圧縮する長い停止 (数百 ms ～ 数秒) です。G1 / CMS / ZGC では通常は発生せず、発生した場合はヒープ不足・退避失敗・メタスペース不足・System.gc() などの異常を示します。Parallel / Serial GC では Old 領域の回収として通常発生します。', 'G1 / CMS で 1 回でも発生した場合は「重大」。Parallel / Serial では 1 秒以上の停止、または 10 分に 1 回以上の頻度で「警告」。'),
             @('GC の区分', '並行サイクルの停止 (Remark・Cleanup・Initial Mark 等)', 'Old 領域を並行マーキングする際の短い停止です (G1 の Remark / Cleanup、CMS の Initial Mark / Final Remark、ZGC・Shenandoah の短い停止)。', '通常は数 ms ～ 数十 ms。'),
-            @('GC の区分', '並行サイクル', 'アプリケーションと並行して、Old 領域の生存オブジェクトをマーキングする処理です (停止しません)。G1 では Old 領域の使用率がしきい値 (IHOP) を超えると開始します。', '中止 (Concurrent Mark Abort) は、マーキングの完了前にヒープが満杯になったことを示し「重大」。'),
+            @('GC の区分', '並行サイクル', 'アプリケーションと並行して、Old 領域の生存オブジェクトをマーキングする処理です (停止しません)。G1 では Old 領域の使用率がしきい値 (IHOP) を超えると開始します。', '中止は「重大」。Full GC と重なる区間はマーキングサイクルの開始・終了で判断します。終了行だけの場合は、所要時間を終了時刻から差し引きます。'),
             @('指標', '停止時間', 'GC のためにアプリケーションのすべてのスレッドが停止した時間 (ms) です。停止中に処理していたリクエストは、その分だけ応答が遅れます。', 'Full GC 以外の最大が 200 ms 以上で「注意」、500 ms 以上で「警告」、1,000 ms 以上で「重大」。'),
-            @('指標', 'P95 / P99', '停止時間を短い順に並べたときの 95% / 99% の位置の値です (95% / 99% の停止はこの値以下)。', ''),
+            @('指標', 'P95 / P99', '停止時間を短い順に並べ、データ数 × 0.95 / 0.99 を切り上げた順位の値です。停止が 100 回未満の P99 は最大値と同じです。', ''),
+            @('指標', '目標超過の停止時間', '目標を超えた各停止の全時間を合計し、全停止時間に占める割合を算出します。回数の割合と合わせて、少数の長い停止へ時間が集中しているかを確認できます。', ''),
+            @('指標', 'Full GC の正味回収量', '同一イベントの GC 前後のヒープ使用量の差です。使用量の減少なしにはログ値の丸めも含まれます。回収後の使用量の連続増加は、再起動と測定欠落で区切ります。', '同程度の負荷で回収後も使用量が増え続ける場合は、クラス別の保持量を比較してください。'),
             @('指標', 'GC スループット', 'ログの期間 (または区間) のうち、GC で停止していない時間の割合 (%) です。100% - 停止時間の合計 ÷ 経過時間。', '全体で 95% 未満で「警告」、90% 未満で「重大」。10 分間の値が 90% 未満で「注意」、80% 未満で「警告」。'),
             @('指標', 'GC 前 / GC 後のヒープ', 'GC の直前・直後のヒープ全体の使用量 (MB) です。GC 後の値は、GC で回収できなかったデータ (生存オブジェクト) の量の目安です。', ''),
             @('指標', '生存データ量の推定', ('最後に JVM が起動してからの、{0} 分ごとの GC 後ヒープの最小値のうち最大の値です。その時点でアプリケーションが保持しているデータ量の目安です。' -f $GcBaselineMinutes), '最大ヒープの 70% 以上で「警告」、85% 以上で「重大」 (空きが少なく、GC の頻発・Full GC・OutOfMemoryError につながる)。'),
             @('指標', '増加傾向', ('最後に JVM が起動してからの {0} 分ごとの GC 後ヒープの最小値の回帰直線の傾き (MB/時) と決定係数 (R²) です。生存データが時間とともに増え続けている場合は、メモリリークの可能性があります。' -f $GcBaselineMinutes), '2 時間以上・8 点以上で算出。R² が 0.6 以上で増加量が最大ヒープの 5% (最低 20 MB) 以上の場合に「警告」、24 時間以内に最大ヒープの 90% に達するペースの場合は「重大」。'),
             @('指標', 'ヒープ容量 / 最大ヒープ', 'ヒープ容量は JVM が OS から確保しているヒープの大きさ (コミット済み)、最大ヒープは -Xmx などで設定した上限です。ヒープ容量は最大ヒープまで自動で拡張します。', '最大ヒープは GC ログの Heap Max Capacity・CommandLine flags (-XX:MaxHeapSize) から取得。確認できない場合は、確保済みのヒープ容量の最大値で代用 (推定)。'),
-            @('指標', '割り当て速度', 'アプリケーションが新しいオブジェクトを生成する速さ (MB/秒) です。今回の GC 前のヒープから前回の GC 後のヒープを引き、ヒープの前後を測定できた間隔の秒数で割ります。平均も 1 分ごとの最大も同じ間隔を使い、間隔が 60 秒でなくても 60 では割りません。測定していない区間の速度は空欄です。', '平均 1,000 MB/秒 以上で「注意」。負荷 (リクエスト数) に比例するのが正常。'),
-            @('指標', '昇格速度', 'Young GC で Old 領域へ移動 (昇格) した量を、割り当て速度と同じ測定間隔の秒数で割った値 (MB/秒) です。Old 領域が埋まる速さで、Mixed GC / Full GC の頻度に影響します。', '昇格量が見積もった割り当て量の 20% 以上 (昇格量 100 MB 以上) で「注意」。割合は二つの速度の比であり、ログ全体の経過時間では割りません。'),
+            @('指標', '割り当て速度', '連続する停止で、前回の GC 後から今回の GC 前までのヒープ使用量の増分を実測間隔の秒数で割った推定値 (MB/秒) です。再起動・欠測・同時刻の対は使いません。', '平均 1,000 MB/秒以上で「注意」。並行回収がある場合は、実際の割り当て量より小さくなることがあります。'),
+            @('指標', '昇格速度', 'Young GC で Old 領域へ昇格した量の推定値を、昇格量と割り当て量が両方分かる間隔の秒数で割った値 (MB/秒) です。', '同じ間隔の割り当て量に占める昇格量が 20% 以上 (昇格量 100 MB 以上・割り当て速度 1 MB/秒以上) で「注意」。'),
             @('指標', 'Humongous', 'G1 GC で、リージョンサイズの半分以上の大きなオブジェクトです。Old 領域に直接割り当てられ、断片化や Full GC の原因になります。', 'Humongous の割り当てによる GC が 10 回以上 (または Young GC の 5% 以上)、または Humongous 領域が最大ヒープの 10% 以上で「注意」(25% 以上で「警告」)。'),
             @('指標', 'メタスペース', 'クラスのメタデータを格納するヒープ外の領域 (MB) です。', 'Last ditch collection で「重大」、Metadata GC Threshold が 3 回以上、または 20% 以上 (32 MB 以上) の増加で「注意」。'),
-            @('指標', 'User / Sys / Real', 'GC のスレッドが使った CPU 時間 (User: ユーザー、Sys: カーネル) と、実際の経過時間 (Real) です。並列 GC では User + Sys が Real のワーカー数倍程度になるのが正常です。', '50 ms 以上の停止の 10% 以上で User + Sys < Real × 0.9 の場合は「警告」 (CPU 不足・ECS の CPU 制限)。Sys が User の 30% 以上で「注意」。'),
+            @('指標', 'User / Sys / Real', 'CPU 時間 (User: ユーザー、Sys: カーネル) と経過時間 (Real) です。並列度 (User + Sys) ÷ Real を実ワーカー数で割るには、各停止の gc+task と gc+cpu の記録を使います。', '50 ms 以上の停止の 10% 以上で User + Sys < Real × 0.9 の場合は「警告」 (CPU 不足・ECS の CPU 制限)。Sys が User の 30% 以上で「注意」。'),
             @('指標', '退避失敗・昇格失敗', 'GC で生き残ったオブジェクトを移す先の空き領域がなくなった状態です (G1 の to-space exhausted / Evacuation Failure、Parallel / CMS の promotion failed、CMS の concurrent mode failure)。停止時間が大きく伸び、Full GC につながります。', '1 回でも発生した場合は「重大」。'),
             @('指標', 'JVM の再起動', 'Using G1 などの JVM の起動時の行、または JVM の稼働時間の巻き戻りから、JVM の再起動を検出します。', '再起動を検出した場合は「警告」 (OutOfMemoryError・ECS タスクの再起動の可能性)。'),
             @('指標', '安全点の停止', 'GC を含む、JVM のすべての停止の時間です (-Xlog:safepoint または -XX:+PrintGCApplicationStoppedTime を出力している場合のみ)。', '最大 1,000 ms 以上で「警告」。'),
+            @('集計方法', 'access_log の 5xx 突合せ', '同じ ECS タスクの高負荷区間とその他の区間で、リクエスト数を分母とした 5xx 率と差を比較します。', 'どちらかのリクエスト数がゼロ、または ZIP 更新日時に基づく GC 時刻を含む場合は評価不可。タイムゾーンの一致を確認してください。'),
             @('集計方法', 'JVM の単位', 'ECS タスクID のフォルダー (mid/<ECS タスクID>/) ごとに、gc.log で始まるファイル (ローテーションされたファイルを含む) をまとめて 1 つの JVM として集計します。', ''),
             @('集計方法', '集計単位', ('GC時系列シート・GCグラフシートは、{0}集計しています (-GcBucketMinutes で変更できます。0 の場合は、GC ログの期間から 1 JVM あたりの区間数が {1} 以下になる単位を自動で決定)。' -f $(if ($gcUnitPhrase) { $gcUnitPhrase + 'に' } else { '' }), $GcMaxBuckets), ''),
             @('集計方法', '対応する GC ログの形式', 'JDK 9 以降の統合ログ (-Xlog:gc*。デコレーターの time / uptime / uptimemillis など) と、JDK 8 以前の形式 (-XX:+PrintGCDetails / -XX:+PrintGCDateStamps / -XX:+PrintGCTimeStamps) の G1 / Parallel / CMS / Serial GC に対応しています (ZGC・Shenandoah は主な項目のみ)。', '稼働時間だけが出力されているログは、zip のファイルの更新日時を最後の行の時刻とみなして時刻を求めます。'),
