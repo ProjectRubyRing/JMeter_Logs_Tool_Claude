@@ -2383,10 +2383,10 @@ continuation NEEDLE
     $gcSd = $gcWsXml.sheetData
     $gcDrwXml = $gcParts['xl/drawings/drawing1.xml']
     $gcAnchNodes = @($gcDrwXml.SelectNodes('//*[local-name()="twoCellAnchor"]'))
-    Assert-Equal 8 $gcAnchNodes.Count 'GCグラフ: 8 つのグラフアンカーが存在'
+    Assert-Equal 10 $gcAnchNodes.Count 'GCグラフ: 10 のグラフアンカーが存在'
     $gcMergeSet = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     foreach ($mc in @($gcWsXml.mergeCells.mergeCell)) { [void]$gcMergeSet.Add($mc.GetAttribute('ref')) }
-    for ($gk = 0; $gk -lt 8; $gk++) {
+    for ($gk = 0; $gk -lt 10; $gk++) {
         $an = $gcAnchNodes[$gk]
         $toRow = [int]$an.SelectSingleNode('*[local-name()="to"]/*[local-name()="row"]').InnerText
         $fromCol = [int]$an.SelectSingleNode('*[local-name()="from"]/*[local-name()="col"]').InnerText
@@ -2419,16 +2419,16 @@ continuation NEEDLE
         $badgeV = $badgeCell.SelectSingleNode('*[local-name()="v"]').InnerText
         $detF = $detCell.SelectSingleNode('*[local-name()="f"]').InnerText
         $detV = $detCell.SelectSingleNode('*[local-name()="v"]').InnerText
-        Assert-Equal $true ($readF -like "*INDEX(*GcJvmNo-1)*8+$($gk + 1))*") "GCグラフ[$gk]: 読み取り INDEX 数式 ($readF)"
-        Assert-Equal $true ($badgeF -like "*INDEX(*GcJvmNo-1)*8+$($gk + 1))*") "GCグラフ[$gk]: 評価バッジ INDEX 数式 ($badgeF)"
-        Assert-Equal $true ($detF -like "*INDEX(*GcJvmNo-1)*8+$($gk + 1))*") "GCグラフ[$gk]: 評価詳細 INDEX 数式 ($detF)"
+        Assert-Equal $true ($readF -like "*INDEX(*GcJvmNo-1)*10+$($gk + 1))*") "GCグラフ[$gk]: 読み取り INDEX 数式 ($readF)"
+        Assert-Equal $true ($badgeF -like "*INDEX(*GcJvmNo-1)*10+$($gk + 1))*") "GCグラフ[$gk]: 評価バッジ INDEX 数式 ($badgeF)"
+        Assert-Equal $true ($detF -like "*INDEX(*GcJvmNo-1)*10+$($gk + 1))*") "GCグラフ[$gk]: 評価詳細 INDEX 数式 ($detF)"
         Assert-Equal $true ($readV.Length -gt 0 -and $badgeV.Length -gt 0 -and $detV.Length -gt 0) "GCグラフ[$gk]: キャッシュ値あり"
     }
     Assert-Equal '4' $gcParts['xl/styles.xml'].styleSheet.dxfs.GetAttribute('count') 'GCグラフ: styles.xml に dxf 4 件'
     $gcCfNode = $gcWsXml.SelectSingleNode('*[local-name()="conditionalFormatting"]')
-    Assert-Equal $true ($null -ne $gcCfNode -and $gcCfNode.GetAttribute('sqref') -eq 'C24 O24 C45 O45 C66 O66 C87 O87') 'GCグラフ: 8 つの評価バッジに条件付き書式'
+    Assert-Equal $true ($null -ne $gcCfNode -and $gcCfNode.GetAttribute('sqref') -eq 'C24 O24 C45 O45 C66 O66 C87 O87 C108 O108') 'GCグラフ: 10 の評価バッジに条件付き書式'
 
-    # 参照表 (■ グラフ別の読み取り・評価一覧) の全 JVM × 8 グラフを検証
+    # 参照表 (■ グラフ別の読み取り・評価一覧) の全 JVM × 10 グラフを検証
     $gcAnMap = @{}
     $gcRepSheets = Read-Report $gcChartOut
     foreach ($rw in (Get-TableRows $gcRepSheets['GC分析'])) { $gcAnMap[$rw['ECS タスクID']] = $rw['総合評価'] }
@@ -2450,13 +2450,15 @@ continuation NEEDLE
         Assert-Equal $true ($rankMap[$byCol['I']] -le $rankMap[$gcAnMap[$taskKey]]) "GCグラフ[$taskKey / $($byCol['F'])]: 評価 ($($byCol['I'])) <= 総合評価 ($($gcAnMap[$taskKey]))"
     }
     Assert-Equal 6 $evalMap.Count 'GCグラフ: 参照表に 6 JVM 分を出力'
-    Assert-Equal '重大,重大,重大,重大,重大,良好,重大,警告' ((@($evalMap['task-crit'] | ForEach-Object { $_.Badge })) -join ',') 'GCグラフ: task-crit の 8 グラフ評価'
-    Assert-Equal '良好,良好,良好,良好,良好,良好,良好,良好' ((@($evalMap['task-good'] | ForEach-Object { $_.Badge })) -join ',') 'GCグラフ: task-good の 8 グラフ評価'
-    Assert-Equal '良好,評価不可,良好,良好,評価不可,評価不可,評価不可,評価不可' ((@($evalMap['task-minimal'] | ForEach-Object { $_.Badge })) -join ',') 'GCグラフ: task-minimal (単発・最小ログ) の 8 グラフ評価'
-    Assert-Equal '評価不可,評価不可,評価不可,評価不可,評価不可,評価不可,評価不可,評価不可' ((@($evalMap['task-restart'] | ForEach-Object { $_.Badge })) -join ',') 'GCグラフ: task-restart (再起動のみ) は全 8 グラフ評価不可'
+    Assert-Equal '重大,重大,重大,重大,重大,良好,重大,警告,警告,重大' ((@($evalMap['task-crit'] | ForEach-Object { $_.Badge })) -join ',') 'GCグラフ: task-crit の 10 グラフ評価'
+    Assert-Equal '良好,良好,良好,良好,良好,良好,良好,良好,良好,良好' ((@($evalMap['task-good'] | ForEach-Object { $_.Badge })) -join ',') 'GCグラフ: task-good の 10 グラフ評価'
+    Assert-Equal '良好,評価不可,良好,良好,評価不可,評価不可,評価不可,評価不可,良好,良好' ((@($evalMap['task-minimal'] | ForEach-Object { $_.Badge })) -join ',') 'GCグラフ: task-minimal (単発・最小ログ) の 10 グラフ評価'
+    Assert-Equal '評価不可,評価不可,評価不可,評価不可,評価不可,評価不可,評価不可,評価不可,評価不可,評価不可' ((@($evalMap['task-restart'] | ForEach-Object { $_.Badge })) -join ',') 'GCグラフ: task-restart (再起動のみ) は全 10 グラフ評価不可'
     Assert-Equal $true $evalMap['task-restart'][0].Reading.Contains('再起動') 'GCグラフ: task-restart のヒープ欄に再起動の注記'
     Assert-Equal '注意' $evalMap['task-parallel'][2].Badge 'GCグラフ: Parallel GC 短期 Full GC の停止時間評価は注意'
     Assert-Equal '注意' $evalMap['task-parallel'][3].Badge 'GCグラフ: Parallel GC 短期 Full GC の回数評価は注意'
+    Assert-Equal '注意' $evalMap['task-parallel'][9].Badge 'GCグラフ: Parallel GC の Full GC (生存データ少) は目標超過・退避失敗・Full GC のグラフで注意'
+    Assert-Equal $true $evalMap['task-crit'][8].Reading.Contains('P99 1,200.0 ms') "GCグラフ: task-crit の停止時間の分布に P99 ($($evalMap['task-crit'][8].Reading))"
     Assert-Equal '重大' $evalMap['task-leak'][0].Badge 'GCグラフ: task-leak のヒープ使用量で増加傾向 (24h 以内 90% 到達) を重大判定'
     Assert-Equal '重大' $evalMap['task-leak'][1].Badge 'GCグラフ: task-leak の領域別使用量で Old 増加傾向を連動判定'
     # 初期表示 JVM (task-crit) のキャッシュ値が参照表と一致する
@@ -2465,6 +2467,233 @@ continuation NEEDLE
     Assert-Equal '重大' $c24Node.InnerText 'GCグラフ: 初期表示 C24 バッジが task-crit (重大)'
     Assert-Equal $evalMap['task-crit'][0].Reading $c23Node.InnerText 'GCグラフ: 初期表示 C23 読み取り値が参照表と一致'
     Invoke-BothModes $gcChartZip 'GCグラフ評価 C#/PS 一致' @{ Section = @('gc') }
+
+    # J21: OpenJDK 21 (Red Hat build) G1 の統合ログ (JBoss EAP 8.1 既定のデコレーター time,uptimemillis) の詳細分析:
+    # Full GC (Phase 1～4)・Humongous・退避失敗 (Evacuation Failure: Allocation)・並行サイクル (Concurrent Mark / Rebuild)・Prepare Mixed・安全点、
+    # access_log との突合せ、GC考察 / GC停止分析 / GC停止上位、-GcPauseTargetMs / -GcRuleFile、C# と PowerShell の一致
+    # JDK 21 (Red Hat build) G1 統合ログ: JBoss EAP 8.1 既定のデコレーター (time,uptimemillis) の合成ログ
+    $j21 = [System.Collections.Generic.List[string]]::new()
+    $j21T0 = [datetime]'2026-12-03T10:00:00'
+    $j21Ts = { param([double]$Sec) '[{0}+0900][{1}ms] ' -f $j21T0.AddSeconds($Sec).ToString('yyyy-MM-ddTHH:mm:ss.fff'), [long][Math]::Round($Sec * 1000) }
+    $j21Add = { param([double]$Sec, [string]$Msg) $j21.Add((& $j21Ts $Sec) + $Msg) }
+    $j21Pause = {
+        param([int]$Id, [double]$Sec, [string]$Kind, [int]$Hb, [int]$Ha, [double]$Ms, [string]$Extra = '')
+        & $j21Add $Sec ("GC($Id) Pause $Kind")
+        & $j21Add ($Sec + 0.0001) ("GC($Id) Using 2 workers of 2 for evacuation")
+        & $j21Add ($Sec + $Ms / 1000) ("GC($Id)   Pre Evacuate Collection Set: 0.1ms")
+        & $j21Add ($Sec + $Ms / 1000) ("GC($Id)   Merge Heap Roots: 0.2ms")
+        & $j21Add ($Sec + $Ms / 1000) ("GC($Id)   Evacuate Collection Set: {0:0.0}ms" -f ($Ms * 0.8))
+        & $j21Add ($Sec + $Ms / 1000) ("GC($Id)   Post Evacuate Collection Set: 0.5ms")
+        & $j21Add ($Sec + $Ms / 1000) ("GC($Id)   Other: 0.2ms")
+        & $j21Add ($Sec + $Ms / 1000) ("GC($Id) Eden regions: 100->0(100)")
+        & $j21Add ($Sec + $Ms / 1000) ("GC($Id) Survivor regions: 10->10(13)")
+        & $j21Add ($Sec + $Ms / 1000) ("GC($Id) Old regions: {0}->{1}" -f ($Hb - 110), ($Ha - 10))
+        & $j21Add ($Sec + $Ms / 1000) ("GC($Id) Humongous regions: 0->0")
+        & $j21Add ($Sec + $Ms / 1000) ("GC($Id) Metaspace: 81920K(82432K)->81920K(82432K) NonClass: 72000K(72300K)->72000K(72300K) Class: 9920K(10132K)->9920K(10132K)")
+        & $j21Add ($Sec + $Ms / 1000) ("GC($Id) Pause $Kind$Extra {0}M->{1}M(1024M) {2:0.000}ms" -f $Hb, $Ha, $Ms)
+        & $j21Add ($Sec + $Ms / 1000) ("GC($Id) User=0.02s Sys=0.00s Real={0:0.00}s" -f ($Ms / 1000))
+    }
+    foreach ($hl in 'Using G1', 'Version: 21.0.5+11-LTS (release)', 'CPUs: 4 total, 2 available', 'Memory: 7821M', 'Large Page Support: Disabled',
+        'NUMA Support: Disabled', 'Compressed Oops: Enabled (Zero based)', 'Heap Region Size: 1M', 'Heap Min Capacity: 512M', 'Heap Initial Capacity: 512M',
+        'Heap Max Capacity: 1G', 'Pre-touch: Disabled', 'Parallel Workers: 2', 'Concurrent Workers: 1', 'Concurrent Refinement Workers: 2', 'Periodic GC: Disabled') {
+        & $j21Add 0.1 $hl
+    }
+    for ($gi = 0; $gi -lt 6; $gi++) { & $j21Pause $gi (30 + $gi * 30) 'Young (Normal) (G1 Evacuation Pause)' (300 + $gi * 20) (200 + $gi * 20) (10 + $gi) }
+    & $j21Pause 6 200 'Young (Concurrent Start) (G1 Humongous Allocation)' 600 450 25
+    & $j21Add 200.03 'GC(7) Concurrent Mark Cycle'
+    & $j21Add 200.03 'GC(7) Concurrent Clear Claimed Marks'
+    & $j21Add 200.031 'GC(7) Concurrent Clear Claimed Marks 0.010ms'
+    & $j21Add 200.031 'GC(7) Concurrent Mark (200.031s)'
+    & $j21Add 200.531 'GC(7) Concurrent Mark (200.031s, 200.531s) 500.000ms'
+    & $j21Add 200.6 'GC(7) Pause Remark'
+    & $j21Add 200.606 'GC(7) Pause Remark 470M->460M(1024M) 6.000ms'
+    & $j21Add 200.606 'GC(7) User=0.01s Sys=0.00s Real=0.01s'
+    & $j21Add 200.61 'GC(7) Concurrent Rebuild Remembered Sets and Scrub Regions'
+    & $j21Add 200.81 'GC(7) Concurrent Rebuild Remembered Sets and Scrub Regions 200.000ms'
+    & $j21Add 200.82 'GC(7) Pause Cleanup'
+    & $j21Add 200.8205 'GC(7) Pause Cleanup 460M->460M(1024M) 0.500ms'
+    & $j21Add 200.8205 'GC(7) User=0.00s Sys=0.00s Real=0.00s'
+    & $j21Add 200.83 'GC(7) Concurrent Cleanup for Next Mark'
+    & $j21Add 200.84 'GC(7) Concurrent Cleanup for Next Mark 10.000ms'
+    & $j21Add 200.84 'GC(7) Concurrent Mark Cycle 810.000ms'
+    & $j21Pause 8 230 'Young (Prepare Mixed) (G1 Evacuation Pause)' 520 430 15
+    & $j21Pause 9 240 'Young (Mixed) (G1 Evacuation Pause)' 470 360 30
+    & $j21Pause 10 250 'Young (Mixed) (G1 Evacuation Pause)' 400 310 40
+    & $j21Add 299.5 'Safepoint "G1CollectForAllocation", Time since last: 1000000000 ns, Reaching safepoint: 150000000 ns, Cleanup: 10000 ns, At safepoint: 350000000 ns, Total: 500000000 ns'
+    & $j21Pause 11 300 'Young (Normal) (G1 Evacuation Pause)' 1000 990 350 ' (Evacuation Failure: Allocation)'
+    & $j21Add 301 'GC(12) Pause Full (G1 Compaction Pause)'
+    & $j21Add 301 'GC(12) Phase 1: Mark live objects'
+    & $j21Add 301.5 'GC(12) Phase 1: Mark live objects 500.000ms'
+    & $j21Add 301.5 'GC(12) Phase 2: Prepare compaction'
+    & $j21Add 301.7 'GC(12) Phase 2: Prepare compaction 200.000ms'
+    & $j21Add 301.7 'GC(12) Phase 3: Adjust pointers'
+    & $j21Add 301.9 'GC(12) Phase 3: Adjust pointers 200.000ms'
+    & $j21Add 301.9 'GC(12) Phase 4: Compact heap'
+    & $j21Add 302.2 'GC(12) Phase 4: Compact heap 300.000ms'
+    & $j21Add 302.2 'GC(12) Eden regions: 0->0(51)'
+    & $j21Add 302.2 'GC(12) Survivor regions: 0->0(13)'
+    & $j21Add 302.2 'GC(12) Old regions: 1000->800'
+    & $j21Add 302.2 'GC(12) Humongous regions: 10->0'
+    & $j21Add 302.2 'GC(12) Metaspace: 81920K(82432K)->81920K(82432K) NonClass: 72000K(72300K)->72000K(72300K) Class: 9920K(10132K)->9920K(10132K)'
+    & $j21Add 302.2 'GC(12) Pause Full (G1 Compaction Pause) 1010M->800M(1024M) 1200.000ms'
+    & $j21Add 302.2 'GC(12) User=1.80s Sys=0.10s Real=1.20s'
+    for ($gi = 13; $gi -lt 16; $gi++) { & $j21Pause $gi (330 + ($gi - 13) * 60) 'Young (Normal) (G1 Evacuation Pause)' 900 810 (20 + $gi) }
+    $j21Log = ($j21 -join "`n") + "`n"
+    # 同じ ECS タスクの access_log: GC の長い停止 (10:05) の分に 5xx が集中する
+    $j21Acc = [System.Text.StringBuilder]::new()
+    for ($am = 0; $am -lt 10; $am++) {
+        for ($ak = 0; $ak -lt 20; $ak++) {
+            $j21St = 200
+            if ($am -eq 5 -and $ak -lt 8) { $j21St = 503 }
+            [void]$j21Acc.AppendLine(('10.9.0.1 - - [03/Dec/2026:10:{0:00}:{1:00} +0900] "GET /api/items HTTP/1.1" {2} 12' -f $am, ($ak * 2), $j21St))
+        }
+    }
+    $j21Zip = Join-Path $caseDir 'j21.zip'
+    New-LogZip $j21Zip ([ordered]@{
+        'front/logs/api/mid/task-j21/gc.log' = $j21Log
+        'front/logs/api/mid/task-j21/access_log.log' = $j21Acc.ToString()
+    })
+    $j21Out = Join-Path $caseDir 'j21.xlsx'
+    [void](& $analyzer -ZipPath $j21Zip -OutputPath $j21Out -Section gc, task)
+    $j21Rep = Read-Report $j21Out
+    foreach ($sn in 'GC考察', 'GC停止分析', 'GC停止上位') { Assert-Equal $true $j21Rep.ContainsKey($sn) "J21: $sn シートを出力" }
+    $j21Gc = Get-TableRows $j21Rep['GC一覧']
+    Assert-Equal 18 @($j21Gc | Where-Object { $_['ECS タスクID'] -eq 'task-j21' -and $_['区分'] -ne 'JVM 起動' }).Count 'J21: GC 18 件 (停止 17 + 並行サイクル 1)'
+    $j21Ins = @{}
+    foreach ($r in (Get-TableRows $j21Rep['GC考察'])) { $j21Ins[$r['観点']] = $r }
+    Assert-Equal 17 $j21Ins.Count 'J21: GC考察は 17 観点'
+    Assert-Equal '警告' $j21Ins['停止時間の分布と目標']['判定'] 'J21: P99 1,200 ms (>= 500 ms) で停止時間の分布は警告'
+    Assert-Equal $true $j21Ins['停止時間の分布と目標']['根拠 (GC ログの数値)'].Contains('P50 15.0 ms ／ P90 350.0 ms ／ P99 1,200.0 ms') "J21: 停止時間の P50 / P90 / P99 ($($j21Ins['停止時間の分布と目標']['根拠 (GC ログの数値)']))"
+    Assert-Equal $true $j21Ins['停止時間の分布と目標']['根拠 (GC ログの数値)'].Contains('目標 200 ms 超過 2 回') 'J21: 目標 (G1 既定 200 ms) の超過 2 回'
+    Assert-Equal '重大' $j21Ins['Full GC と Full GC 後のヒープ']['判定'] 'J21: G1 の Full GC は重大'
+    Assert-Equal $true $j21Ins['Full GC と Full GC 後のヒープ']['根拠 (GC ログの数値)'].Contains('マーク 500.0 ms (42%)') 'J21: Full GC の Phase 1 (マーク) の時間と割合'
+    Assert-Equal $true $j21Ins['Full GC と Full GC 後のヒープ']['考察'].Contains('78.1%') 'J21: Full GC 後のヒープ (生存データ) 78.1% を考察に記載'
+    Assert-Equal '重大' $j21Ins['退避失敗 (to-space exhausted / Evacuation Failure)']['判定'] 'J21: JDK 21 の Evacuation Failure: Allocation を退避失敗と判定'
+    Assert-Equal '注意' $j21Ins['Humongous (巨大オブジェクト) の割り当て']['判定'] 'J21: Humongous Allocation の GC は注意'
+    Assert-Equal '良好' $j21Ins['並行マーキング (並行サイクル)']['判定'] 'J21: 並行マーキングは完了 (良好)'
+    Assert-Equal $true $j21Ins['並行マーキング (並行サイクル)']['根拠 (GC ログの数値)'].Contains('Concurrent Mark P50 500 ms') 'J21: Concurrent Mark の時間'
+    Assert-Equal '評価不可' $j21Ins['Mixed GC 後のヒープの推移 (リークの指標)']['判定'] 'J21: Mixed GC の連続が 4 点未満は評価不可'
+    Assert-Equal '注意' $j21Ins['安全点 (safepoint) の停止と到達時間 (TTSP)']['判定'] 'J21: TTSP 150 ms (>= 100 ms) は注意'
+    Assert-Equal '注意' $j21Ins['GC の CPU 時間と並列度']['判定'] 'J21: 長い停止の並列度 41% (< 50%) は注意'
+    Assert-Equal $true $j21Ins['ヒープの構成とサイジング']['根拠 (GC ログの数値)'].Contains('初期 512 MB') 'J21: gc,init の Heap Initial Capacity'
+    Assert-Equal '注意' $j21Ins['access_log との突合せ (同じ ECS タスク・同じ区間)']['判定'] 'J21: GC 高負荷区間に 5xx が集中 (注意)'
+    Assert-Equal $true $j21Ins['access_log との突合せ (同じ ECS タスク・同じ区間)']['根拠 (GC ログの数値)'].Contains('5xx 8 (40.00%)') 'J21: 突合せの 5xx 件数・割合'
+    foreach ($r in $j21Ins.Values) {
+        foreach ($col in '根拠 (GC ログの数値)', '判定のしきい値', '考察') {
+            Assert-Equal $false ([string]::IsNullOrEmpty($r[$col])) "J21: GC考察 [$($r['観点'])] の $col あり"
+            Assert-Equal $false ($r[$col].Contains('NaN') -or $r[$col].Contains('- ms') -or $r[$col].Contains('-%')) "J21: GC考察 [$($r['観点'])] に欠測記号なし ($($r[$col]))"
+        }
+    }
+    $j21Ps = @{}
+    foreach ($r in (Get-TableRows $j21Rep['GC停止分析'])) { $j21Ps[$r['種別']] = $r }
+    $j21All = $j21Ps['全体 (すべての停止)']
+    Assert-Equal '17,15,350,1200,1200,2' (($j21All['回数'], $j21All['P50(ms)'], $j21All['P90(ms)'], $j21All['P99(ms)'], $j21All['最大(ms)'], $j21All['目標超過(回)']) -join ',') 'J21: GC停止分析 全体の回数・P50・P90・P99・最大・目標超過'
+    Assert-Equal '2,13,0,0,1,0,1' ((@('分布 (回)10 ms 未満', '分布 (回)10～50', '分布 (回)50～100', '分布 (回)100～200', '分布 (回)200～500', '分布 (回)500～1,000', '分布 (回)1,000 ms 以上') | ForEach-Object { $j21All[$_] }) -join ',') 'J21: GC停止分析 全体の分布'
+    Assert-Equal '1' $j21Ps['Pause Young (Prepare Mixed)']['回数'] 'J21: Prepare Mixed を種別として集計'
+    Assert-Equal '2' $j21Ps['Pause Young (Mixed)']['回数'] 'J21: Mixed GC 2 回'
+    Assert-Equal '350' $j21Ps['(再掲) 退避失敗 (to-space exhausted) を伴う停止']['最大(ms)'] 'J21: 退避失敗を伴う停止の再掲'
+    Assert-Equal '25' $j21Ps['(再掲) Humongous 割り当てによる停止']['最大(ms)'] 'J21: Humongous 割り当てによる停止の再掲'
+    Assert-Equal '500' $j21Ps['Concurrent Mark (停止しない処理の時間)']['最大(ms)'] 'J21: Concurrent Mark の時間'
+    $j21Top = Get-TableRows $j21Rep['GC停止上位']
+    Assert-Equal 17 $j21Top.Count 'J21: GC停止上位は停止 17 件 (上位 20 件以内)'
+    Assert-Equal 'Pause Full,1200,500,200,200,300,6' (($j21Top[0]['種別'], $j21Top[0]['停止時間(ms)'], $j21Top[0]['Full GCマーク (ms)'], $j21Top[0]['Full GC準備 (ms)'], $j21Top[0]['Full GC 参照の更新 (ms)'], $j21Top[0]['Full GC コンパクション (ms)'], $j21Top[0]['目標の倍数']) -join ',') 'J21: GC停止上位 1 位は Full GC (Phase 1～4)'
+    Assert-Equal '退避失敗' $j21Top[1]['フラグ'] 'J21: GC停止上位 2 位は退避失敗のフラグ'
+    $j21Gs = Get-SheetRows $j21Rep['GC時系列']
+    $j21Hdr = @($j21Gs | Where-Object { @($_.Values | Where-Object { $_ -like '*P99*' }).Count -gt 0 })
+    Assert-Equal $true ($j21Hdr.Count -gt 0) 'J21: GC時系列に P99 の列'
+    Assert-Equal $true (@($j21Hdr[0].Values | Where-Object { $_ -like '*access_log*' -or $_ -like '*5xx*' }).Count -gt 0) 'J21: GC時系列に access_log (5xx) の列 (-Section task)'
+    Invoke-BothModes $j21Zip 'J21 C#/PS 一致 (JDK 21 G1 統合ログ)' @{ Section = @('gc', 'task') }
+
+    # J21: -GcPauseTargetMs で停止時間の目標を変更 (Full GC 1,200 ms だけが 1,000 ms を超える)
+    $j21OutT = Join-Path $caseDir 'j21-target.xlsx'
+    [void](& $analyzer -ZipPath $j21Zip -OutputPath $j21OutT -Section gc -GcPauseTargetMs 1000)
+    $j21RepT = Read-Report $j21OutT
+    $j21PsT = (Get-TableRows $j21RepT['GC停止分析'])[0]
+    Assert-Equal '1000,1' (($j21PsT['目標(ms)'], $j21PsT['目標超過(回)']) -join ',') 'J21: -GcPauseTargetMs 1000 で目標と超過回数が変わる'
+    Assert-Equal $true $j21PsT['停止時間の目標の根拠'].Contains('-GcPauseTargetMs') 'J21: 目標の根拠に指定値と記載'
+    # J21: -GcRuleFile でしきい値を変更 (TTSP の注意 100 → 200 ms で良好)・不明な項目は警告・負の値はエラー
+    $j21Rule = Join-Path $caseDir 'gc-rules.json'
+    [IO.File]::WriteAllText($j21Rule, '{ "TtspNoteMs": 200, "NoSuchRule": 1 }', [Text.UTF8Encoding]::new($true))
+    $j21OutR = Join-Path $caseDir 'j21-rule.xlsx'
+    $j21Warn = @(& $analyzer -ZipPath $j21Zip -OutputPath $j21OutR -Section gc -GcRuleFile $j21Rule 3>&1 | Where-Object { $_ -is [System.Management.Automation.WarningRecord] })
+    Assert-Equal $true (@($j21Warn | Where-Object { $_.Message.Contains('NoSuchRule') }).Count -gt 0) 'J21: -GcRuleFile の不明な項目を警告'
+    $j21RepR = Read-Report $j21OutR
+    $j21InsRows = Get-TableRows $j21RepR['GC考察']
+    $j21InsR = @($j21InsRows | Where-Object { $_['観点'] -like '安全点*' })[0]
+    Assert-Equal '良好' $j21InsR['判定'] 'J21: -GcRuleFile の TtspNoteMs 200 で TTSP 150 ms は良好'
+    Assert-Equal $true $j21InsR['判定のしきい値'].Contains('200 ms 以上: 注意') "J21: 変更したしきい値を表示 ($($j21InsR['判定のしきい値']))"
+    [IO.File]::WriteAllText($j21Rule, '{ "P99WarnMs": -1 }', [Text.UTF8Encoding]::new($false))
+    Assert-Fails { & $analyzer -ZipPath $j21Zip -OutputPath (Join-Path $caseDir 'j21-bad.xlsx') -Section gc -GcRuleFile $j21Rule } '0 以上の数値'
+    [IO.File]::WriteAllText($j21Rule, '[1, 2]', [Text.UTF8Encoding]::new($false))
+    Assert-Fails { & $analyzer -ZipPath $j21Zip -OutputPath (Join-Path $caseDir 'j21-bad.xlsx') -Section gc -GcRuleFile $j21Rule } '形式の JSON'
+
+    # G1: 画面の GC の詳細分析の設定 (停止時間の目標・GC停止上位の件数・判定ルールファイル) と、判定ルールファイルの読み取り (LogArchive.ps1 の Read-GcRuleFile)
+    $g1Dir = Join-Path $caseDir 'g1'
+    [void][IO.Directory]::CreateDirectory($g1Dir)
+    $g1Rules = Get-GcDefaultRules
+    Assert-Equal 25 $g1Rules.Count 'G1: 判定ルールの項目数 (25)'
+    Assert-Equal 25 $GcRuleComments.Count 'G1: 判定ルールの項目の説明の数 (25)'
+    Assert-Equal 200 $g1Rules['PauseTargetMs'] 'G1: PauseTargetMs の既定値'
+    $g1Tmpl = Join-Path $g1Dir 'gc-rules.json'
+    Write-GcRuleTemplate $g1Tmpl
+    $g1TmplText = [IO.File]::ReadAllText($g1Tmpl, [Text.Encoding]::UTF8)
+    $g1TmplLoad = Read-GcRuleFile $g1Tmpl
+    Assert-Equal '' $g1TmplLoad.Error 'G1: ひな形を判定ルールファイルとして読み込める'
+    Assert-Equal 25 $g1TmplLoad.Applied.Count 'G1: ひな形にすべての項目がある'
+    $g1Same = $true
+    foreach ($k in $g1Rules.Keys) { if ([double]$g1TmplLoad.Rules[$k] -ne [double]$g1Rules[$k]) { $g1Same = $false } }
+    Assert-Equal $true $g1Same 'G1: ひな形の値は既定値と同じ'
+    Assert-Equal $false ($g1TmplText.Contains("`r")) 'G1: ひな形は LF'
+    $g1Bad = Join-Path $g1Dir 'bad.json'
+    [IO.File]::WriteAllText($g1Bad, '{ "TtspNoteMs": 50, "NoSuch": 1, "P99WarnMs": -1 }', [Text.Encoding]::UTF8)
+    Assert-Equal 'P99WarnMs の値 (-1) は 0 以上の数値で指定してください' (Read-GcRuleFile $g1Bad).Error 'G1: 負の値はエラー'
+    [IO.File]::WriteAllText($g1Bad, '{ "TtspNoteMs": "abc" }', [Text.Encoding]::UTF8)
+    Assert-Equal $true (Read-GcRuleFile $g1Bad).Error.Contains('TtspNoteMs の値 (abc) は 0 以上の数値') 'G1: 数値以外の値はエラー'
+    [IO.File]::WriteAllText($g1Bad, '{ "TtspNoteMs": true }', [Text.Encoding]::UTF8)
+    Assert-Equal $true (Read-GcRuleFile $g1Bad).Error.Contains('は 0 以上の数値で指定してください') 'G1: true / false はエラー'
+    [IO.File]::WriteAllText($g1Bad, '{ broken', [Text.Encoding]::UTF8)
+    Assert-Equal $true (Read-GcRuleFile $g1Bad).Error.StartsWith('JSON を読み取れません') 'G1: JSON の形式の誤りはエラー'
+    [IO.File]::WriteAllText($g1Bad, '[1]', [Text.Encoding]::UTF8)
+    Assert-Equal $true (Read-GcRuleFile $g1Bad).Error.Contains('形式の JSON で指定してください') 'G1: 配列はエラー'
+    Assert-Equal $true (Read-GcRuleFile (Join-Path $g1Dir 'none.json')).Error.StartsWith('ファイルが見つかりません') 'G1: ないファイルはエラー'
+    Assert-Equal $true (Read-GcRuleFile $g1Dir).Error.StartsWith('ファイルではなくフォルダーが指定されています') 'G1: フォルダーはエラー'
+    $g1Unk = Join-Path $g1Dir 'unknown.json'
+    [IO.File]::WriteAllText($g1Unk, '{ "TtspNoteMs": 50, "NoSuch": 1 }', [Text.Encoding]::UTF8)
+    $g1UnkLoad = Read-GcRuleFile $g1Unk
+    Assert-Equal ',50,NoSuch' ((@($g1UnkLoad.Error) + @([string]$g1UnkLoad.Rules['TtspNoteMs']) + @($g1UnkLoad.Unknown -join ',')) -join ',') 'G1: 不明な項目は Unknown に入れて無視し、既知の項目は反映'
+    Push-Location $g1Dir
+    try { Assert-Equal '' (Read-GcRuleFile 'unknown.json').Error 'G1: 相対パスは PowerShell の現在の場所が基準' }
+    finally { Pop-Location }
+
+    # G1: 画面 (WinForms)。Linux では GUI を読み込まないため、Windows でのみ実行する
+    if ([System.Environment]::OSVersion.Platform -eq [System.PlatformID]::Win32NT) {
+        . $guiDefs
+        $g1Form = New-MainForm $secZip
+        try {
+            $g1Form.CreateControl()
+            Assert-Equal $true ($script:Ui.GcSettingsPanel.Enabled) 'G1: 既定 (GC 分析あり) では GC の設定が有効'
+            Assert-Equal '0,20,' ((@([string][int]$script:Ui.GcPauseTarget.Value) + @([string][int]$script:Ui.GcTopPauses.Value) + @($script:Ui.GcRuleBox.Text)) -join ',') 'G1: GC の設定の既定値 (目標 0・上位 20・ルールなし)'
+            $script:Ui.SectionChecks['gc'].Checked = $false
+            Update-TargetCount
+            Assert-Equal $false ($script:Ui.GcSettingsPanel.Enabled) 'G1: GC 分析を外すと GC の設定が無効'
+            $script:Ui.GcPauseTarget.Value = 300
+            Assert-Equal $false ((Get-RunRequest).GcSelected) 'G1: GC 分析を外した場合は GC の設定を使わない'
+            $script:Ui.SectionChecks['gc'].Checked = $true
+            Update-TargetCount
+            $g1Req = Get-RunRequest
+            Assert-Equal 'True,300' ((@([string]$g1Req.GcSelected) + @([string]$g1Req.GcPauseTargetMs)) -join ',') 'G1: 停止時間の目標が Get-RunRequest に反映'
+            $script:Ui.GcRuleBox.Text = '"' + $g1Bad + '"'
+            $g1Msgs = [System.Collections.Generic.List[string]]::new()
+            $g1OrigShow = ${function:Show-Message}
+            function Show-Message { param([string]$Text, $Icon = $null) $g1Msgs.Add($Text) }
+            try { $g1ReqBad = Get-RunRequest } finally { Set-Item -Path function:Show-Message -Value $g1OrigShow }
+            Assert-Equal $true ($null -eq $g1ReqBad -and $g1Msgs.Count -eq 1 -and $g1Msgs[0].Contains('判定ルールファイルを使用できません')) 'G1: 不正な判定ルールファイルでは実行しない (引用符付きのパスも判定)'
+            $script:Ui.GcRuleBox.Text = $g1Tmpl
+            Assert-Equal $g1Tmpl (Get-RunRequest).GcRuleFile 'G1: 判定ルールファイルが Get-RunRequest に反映'
+        }
+        finally { $g1Form.Dispose() }
+    }
+    else { Write-Host 'G1: 画面の確認は Windows でのみ実行 (Linux)' }
 
     # 配置スクリプトの構文・PowerShell 5.1 互換性・文字コード (UTF-8 BOM / bat の ASCII+CRLF) を検証する
     $ps7AstTypes = @('TernaryExpressionAst', 'PipelineChainAst')

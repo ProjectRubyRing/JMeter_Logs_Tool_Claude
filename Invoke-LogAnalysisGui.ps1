@@ -25,6 +25,9 @@
         ログを読み込んで終了時刻 (出力対象のログのタイムスタンプの最大値。変更できません) が決まったあとに、開始時刻を確認・変更する
         ダイアログを表示します (Invoke-LogAnalysis.ps1 の -StartTimeSelector / -AnalysisStart)。既定の開始時刻はログの終了日の 0:00 です。
         指定した開始時刻から終了時刻までの記録だけを、すべてのシートとグラフで集計します。チェックを外すと、確認せずに既定で解析します。
+      - 「GC 分析」では、GC の詳細分析の設定 (停止時間の目標 (ms)・GC停止上位の件数・判定ルールファイル (JSON)) を変更できます
+        (Invoke-LogAnalysis.ps1 の -GcPauseTargetMs / -GcTopPauses / -GcRuleFile。既定値のままの項目は渡しません)。
+        [ひな形を保存...] で、すべてのしきい値の項目と既定値を含む JSON ファイルを保存できます。
       - 出力先フォルダーの既定値は、このスクリプトと同じフォルダーの output フォルダーです。
         出力ファイル名は LogReport_<ECSサービス名>_<コンテナ名>_yyyyMMdd_HHmmss.xlsx が自動で付きます。
 
@@ -408,6 +411,135 @@ function Update-ListEstimate {
     }
 }
 
+function New-GcSettingsPanel {
+    # 「GC 分析」の下に表示する GC の詳細分析の設定: 停止時間の目標 (-GcPauseTargetMs)・GC停止上位の件数 (-GcTopPauses)・判定ルールファイル (-GcRuleFile)
+    param([System.Drawing.Font]$SmallFont, [int]$Indent, [int]$Gap, [int]$Width)
+    $em = $script:Ui.Em
+    $grid = New-Grid @('100%') 'GcSettingsPanel'
+    $script:Ui['GcSettingsPanel'] = $grid
+    $grid.Margin = New-Object System.Windows.Forms.Padding($Indent, 2, 0, 1)
+    $tips = New-Object System.Windows.Forms.ToolTip
+    $script:Ui['GcToolTip'] = $tips
+    $tips.AutoPopDelay = 20000
+    $tips.InitialDelay = 400
+
+    $row1 = New-Object System.Windows.Forms.FlowLayoutPanel
+    $row1.AutoSize = $true
+    $row1.WrapContents = $false
+    $row1.Margin = New-Object System.Windows.Forms.Padding(0)
+    $cap1 = New-Label '停止時間の目標 (ms):' $SmallFont $ColorText
+    $cap1.Margin = New-Object System.Windows.Forms.Padding(0, 4, $Gap, 0)
+    $target = New-Object System.Windows.Forms.NumericUpDown
+    $script:Ui['GcPauseTarget'] = $target
+    $target.Name = 'GcPauseTargetBox'
+    $target.Font = $SmallFont
+    $target.Minimum = 0
+    $target.Maximum = 600000
+    $target.DecimalPlaces = 0
+    $target.ThousandsSeparator = $true
+    $target.Value = 0
+    $target.Width = $em * 5
+    $target.Margin = New-Object System.Windows.Forms.Padding(0, 0, $Gap, 0)
+    $note1 = New-Label '0 = 自動 (GC ログの -XX:MaxGCPauseMillis、なければ 200 ms)' $SmallFont $ColorMuted
+    $note1.Margin = New-Object System.Windows.Forms.Padding(0, 4, 0, 0)
+    foreach ($c in @($cap1, $target, $note1)) { $row1.Controls.Add($c) }
+    $tip1 = 'GC考察・GC停止分析・GCグラフで「目標超過」を判定する停止時間の目標 (ms)。0 (自動) の場合は、GC ログの CommandLine flags の -XX:MaxGCPauseMillis の値、なければ G1 の既定値 200 ms を使います (判定ルールファイルの PauseTargetMs より優先します)。'
+    foreach ($c in @($cap1, $target, $note1)) { $tips.SetToolTip($c, $tip1) }
+    Add-GridRow $grid @($row1)
+
+    $row2 = New-Object System.Windows.Forms.FlowLayoutPanel
+    $row2.AutoSize = $true
+    $row2.WrapContents = $false
+    $row2.Margin = New-Object System.Windows.Forms.Padding(0, 2, 0, 0)
+    $cap2 = New-Label 'GC停止上位の件数:' $SmallFont $ColorText
+    $cap2.Margin = New-Object System.Windows.Forms.Padding(0, 4, $Gap, 0)
+    $top = New-Object System.Windows.Forms.NumericUpDown
+    $script:Ui['GcTopPauses'] = $top
+    $top.Name = 'GcTopPausesBox'
+    $top.Font = $SmallFont
+    $top.Minimum = 1
+    $top.Maximum = 1000
+    $top.DecimalPlaces = 0
+    $top.ThousandsSeparator = $true
+    $top.Value = 20
+    $top.Width = $em * 5
+    $top.Margin = New-Object System.Windows.Forms.Padding(0)
+    foreach ($c in @($cap2, $top)) { $row2.Controls.Add($c) }
+    $tip2 = 'GC停止上位シートに出力する、JVM ごとの停止時間の長い GC の件数 (1～1000。既定 20)'
+    foreach ($c in @($cap2, $top)) { $tips.SetToolTip($c, $tip2) }
+    Add-GridRow $grid @($row2)
+
+    $row3 = New-Grid @('Auto', '100%', 'Auto', 'Auto', 'Auto') 'GcRuleFilePanel'
+    $row3.Dock = [System.Windows.Forms.DockStyle]::Fill
+    $row3.Margin = New-Object System.Windows.Forms.Padding(0, 2, 0, 0)
+    $cap3 = New-Label '判定ルールファイル (JSON):' $SmallFont $ColorText
+    $cap3.Anchor = [System.Windows.Forms.AnchorStyles]::Left
+    $cap3.Margin = New-Object System.Windows.Forms.Padding(0, 0, $Gap, 0)
+    $ruleBox = New-Object System.Windows.Forms.TextBox
+    $script:Ui['GcRuleBox'] = $ruleBox
+    $ruleBox.Name = 'GcRuleFileBox'
+    $ruleBox.Font = $SmallFont
+    $ruleBox.Anchor = [System.Windows.Forms.AnchorStyles]'Left, Right'
+    $ruleBox.Margin = New-Object System.Windows.Forms.Padding(0, 0, $Gap, 0)
+    $browse = New-Button '参照...' 'GcRuleBrowseButton' ($em * 4)
+    $browse.Font = $SmallFont
+    $browse.Margin = New-Object System.Windows.Forms.Padding(0, 0, $Gap, 0)
+    $browse.Add_Click({ Select-GcRuleFile })
+    $clear = New-Button 'クリア' 'GcRuleClearButton' ($em * 4)
+    $clear.Font = $SmallFont
+    $clear.Margin = New-Object System.Windows.Forms.Padding(0, 0, $Gap, 0)
+    $clear.Add_Click({ $script:Ui.GcRuleBox.Text = '' })
+    $tmpl = New-Button 'ひな形を保存...' 'GcRuleTemplateButton' ($em * 6)
+    $tmpl.Font = $SmallFont
+    $tmpl.Margin = New-Object System.Windows.Forms.Padding(0)
+    $tmpl.Add_Click({ Save-GcRuleTemplate })
+    $tip3 = ('GC考察の判定のしきい値を変更する JSON ファイル ({ "項目名": 数値, ... })。空欄なら既定値を使います。[ひな形を保存...] で、すべての項目 ({0} 項目) と既定値を書き出したファイルを作れます。' -f $GcRuleComments.Count)
+    foreach ($c in @($cap3, $ruleBox, $browse)) { $tips.SetToolTip($c, $tip3) }
+    $tips.SetToolTip($tmpl, 'すべてのしきい値の項目と既定値を含む JSON ファイルを保存します。値を書き換えて [参照...] で選ぶと、そのしきい値で判定します (変更しない項目は削除してもかまいません)。')
+    Add-GridRow $row3 @($cap3, $ruleBox, $browse, $clear, $tmpl)
+    Add-GridRow $grid @($row3)
+    return $grid
+}
+
+function Select-GcRuleFile {
+    $ui = $script:Ui
+    $dlg = New-Object System.Windows.Forms.OpenFileDialog
+    try {
+        $dlg.Title = 'GC考察の判定ルールファイル (JSON) を選択'
+        $dlg.Filter = 'JSON ファイル (*.json)|*.json|すべてのファイル (*.*)|*.*'
+        $dlg.RestoreDirectory = $true
+        $current = ConvertTo-FullPath (Get-CleanPathText $ui.GcRuleBox.Text)
+        if ($null -ne $current -and [System.IO.File]::Exists($current)) {
+            $dlg.InitialDirectory = [System.IO.Path]::GetDirectoryName($current)
+            $dlg.FileName = [System.IO.Path]::GetFileName($current)
+        }
+        if ($dlg.ShowDialog($ui.Form) -eq [System.Windows.Forms.DialogResult]::OK) { $ui.GcRuleBox.Text = $dlg.FileName }
+    }
+    finally { $dlg.Dispose() }
+}
+
+function Save-GcRuleTemplate {
+    # すべての項目と既定値を含む判定ルールファイルのひな形を保存する (保存したファイルは判定ルールファイルの欄に設定する)
+    $ui = $script:Ui
+    $dlg = New-Object System.Windows.Forms.SaveFileDialog
+    try {
+        $dlg.Title = 'GC考察の判定ルールファイルのひな形を保存'
+        $dlg.Filter = 'JSON ファイル (*.json)|*.json|すべてのファイル (*.*)|*.*'
+        $dlg.FileName = 'gc-rules.json'
+        $dlg.RestoreDirectory = $true
+        if ($dlg.ShowDialog($ui.Form) -ne [System.Windows.Forms.DialogResult]::OK) { return }
+        try { Write-GcRuleTemplate $dlg.FileName }
+        catch {
+            Show-Message ("ひな形を保存できません。`n{0}`n`n{1}" -f $dlg.FileName, $_.Exception.GetBaseException().Message) ([System.Windows.Forms.MessageBoxIcon]::Error)
+            return
+        }
+        $lines = foreach ($k in $GcRuleComments.Keys) { '  {0}: {1}' -f $k, $GcRuleComments[$k] }
+        $msg = "ひな形を保存しました。`n$($dlg.FileName)`n`n項目の意味:`n" + ($lines -join "`n") + "`n`nこのファイルを判定ルールファイルに設定しますか？"
+        if (Confirm-Message $msg) { $ui.GcRuleBox.Text = $dlg.FileName }
+    }
+    finally { $dlg.Dispose() }
+}
+
 function Register-DropTarget {
     # ファイル・フォルダーを画面にドラッグ＆ドロップして選べるようにする (ファイルは zip ファイル、フォルダーは出力先フォルダー)
     param($Control)
@@ -706,6 +838,9 @@ function New-MainForm {
             Add-GridRow $secList @((New-XmlModeRow 'AccessXml' '※<CA_ERRORFLG> は常に列展開' $fontSmall $indent $gap))
             Add-GridRow $secList @((New-ListLimitRow 'AccessXml' 'accesslog一覧' $fontSmall $indent $gap $descWidth))
         }
+        elseif ($sec.Id -eq 'gc') {
+            Add-GridRow $secList @((New-GcSettingsPanel $fontSmall $indent $gap $descWidth))
+        }
     }
 
     $secScroll.Controls.Add($secList)
@@ -958,6 +1093,7 @@ function Update-TargetCount {
     $ui.AccessXmlPanel.Enabled = [bool]$ui.SectionChecks['access'].Checked
     $ui.TraceXmlLimitPanel.Enabled = [bool]$ui.SectionChecks['trace'].Checked
     $ui.AccessXmlLimitPanel.Enabled = [bool]$ui.SectionChecks['access'].Checked
+    $ui.GcSettingsPanel.Enabled = [bool]$ui.SectionChecks['gc'].Checked     # GC 分析を選んでいない場合は GC の設定を使わない
     Update-ListEstimate
 
     foreach ($sec in $OutputSections) {
@@ -1164,6 +1300,31 @@ function Get-RunRequest {
         }
     }
 
+    # ----- GC の詳細分析の設定 (GC 分析を選んだ場合だけ。既定値のままなら Invoke-LogAnalysis.ps1 に渡さない) -----
+    $gcSelected = ($secs -contains 'gc')
+    $gcTarget = 0
+    $gcTop = 20
+    $gcRule = ''
+    $gcRuleText = ''
+    if ($gcSelected) {
+        $gcTarget = [int]$ui.GcPauseTarget.Value
+        $gcTop = [int]$ui.GcTopPauses.Value
+        $gcRuleText = Get-CleanPathText $ui.GcRuleBox.Text
+        if ($gcRuleText.Length -gt 0) {
+            $ruleLoad = Read-GcRuleFile $gcRuleText
+            if ($ruleLoad.Error.Length -gt 0) {
+                Show-Message ('判定ルールファイルを使用できません。' + "`n" + $ruleLoad.Error + "`n`nGC 分析の「判定ルールファイル (JSON)」を確認するか、[クリア] で空欄にしてください。")
+                [void]$ui.GcRuleBox.Focus()
+                return $null
+            }
+            if ($ruleLoad.Unknown.Count -gt 0) {
+                $msg = ('判定ルールファイルに、指定できない項目があります (無視して実行します): {0}' -f ($ruleLoad.Unknown -join ', ')) + "`n`n" + ('指定できる項目: {0}' -f (@($ruleLoad.Rules.Keys) -join ', ')) + "`n`nこのまま実行しますか？"
+                if (-not (Confirm-Message $msg ([System.Windows.Forms.MessageBoxIcon]::Warning))) { [void]$ui.GcRuleBox.Focus(); return $null }
+            }
+            $gcRule = $ruleLoad.Path
+        }
+    }
+
     # ----- 出力先フォルダー (ない場合は作成する) -----
     $outText = Get-CleanPathText $ui.OutBox.Text
     $out = ConvertTo-FullPath $outText
@@ -1244,6 +1405,7 @@ function Get-RunRequest {
         TraceXmlMode = $traceXmlMode; TraceXmlText = $traceXmlText
         AccessXmlMode = $accessXmlMode; AccessXmlText = $accessXmlText
         AskStartTime = [bool]$ui.AskStart.Checked
+        GcSelected = $gcSelected; GcPauseTargetMs = $gcTarget; GcTopPauses = $gcTop; GcRuleFile = $gcRule
     }
 }
 
@@ -1442,6 +1604,13 @@ function Invoke-AnalysisRun {
     if ($Request.TraceSelected) { Write-Host ('  tracelog XML     : {0} ／ 出力上限 {1}' -f $Request.TraceXmlText, $Request.TraceLimitText) }
     if ($Request.AccessSelected) { Write-Host ('  accesslog XML    : {0} ／ 出力上限 {1}' -f $Request.AccessXmlText, $Request.AccessLimitText) }
     Write-Host ('  出力先フォルダー : {0}' -f $Request.OutputDir)
+    if ($Request.GcSelected) {
+        $gcTargetText = '自動 (GC ログの -XX:MaxGCPauseMillis、なければ 200 ms)'
+        if ($Request.GcPauseTargetMs -gt 0) { $gcTargetText = ('{0:N0} ms' -f $Request.GcPauseTargetMs) }
+        $gcRuleShown = '既定値'
+        if ($Request.GcRuleFile.Length -gt 0) { $gcRuleShown = $Request.GcRuleFile }
+        Write-Host ('  GC の設定        : 停止時間の目標 {0} ／ GC停止上位 {1:N0} 件 ／ 判定ルール {2}' -f $gcTargetText, $Request.GcTopPauses, $gcRuleShown)
+    }
     if ($Request.AskStartTime) { Write-Host '  対象期間の開始   : ログを読み込んだあとに確認します (既定はログの終了日の 0:00)' }
     else { Write-Host '  対象期間の開始   : ログの終了日の 0:00 (既定)' }
     Write-Host $line -ForegroundColor DarkCyan
@@ -1458,6 +1627,11 @@ function Invoke-AnalysisRun {
     if ($Request.AskStartTime) { $params['StartTimeSelector'] = $script:StartTimeDialog }
     if ($Request.TraceSelected) { $params['TraceXmlMode'] = $Request.TraceXmlMode; $params['MaxTraceXmlRows'] = [int]$Request.MaxTraceXmlRows }
     if ($Request.AccessSelected) { $params['AccessXmlMode'] = $Request.AccessXmlMode; $params['MaxAccessRows'] = [int]$Request.MaxAccessRows }
+    if ($Request.GcSelected) {
+        if ($Request.GcPauseTargetMs -gt 0) { $params['GcPauseTargetMs'] = [int]$Request.GcPauseTargetMs }
+        if ($Request.GcTopPauses -ne 20) { $params['GcTopPauses'] = [int]$Request.GcTopPauses }
+        if ($Request.GcRuleFile.Length -gt 0) { $params['GcRuleFile'] = $Request.GcRuleFile }
+    }
     $result = [pscustomobject]@{ Success = $false; Report = $null; Elapsed = [TimeSpan]::Zero; WarningCount = 0; Message = '' }
     $runWarnings = $null
     $watch = [System.Diagnostics.Stopwatch]::StartNew()
