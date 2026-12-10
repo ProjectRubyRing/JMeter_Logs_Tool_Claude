@@ -1577,6 +1577,97 @@ continuation NEEDLE
         Assert-SameReport $fastOut $slowOut $Label
     }
 
+    # 同一 IP / ステータスの同一時間帯で、開始時刻をまたぐ行が混じっても件数を正しく絞る。
+    $minuteZip = Join-Path $caseDir 'mw-minute-window.zip'
+    $minuteLines = @(
+        '10.0.0.1 - - [03/Dec/2026:10:29:59 +0900] "GET /orders HTTP/1.1" 503 10',
+        '10.0.0.1 - - [03/Dec/2026:10:30:00 +0900] "GET /orders HTTP/1.1" 503 10',
+        '10.0.0.1 - - [03/Dec/2026:10:31:00 +0900] "GET /orders HTTP/1.1" 503 10'
+    ) -join "`n"
+    New-LogZip $minuteZip @{ 'front/logs/api/mid/task1/access_log.log' = $minuteLines }
+    $minuteWork = Join-Path $caseDir 'mw-minute-work'
+    $minuteOut = Join-Path $caseDir 'mw-minute.xlsx'
+    $minuteArgs = @{ ZipPath = $minuteZip; OutputPath = $minuteOut; WorkPath = $minuteWork; Section = @('mwaccess','task'); KeepWork = $true }
+    [void](& $analyzer @minuteArgs)
+    $minuteCp = Join-Path $minuteWork '000001.ckpt'
+    [IO.File]::SetLastWriteTimeUtc($minuteCp, [datetime]'2000-01-01T00:00:00Z')
+    $minuteStamp = [IO.File]::GetLastWriteTimeUtc($minuteCp)
+    [void](& $analyzer @minuteArgs -AnalysisStart '2026-12-03 10:30')
+    $minuteRep = Read-Report $minuteOut
+    $mwMinuteRows = @((Get-SheetRows $minuteRep['MWアクセス集計']).ToArray() | Where-Object { $_['A'] -eq '合計' })
+    Assert-Equal '2' $mwMinuteRows[0]['B'] 'MW: 10:29:59 を含めない'
+    Assert-Equal '2' $mwMinuteRows[0]['H'] 'MW: 503 件数も境界で正しく絞る'
+    $taskMinuteRows = @((Get-SheetRows $minuteRep['タスク負荷分散']).ToArray() | Where-Object { $_['D'] -eq 'api' -and $_['E'] -like 'access_log*' })
+    Assert-Equal $mwMinuteRows[0]['B'] $taskMinuteRows[0]['H'] 'MW / タスク負荷分散の通常リクエスト総数が一致'
+    Assert-Equal $minuteStamp ([IO.File]::GetLastWriteTimeUtc($minuteCp)) '-AnalysisStart だけの変更は既存チェックポイントを再利用'
+    Invoke-BothModes $minuteZip 'MW: 時間の途中から正確に絞る' @{ Section = @('mwaccess','task'); AnalysisStart = [datetime]'2026-12-03 10:30' }
+
+    # ファイル名が同じでも、先頭に旧形式が少数混じる別ファイルは多数派の形式で解釈する。
+    $formatZip = Join-Path $caseDir 'format-changed.zip'
+    $fmtNew = @('2026-12-03 10:00:01,000 INFO [app] (t) legacy header')
+    $fmtNew += @(1..9 | ForEach-Object { "2026-12-03 10:00:0$_,000 ERROR 123 --- [worker] com.example.NewLogger : changed format $_" })
+    New-LogZip $formatZip @{
+        'front/logs/a/mid/task1/server.log' = '2026-12-03 10:00:00,000 INFO [app] (t) old format'
+        'front/logs/b/mid/task2/server.log' = ($fmtNew -join "`n")
+    }
+    $fmtOut = Join-Path $caseDir 'format-changed.xlsx'
+    [void](& $analyzer -ZipPath $formatZip -OutputPath $fmtOut -Section core)
+    $fmtReport = Read-Report $fmtOut
+    $fmtAllFiles = Get-TableRows $fmtReport['対象ファイル']
+    $fmtFiles = @($fmtAllFiles | Where-Object { $_['zip 内のパス'] -like '*/b/*' })
+    Assert-Equal 1 $fmtFiles.Length '同名ログの対象行あり'
+    Assert-Equal $true $fmtFiles[0]['ログ形式'].StartsWith('Spring Boot') '少数の旧形式ではなく多数派の新形式を採用'
+    $fmtErrors = Get-TableRows $fmtReport['MW_エラー一覧(マージ後)']
+    Assert-Equal 9 $fmtErrors.Length '新形式のエラーをすべて抽出'
+    Assert-Equal $true (([string]($fmtErrors[0]['エラーの内容 (先頭行)'])).StartsWith('changed format')) '新形式のヘッダーと本文を分離'
+
+    # ヘッダーが読めるが本文が途切れたチェックポイントは、他のファイルを再読せず復旧する。
+    $repairZip = Join-Path $caseDir 'checkpoint-repair.zip'
+    $repairWork = Join-Path $caseDir 'checkpoint-repair-work'
+    $repairOut = Join-Path $caseDir 'checkpoint-repair.xlsx'
+    New-LogZip $repairZip @{
+        'front/logs/api/a.log' = "2026-12-03 10:00:00,000 ERROR [ap] (t) must survive`n"
+        'front/logs/api/b.log' = "2026-12-03 10:01:00,000 ERROR [ap] (t) cached peer`n"
+    }
+    $repairArgs = @{ ZipPath = $repairZip; OutputPath = $repairOut; WorkPath = $repairWork; Section = 'core'; KeepWork = $true }
+    [void](& $analyzer @repairArgs)
+    $repairCkpt = Join-Path $repairWork '000001.ckpt'
+    $repairPeer = Join-Path $repairWork '000002.ckpt'
+    [IO.File]::SetLastWriteTimeUtc($repairPeer, [datetime]'2000-01-01T00:00:00Z')
+    $repairPeerStamp = [IO.File]::GetLastWriteTimeUtc($repairPeer)
+    $repairBefore = (Get-FileHash -LiteralPath $repairCkpt -Algorithm SHA256).Hash
+    $truncated = [IO.File]::ReadAllBytes($repairCkpt)
+    [IO.File]::WriteAllBytes($repairCkpt, [byte[]]$truncated[0..($truncated.Length - 12)])
+    [void](& $analyzer @repairArgs -WarningAction SilentlyContinue)
+    Assert-Equal $repairBefore (Get-FileHash -LiteralPath $repairCkpt -Algorithm SHA256).Hash '破損チェックポイントを再構築'
+    Assert-Equal $repairPeerStamp ([IO.File]::GetLastWriteTimeUtc($repairPeer)) '無傷のチェックポイントは保持'
+    $repairRows = Get-TableRows (Read-Report $repairOut)['AP_エラー一覧']
+    Assert-Equal 2 $repairRows.Length '出力件数を復旧'
+    $mutatedCheckpoint = [IO.File]::ReadAllBytes($repairCkpt)
+    $mutatedCheckpoint[$mutatedCheckpoint.Length - 5] = $mutatedCheckpoint[$mutatedCheckpoint.Length - 5] -bxor 1
+    [IO.File]::WriteAllBytes($repairCkpt, $mutatedCheckpoint)
+    [void](& $analyzer @repairArgs -WarningAction SilentlyContinue)
+    Assert-Equal $repairBefore (Get-FileHash -LiteralPath $repairCkpt -Algorithm SHA256).Hash '同サイズの破損もハッシュで検出'
+    Assert-Equal $repairPeerStamp ([IO.File]::GetLastWriteTimeUtc($repairPeer)) '同サイズの破損でも無傷のチェックポイントを保持'
+
+
+    # 同一ミリ秒だけでは独立した ERROR や連続する例外ヘッダーをマージしない。実際の at 行はまとめる。
+    $mergeZip = Join-Path $caseDir 'same-millisecond-errors.zip'
+    $mergeOut = Join-Path $caseDir 'same-millisecond-errors.xlsx'
+    $mergeBody = @(
+        '2026-12-03 10:00:00,000 ERROR [service] (worker) operation A failed',
+        '2026-12-03 10:00:00,000 ERROR [service] (worker) operation B failed',
+        '2026-12-03 10:00:01,000 ERROR [stderr] (worker) java.lang.IllegalStateException: first exception',
+        '2026-12-03 10:00:01,000 ERROR [stderr] (worker) java.lang.IllegalArgumentException: second exception',
+        '2026-12-03 10:00:01,000 ERROR [stderr] (worker)     at com.example.Service.run(Service.java:1)'
+    ) -join "`n"
+    New-LogZip $mergeZip @{ 'front/logs/api/mid/task1/server.log' = $mergeBody }
+    [void](& $analyzer -ZipPath $mergeZip -OutputPath $mergeOut -Section core)
+    $mergeRep = Read-Report $mergeOut
+    $mergeRows = Get-TableRows $mergeRep['MW_エラー一覧(マージ後)']
+    Assert-Equal 4 $mergeRows.Length '同一時刻でも独立したメッセージと例外は別件'
+    Assert-Equal '1,1,1,2' (($mergeRows | ForEach-Object { $_['まとめた行数'] }) -join ',') 'Java の at 行だけを新しい例外の詳細として集約'
+
     $xmlLines = [Text.StringBuilder]::new()
     $traceLines = [Text.StringBuilder]::new()
     $ts = [datetime]'2026-12-03 10:00:00'

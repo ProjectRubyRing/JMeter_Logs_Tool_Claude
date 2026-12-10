@@ -396,7 +396,7 @@ $MaxContLinesSql = 200       # 複数行 SQL の最大行数
 $MaxCellChars = 32000
 $MaxSheetRows = 1048576       # Excel ワークシートの行数 (タイトル・ヘッダーも含む)
 $FormatSampleLines = 300     # ログ形式の判定に使う先頭行数
-$CkptMagic = 'LGCK12'        # 再開用ファイルの形式識別子 (保存内容を変更した場合は値を変えること)
+$CkptMagic = 'LGCK13'        # 再開用ファイルの形式識別子 (保存内容を変更した場合は値を変えること)
 
 # SQL のパラメーター (?) の置換の状態 (0: ? なし / 1: 実値に置換済 / 2: 実値を特定できないため未置換) の表示名
 $SqlBindLabels = @('-', '置換済', '未置換')
@@ -511,7 +511,7 @@ $MwAccessSheetSummary = 'MWアクセス集計'
 $MwAccessSheetIp = 'MWアクセス_IP別'
 $MwAccessSheetHourly = 'MWアクセス_時間帯別'
 $MwAccessSheetDetail = 'MWアクセス_詳細集計'
-$MaxMwAccessFileKeys = 50000    # 1 ファイルあたりの (区分×時間×IP×ステータス) 集約キー上限 (超過分の新規 IP は (その他IP) に集約)
+$MaxMwAccessFileKeys = 50000    # 1 ファイルあたりの (区分×時間×IP×ステータス) 集約キー上限 (チェックポイントは分単位。超過分の新規 IP は (その他IP) に集約)
 $MaxMwAccessStatusCols = 25     # IP別・時間帯別シートに個別 HTTP ステータス列として展開する上限
 $MwUnknownText = '(不明)'       # MW アクセスログ: 送信元 IP・HTTP ステータスを読み取れない行の値
 $MwOtherIpText = '(その他IP)'   # MW アクセスログ: 集約キーの上限を超えた新しい送信元 IP をまとめる値
@@ -790,8 +790,7 @@ $ReGcLevelWord = New-Object regex('\[error|\[warning|ERROR|WARN|FATAL|SEVERE|CRI
 #endregion
 
 #region ---------- ログ形式の定義 ----------
-# 日付・連番などのサフィックスを除いたファイル名ごとに、最初に読み込んだファイルの先頭行から形式を判定し、
-# 同じ名前のファイルには以降その形式を適用する。
+# 各ファイルの先頭行から形式を判定し、その結果が得られない場合は同名ファイルの判定結果を引き継ぐ。
 # @(ID, 表示名, ヘッダー行の正規表現) を上から順に評価する (個別性の高いものを上に置く)。
 # 正規表現のグループ: y/mo/d/h/mi/s/f = 日時、lv = レベル、lg = ロガー、th = スレッド、msg = メッセージ
 $tsFullPat = '(?<y>\d{4})[-/](?<mo>\d{1,2})[-/](?<d>\d{1,2})[T\s](?<h>\d{1,2}):(?<mi>\d{2}):(?<s>\d{2})' + $tsFrac + '(?:Z|[+-]\d{2}:?\d{2})?'
@@ -1876,8 +1875,8 @@ function Add-LogEvent {
 #               またはスレッドが同じで、時刻の差が $MergeGapSeconds 秒以内 (他のスレッドのログが間に出力されている場合)
 #   内容      : 次のいずれか
 #               - Java のスタックトレースの継続行 (at … / ... N more / Caused by: / Suppressed:)
-#               - 発生時刻が同じ (ミリ秒まで一致)
-#               - 例外の先頭行のあと、最初の at 行より前の行 (例外のメッセージの続き。時刻の差が $MergeMessageMs ミリ秒以内)
+#               - stderr の例外先頭行のあと、最初の at 行より前のメッセージの続き (新しい例外の先頭行を除く)。
+#                 時刻の差が $MergeMessageMs ミリ秒以内。同じミリ秒というだけではまとめない。
 #   ただし、at 行のあとに現れた新しい例外の先頭行 (例外クラス名: …) は、別のスタックトレースとして分ける
 # 対象期間 (ログの終了日の 0:00 ～ 終了時刻) の外の行もまとめる判定には使い、まとまりの先頭行の時刻が期間外なら、
 # まとまり全体 (期間内に続く at 行なども含む) を件数・グラフ・マージ前後のシートから除き、マージ前の行数を対象期間外の件数に数える
@@ -1977,9 +1976,9 @@ function Add-MergeEvent {
             if ($isCont) {
                 $merge = $true
             }
-            elseif (-not ($isHeader -and $g.HasFrames)) {
-                if ($dt -eq 0) { $merge = $true }
-                elseif ($g.HeaderSeen -and -not $g.HasFrames -and $dt -le $script:MergeMessageTicks) { $merge = $true }
+            elseif ($Logger -ieq 'stderr' -and -not $isHeader -and $g.HeaderSeen -and -not $g.HasFrames -and $dt -le $script:MergeMessageTicks) {
+                # 同一時刻の通常 ERROR や新しい例外の先頭行を、別の例外に吸収しない。
+                $merge = $true
             }
         }
     }
@@ -2543,16 +2542,6 @@ function Get-LogFormat {
     return $script:FmtGeneric
 }
 
-function Test-LogFormat {
-    # サンプル内に、指定の形式で解釈できる行が 1 行でもあるか
-    param($Format, $Sample)
-    if ($null -eq $Format.Regex) { return $false }  # 汎用 / JSON に固有のヘッダーはない。形式が変わったら新しい判定を採用する。
-    foreach ($line in $Sample) {
-        if ($Format.Regex.IsMatch($line)) { return $true }
-    }
-    return $false
-}
-
 #endregion
 
 #region ---------- 再開用ファイル (チェックポイント) ----------
@@ -2565,7 +2554,7 @@ function Test-LogFormat {
 #             11 = tracelog の分ごとのタイムスタンプ付きの行数 (タスク負荷分散),
 #             12 = access_log の分ごとのリクエスト数・4xx・5xx・ヘルスチェックと、行に出現する IP アドレス (タスク負荷分散),
 #             13 = tracelog の XML 1 件 (ErrorFlag + 展開した項目),
-#             14 = MW アクセスログ (access_log) の集約レコード (区分 × 時間帯 × 送信元IP × ステータス),
+#             14 = MW アクセスログ (access_log) の集約レコード (区分 × 分 × 送信元IP × ステータス),
 #             9 = 終端 (行数, 開始時刻, 終了時刻, 備考)
 
 function Open-CheckpointWriter {
@@ -2595,9 +2584,11 @@ function Get-CheckpointSpanPath {
 }
 
 function Write-CheckpointSpan {
-    # 再開用ファイルのタイムスタンプの最初・最後 (Ticks) を保存する (対象期間を集計の前に決めるため)
-    param([string]$Path, [long]$First, [long]$Last)
-    [IO.File]::WriteAllText((Get-CheckpointSpanPath $Path), ('{0} {1}' -f $First, $Last), $script:Utf8NoBom)
+    # 期間に加え、完成した圧縮データのサイズとハッシュを保存する。ヘッダーだけ読める破損データを再利用しない。
+    param([string]$Path, [string]$CompletedPath, [long]$First, [long]$Last)
+    $size = [IO.FileInfo]::new($CompletedPath).Length
+    $hash = (Get-FileHash -LiteralPath $CompletedPath -Algorithm SHA256).Hash
+    [IO.File]::WriteAllText((Get-CheckpointSpanPath $Path), ('{0} {1} {2} {3}' -f $First, $Last, $size, $hash), $script:Utf8NoBom)
 }
 
 function Read-CheckpointSpan {
@@ -2607,7 +2598,11 @@ function Read-CheckpointSpan {
     if (-not [IO.File]::Exists($p)) { return $null }
     try {
         $parts = [IO.File]::ReadAllText($p, $script:Utf8NoBom).Trim().Split(' ')
-        return @([long]$parts[0], [long]$parts[1])
+        if ($parts.Length -ne 4 -or $parts[3] -notmatch '^[0-9a-fA-F]{64}$') { return $null }
+        $first = [long]$parts[0]; $last = [long]$parts[1]; $size = [long]$parts[2]
+        if ($first -lt 0 -or $last -lt $first -or $last -gt [datetime]::MaxValue.Ticks -or $size -le 0) { return $null }
+        if ([IO.FileInfo]::new($Path).Length -ne $size -or (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash -ne $parts[3]) { return $null }
+        return @($first, $last)
     }
     catch { return $null }
 }
@@ -3054,7 +3049,7 @@ function Write-TraceXmlRecord {
 }
 
 function Write-MwAccessRecord {
-    # MW アクセスログ (access_log): 1 ファイル分の (区分 × 時間帯 × 送信元IP × ステータス) 集約を記録する
+    # MW アクセスログ (access_log): 分単位で絞り込み可能な集約を記録する (Excel は引き続き 1 時間単位)
     param($Agg)
     if ($null -eq $Agg -or $Agg.Count -eq 0) { return }
     $w = $script:Ckpt
@@ -3378,7 +3373,7 @@ function Read-Checkpoint {
                 $n = $br.ReadInt32()
                 for ($ti = 0; $ti -lt $n; $ti++) {
                     $mCat = [int]$br.ReadByte()
-                    $mHour = $br.ReadInt64()
+                    $mMinute = $br.ReadInt64()
                     $mIp = $br.ReadString()
                     $mSt = $br.ReadString()
                     $mCnt = $br.ReadInt32()
@@ -3386,8 +3381,9 @@ function Read-Checkpoint {
                     $mLast = $br.ReadInt64()
                     $mElb = 0
                     if ($mCat -eq 1) { $mElb = $br.ReadInt32() }
-                    # 1 時間の区間の開始が終了時刻より後、または区間の最後の時刻が対象期間の開始より前のものは期間外
-                    if ($wOn -and $mHour -gt 0 -and ($mHour -gt $wE -or ($mLast -gt 0 -and $mLast -lt $wS) -or ($mLast -le 0 -and $mHour -lt $wS))) { Add-WinOut $File 'MWACCESS' $mCnt; continue }
+                    # -AnalysisStart は分単位。読み戻し時に正確に絞り込み、出力だけを従来の 1 時間単位に戻す。
+                    if ($wOn -and ($mMinute -lt $wS -or $mMinute -gt $wE)) { Add-WinOut $File 'MWACCESS' $mCnt; continue }
+                    $mHour = $mMinute - ($mMinute % $script:HourTicks)
                     Add-MwAccessAgg $File $mCat $mHour $mIp $mSt $mCnt $mFirst $mLast $mElb
                 }
             }
@@ -11538,7 +11534,7 @@ namespace LogAnalysisFast
         public DateTime BaseDate;
         public Regex ReTaskTs, ReTs, ReTaskStatus, ReTaskStatusFallback, ReHealthPath, ReIpv4;
         public string HealthWord, JmeterWord, HealthPath;
-        public long MinuteTicks, HourTicks;
+        public long MinuteTicks;
         public int MaxMwKeys, IpSampleLines;
         public Texts T;
 
@@ -11568,7 +11564,7 @@ namespace LogAnalysisFast
             s.ReTaskTs = ReTaskTs; s.ReTs = ReTs; s.ReTaskStatus = ReTaskStatus; s.ReTaskStatusFallback = ReTaskStatusFallback;
             s.ReHealthPath = ReHealthPath; s.ReIpv4 = ReIpv4;
             s.HealthWord = HealthWord; s.JmeterWord = JmeterWord; s.HealthPath = HealthPath;
-            s.MinuteTicks = MinuteTicks; s.HourTicks = HourTicks; s.MaxMwKeys = MaxMwKeys; s.IpSampleLines = IpSampleLines;
+            s.MinuteTicks = MinuteTicks; s.MaxMwKeys = MaxMwKeys; s.IpSampleLines = IpSampleLines;
             s.T = T;
             return s;
         }
@@ -11747,9 +11743,9 @@ namespace LogAnalysisFast
                 int cat;
                 if (isHealth) { cat = 1; } else if (isJmeter) { cat = 0; } else { cat = 2; }
                 long elbAdd = isElbHealth ? 1L : 0L;
-                long hour = ticks - (ticks % HourTicks);
-                string hourText = hour.ToString(Inv);
-                string key = cat.ToString(Inv) + "\n" + hourText + "\n" + ip + "\n" + status;
+                long minute = ticks - (ticks % MinuteTicks);
+                string minuteText = minute.ToString(Inv);
+                string key = cat.ToString(Inv) + "\n" + minuteText + "\n" + ip + "\n" + status;
                 long[] arr;
                 if (MwAgg.TryGetValue(key, out arr))
                 {
@@ -11760,7 +11756,7 @@ namespace LogAnalysisFast
                 }
                 else if (MwAgg.Count >= MaxMwKeys)
                 {
-                    key = cat.ToString(Inv) + "\n" + hourText + "\n" + T.OtherIp + "\n" + status;
+                    key = cat.ToString(Inv) + "\n" + minuteText + "\n" + T.OtherIp + "\n" + status;
                     if (MwAgg.TryGetValue(key, out arr))
                     {
                         arr[0]++;
@@ -12661,7 +12657,6 @@ function Initialize-FastPath {
         $scan.JmeterWord = $script:MwAccessJmeterWord
         $scan.HealthPath = $script:MwAccessHealthPath
         $scan.MinuteTicks = $script:MinuteTicks
-        $scan.HourTicks = $script:HourTicks
         $scan.MaxMwKeys = $script:MaxMwAccessFileKeys
         $scan.IpSampleLines = $script:TaskIpSampleLines
         $scan.T = $texts
@@ -13186,7 +13181,7 @@ try {
             if ($null -ne $hd -and $null -ne $span -and $hd.ZipPath -ceq $f.ZipPath -and $hd.Size -eq $f.Size -and $hd.Analyze -eq $f.Analyze) {
                 $f.SpanFirst = $span[0]; $f.SpanLast = $span[1]
                 # 形式の判定結果を引き継ぐ
-                if (($hd.FormatBy -eq 'new' -or $hd.FormatBy -eq 'cache') -and -not $formatCache.ContainsKey($f.FormatKey)) {
+                if ($hd.FormatBy -in @('new', 'redetect') -or ($hd.FormatBy -eq 'cache' -and -not $formatCache.ContainsKey($f.FormatKey))) {
                     $formatCache[$f.FormatKey] = $LogFormatById[$hd.FormatId]
                 }
                 $resumedCount++
@@ -13194,6 +13189,7 @@ try {
                 Write-Host ($label + '  … 解析済み (読み飛ばし)')
                 continue
             }
+            Write-Warning ('{0}: 再開データが欠損・不整合のため、このファイルを ZIP から再解析します。' -f $f.ZipPath)
             Remove-Item -LiteralPath $ckFinal -Force
         }
 
@@ -13327,7 +13323,7 @@ try {
                         $sampleCount = 0
                     }
                     else {
-                        # 先頭行を読み込み、ログ形式を決定する (同名ファイルで判定済みの場合はその形式を適用)
+                        # 先頭行を読み込み、現在のファイルの判定を優先する。
                         $sample.Clear()
                         try {
                             while ($sample.Count -lt $FormatSampleLines -and $null -ne ($line = $reader.ReadLine())) { $sample.Add($line) }
@@ -13338,11 +13334,12 @@ try {
                         $detected = Get-LogFormat $sample
                         $cached = $formatCache[$f.FormatKey]
                         if ($null -ne $cached) {
-                            if ($null -eq $detected -or $detected.Id -eq $cached.Id -or (Test-LogFormat $cached $sample)) {
+                            if ($null -eq $detected -or $detected.Id -eq $cached.Id) {
                                 $fmt = $cached; $fmtBy = 'cache'
                             }
                             else {
                                 $fmt = $detected; $fmtBy = 'redetect'
+                                $formatCache[$f.FormatKey] = $detected
                             }
                         }
                         elseif ($null -ne $detected) {
@@ -13548,8 +13545,8 @@ try {
                                     elseif ($isJmeter) { $mwCat = 0 }
                                     else { $mwCat = 2 }
                                     $elbAdd = if ($isElbHealth) { 1L } else { 0L }
-                                    $mwHour = $lastTicks - ($lastTicks % $HourTicks)
-                                    $mwKey = ([string]$mwCat) + "`n" + $mwHour + "`n" + $mwIp + "`n" + $mwStatus
+                                    $mwMinute = $lastTicks - ($lastTicks % $MinuteTicks)
+                                    $mwKey = ([string]$mwCat) + "`n" + $mwMinute + "`n" + $mwIp + "`n" + $mwStatus
                                     $mwArr = $null
                                     if ($mwAgg.TryGetValue($mwKey, [ref]$mwArr)) {
                                         $mwArr[0]++
@@ -13559,7 +13556,7 @@ try {
                                     }
                                     else {
                                         if ($mwAgg.Count -ge $MaxMwAccessFileKeys) {
-                                            $mwKey = ([string]$mwCat) + "`n" + $mwHour + "`n" + $MwOtherIpText + "`n" + $mwStatus
+                                            $mwKey = ([string]$mwCat) + "`n" + $mwMinute + "`n" + $MwOtherIpText + "`n" + $mwStatus
                                             if ($mwAgg.TryGetValue($mwKey, [ref]$mwArr)) {
                                                 $mwArr[0]++
                                                 if ($lastTicks -lt $mwArr[1]) { $mwArr[1] = $lastTicks }
@@ -14015,7 +14012,7 @@ try {
         $spanFirst = $firstTicks
         if ($spanFirst -le 0) { $spanFirst = $spanLast }
         $f.SpanFirst = $spanFirst; $f.SpanLast = $spanLast
-        Write-CheckpointSpan $ckFinal $spanFirst $spanLast
+        Write-CheckpointSpan $ckFinal $ckTmp $spanFirst $spanLast
         Move-CompletedFile $ckTmp $ckFinal
 
         $doneBytes += [long]$f.Size
