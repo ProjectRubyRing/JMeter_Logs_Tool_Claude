@@ -2676,6 +2676,58 @@ continuation NEEDLE
     [IO.File]::WriteAllText($j21Rule, '[1, 2]', [Text.UTF8Encoding]::new($false))
     Assert-Fails { & $analyzer -ZipPath $j21Zip -OutputPath (Join-Path $caseDir 'j21-bad.xlsx') -Section gc -GcRuleFile $j21Rule } '形式の JSON'
 
+    # S1: 一覧の並べ替え (Get-TimeSortedRows。C# と PowerShell)。同時刻の行はファイル順・行番号順 (1 行マージ後・GC一覧は番号順)、時刻不明の行は末尾
+    $s1Zip = Join-Path $caseDir 's1-ties.zip'
+    New-LogZip $s1Zip ([ordered]@{
+        'front/logs/api/app.log' = "2026-12-03 10:00:00,000 ERROR [app] (t) tie-a1`n2026-12-03 10:00:00,000 ERROR [app] (t) tie-a2`n2026-12-03 09:59:59,000 ERROR [app] (t) early-a3`n2026-12-03 10:00:00,000 DEBUG [sql] (t) SQL: select 1 from t where a = ?, 1`n2026-12-03 10:00:00,000 DEBUG [sql] (t) SQL: select 2 from t where a = ?, 2`n"
+        'back/logs/api/app.log' = "2026-12-03 10:00:00,000 ERROR [app] (t) tie-b1`n2026-12-03 10:00:01,000 ERROR [app] (t) late-b2`n"
+        'front/logs/api/mid/task1/server.log' = "2026-12-03 10:00:00,000 ERROR [stderr] (t1) java.lang.IllegalStateException: mw-1`n2026-12-03 10:00:00,000 ERROR [stderr] (t1)     at a.B.c(B.java:1)`n2026-12-03 10:00:00,000 ERROR [stderr] (t2) java.lang.IllegalArgumentException: mw-2`n"
+        'front/logs/api/mid/task1/gc.log' = "[2026-12-03T10:00:00.000+0900][1.000s][info][gc] Using G1`n[2026-12-03T10:00:00.000+0900][1.000s][info][gc] GC(1) Pause Young (Normal) (G1 Evacuation Pause) 80M->64M(100M) 6.0ms`n[2026-12-03T10:00:00.000+0900][1.000s][info][gc] GC(2) Pause Young (Normal) (G1 Evacuation Pause) 70M->60M(100M) 7.0ms`n"
+        'front/logs/esys/accesslog-10.0.0.1' = "<log><CA_ERRORFLG>1</CA_ERRORFLG></log>`n2026-12-03 10:00:00.000,<log><CA_ERRORFLG>0</CA_ERRORFLG></log>`n2026-12-03 10:00:00.000,<log><CA_ERRORFLG>1</CA_ERRORFLG></log>`n"
+    })
+    $s1Out = Join-Path $caseDir 's1-ties.xlsx'
+    [void](& $analyzer -ZipPath $s1Zip -OutputPath $s1Out -Section all)
+    $s1Rep = Read-Report $s1Out
+    $s1Err = @((Get-TableRows $s1Rep['AP_エラー一覧']) | ForEach-Object { $_['エラーの内容 (メッセージ)'] })
+    Assert-Equal 'early-a3,tie-a1,tie-a2,tie-b1,late-b2' ($s1Err -join ',') 'S1: AP_エラー一覧は時刻順、同時刻はファイル順・行番号順'
+    $s1Gc = @((Get-TableRows $s1Rep['GC一覧']) | ForEach-Object { $_['GC ID'] })
+    Assert-Equal '1,2' ((@($s1Gc | Where-Object { $_ }) ) -join ',') 'S1: GC一覧の同時刻の GC は記録順'
+    Invoke-BothModes $s1Zip 'S1 C#/PS 一致 (同時刻・時刻不明の行の並び順)' @{ Section = 'all' }
+
+    # S2: 1 行マージ後の MW_エラー一覧は、同時刻のまとまりを先頭の行番号順 (並べ替え用の番号) に並べる。
+    # まとまりは登録 (確定) の順が先頭の行番号順と異なることがある: t1 のまとまり (1 行目) は開いたまま、t2 の 1 つ目のまとまり (3 行目) は
+    # 同じスレッドの次の例外 (5 行目) で確定するため、登録順は B (3 行目) → A (1 行目) → C (5 行目) になる。
+    # S1 は登録順と番号順が同じため、C# の番号順の並べ替え (Rows.TimeSorted の tieIndex) を検証できない。この入力で、C# 経路と PowerShell 経路の両方で確認する
+    $s2Zip = Join-Path $caseDir 's2-merge-ties.zip'
+    New-LogZip $s2Zip ([ordered]@{
+        'front/logs/api/mid/task1/server.log' = (@(
+            '2026-12-03 10:00:00,000 ERROR [stderr] (t1) java.lang.IllegalStateException: A-start',
+            '2026-12-03 10:00:00,000 ERROR [stderr] (t1)     at a.A.m(A.java:1)',
+            '2026-12-03 10:00:00,000 ERROR [stderr] (t2) java.lang.IllegalArgumentException: B-start',
+            '2026-12-03 10:00:00,000 ERROR [stderr] (t2)     at b.B.m(B.java:2)',
+            '2026-12-03 10:00:00,000 ERROR [stderr] (t2) java.lang.NullPointerException: C-start',
+            '2026-12-03 10:00:00,000 ERROR [stderr] (t2)     at c.C.m(C.java:3)'
+        ) -join "`n") + "`n"
+    })
+    $s2HadFastEnv = Test-Path Env:\LOGANALYSIS_DISABLE_FAST
+    $s2PrevFastEnv = if ($s2HadFastEnv) { $env:LOGANALYSIS_DISABLE_FAST } else { $null }
+    try {
+        foreach ($s2Mode in 'cs', 'ps') {
+            if ($s2Mode -eq 'ps') { $env:LOGANALYSIS_DISABLE_FAST = '1' } else { Remove-Item Env:\LOGANALYSIS_DISABLE_FAST -ErrorAction SilentlyContinue }
+            $s2Out = Join-Path $caseDir ('s2-merge-ties-' + $s2Mode + '.xlsx')
+            $s2Log = (& $analyzer -ZipPath $s2Zip -OutputPath $s2Out -Section core -Verbose 4>&1 6>&1 | Out-String)
+            if ($s2Mode -eq 'ps') { Assert-Equal $true $s2Log.Contains('FastPath: disabled (') 'S2 (PS): PowerShell 経路で解析' }
+            else { Assert-Equal $true $s2Log.Contains('FastPath: enabled (') 'S2 (C#): 高速化の処理 (C#) で解析' }
+            $s2Rows = @((Get-TableRows (Read-Report $s2Out)['MW_エラー一覧(マージ後)']) | ForEach-Object { $_ })
+            Assert-Equal '1,3,5' ((@($s2Rows | ForEach-Object { $_['行番号(開始)'] })) -join ',') ('S2 ({0}): MW_エラー一覧(マージ後) の同時刻のまとまりは先頭の行番号順' -f $s2Mode)
+            Assert-Equal 'A-start,B-start,C-start' ((@($s2Rows | ForEach-Object { ([string]$_['エラーの内容 (先頭行)']) -replace '^.*: ', '' })) -join ',') ('S2 ({0}): MW_エラー一覧(マージ後) の同時刻のまとまりの並び (A → B → C)' -f $s2Mode)
+        }
+    }
+    finally {
+        if ($s2HadFastEnv) { $env:LOGANALYSIS_DISABLE_FAST = $s2PrevFastEnv }
+        else { Remove-Item Env:\LOGANALYSIS_DISABLE_FAST -ErrorAction SilentlyContinue }
+    }
+
     # G1: 画面の GC の詳細分析の設定 (停止時間の目標・GC停止上位の件数・判定ルールファイル) と、判定ルールファイルの読み取り (LogArchive.ps1 の Read-GcRuleFile)
     $g1Dir = Join-Path $caseDir 'g1'
     [void][IO.Directory]::CreateDirectory($g1Dir)
@@ -2700,6 +2752,11 @@ continuation NEEDLE
     Assert-Equal $true (Read-GcRuleFile $g1Bad).Error.Contains('TtspNoteMs の値 (abc) は 0 以上の数値') 'G1: 数値以外の値はエラー'
     [IO.File]::WriteAllText($g1Bad, '{ "TtspNoteMs": true }', [Text.Encoding]::UTF8)
     Assert-Equal $true (Read-GcRuleFile $g1Bad).Error.Contains('は 0 以上の数値で指定してください') 'G1: true / false はエラー'
+    # PauseTargetMs の 0 は「自動」ではなく目標 0 ms (すべての停止が目標超過) になるため、0 より大きい値に限る (自動は項目を削除する)
+    [IO.File]::WriteAllText($g1Bad, '{ "PauseTargetMs": 0 }', [Text.Encoding]::UTF8)
+    Assert-Equal 'PauseTargetMs の値 (0) は 0 より大きい数値 (ms) で指定してください (自動にする場合は項目を削除してください)' (Read-GcRuleFile $g1Bad).Error 'G1: PauseTargetMs の 0 はエラー'
+    [IO.File]::WriteAllText($g1Bad, '{ "PauseTargetMs": 0.5, "TtspNoteMs": 0 }', [Text.Encoding]::UTF8)
+    Assert-Equal '' (Read-GcRuleFile $g1Bad).Error 'G1: PauseTargetMs の正の値・ほかの項目の 0 は使用できる'
     [IO.File]::WriteAllText($g1Bad, '{ broken', [Text.Encoding]::UTF8)
     Assert-Equal $true (Read-GcRuleFile $g1Bad).Error.StartsWith('JSON を読み取れません') 'G1: JSON の形式の誤りはエラー'
     [IO.File]::WriteAllText($g1Bad, '[1]', [Text.Encoding]::UTF8)
@@ -2755,6 +2812,38 @@ continuation NEEDLE
         Assert-Equal 0 $perrs.Count "$rel の構文エラーなし"
         Assert-Equal 0 @($ast.FindAll({ param($n) $ps7AstTypes -contains $n.GetType().Name }, $true)).Count "$rel に PowerShell 7 専用構文なし"
         Assert-Equal 0 @($tks | Where-Object { $_.Kind -in @('QuestionQuestion', 'QuestionQuestionEquals') }).Count "$rel に ?? 演算子なし"
+        # -f の書式が定数の文字列は、実行前に書式として正しいかを確認する ({ } をそのまま書くと、その行を実行したときに FormatException になる。
+        # 画面の部品の作成など、Windows でしか実行しない行も Linux で検出するため)
+        $fmtBad = New-Object System.Collections.Generic.List[string]
+        $fmtArgs = [object[]]::new(64)
+        for ($fi = 0; $fi -lt $fmtArgs.Length; $fi++) { $fmtArgs[$fi] = 1 }
+        foreach ($fb in $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.BinaryExpressionAst] -and $n.Operator -eq 'Format' }, $true)) {
+            $fl = $fb.Left
+            while ($fl -is [System.Management.Automation.Language.ParenExpressionAst] -and $fl.Pipeline.PipelineElements.Count -eq 1 -and
+                $fl.Pipeline.PipelineElements[0] -is [System.Management.Automation.Language.CommandExpressionAst]) { $fl = $fl.Pipeline.PipelineElements[0].Expression }
+            if ($fl -isnot [System.Management.Automation.Language.StringConstantExpressionAst]) { continue }
+            try { [void][string]::Format([Globalization.CultureInfo]::InvariantCulture, $fl.Value, $fmtArgs) }
+            catch { $fmtBad.Add(('{0} 行目' -f $fb.Extent.StartLineNumber)) }
+        }
+        Assert-Equal '' ($fmtBad -join ', ') "$rel の -f の書式 (定数) が正しい"
+    }
+    # 高速化の処理 (C#) は Windows PowerShell 5.1 (C# 5 のコンパイラー) でもコンパイルできること (C# 6 以降の構文を使うと、5.1 では
+    # 高速化を使用できず標準の処理で解析するため、結果は同じでも遅くなる)。PowerShell 7 に含まれる Roslyn で C# 5 として確認する
+    if ($PSVersionTable.PSVersion.Major -ge 7) {
+        if ($null -eq ('Microsoft.CodeAnalysis.CSharp.CSharpParseOptions' -as [type])) { Add-Type -AssemblyName Microsoft.CodeAnalysis.CSharp }
+        $csAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $toolRoot 'Invoke-LogAnalysis.ps1'), [ref]$null, [ref]$null)
+        $csVar = $csAst.Find({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -eq '$FastSource' }, $false)
+        $csText = $csVar.Right.Expression.Value
+        $csOpt = [Microsoft.CodeAnalysis.CSharp.CSharpParseOptions]::new([Microsoft.CodeAnalysis.CSharp.LanguageVersion]::CSharp5)
+        $csTree = [Microsoft.CodeAnalysis.CSharp.CSharpSyntaxTree]::ParseText($csText, $csOpt)
+        $csRefs = [System.Collections.Generic.List[Microsoft.CodeAnalysis.MetadataReference]]::new()
+        foreach ($asm in [AppDomain]::CurrentDomain.GetAssemblies()) {
+            if (-not $asm.IsDynamic -and $asm.Location) { $csRefs.Add([Microsoft.CodeAnalysis.MetadataReference]::CreateFromFile($asm.Location)) }
+        }
+        $csComp = [Microsoft.CodeAnalysis.CSharp.CSharpCompilation]::Create('FastSourceCheck', [Microsoft.CodeAnalysis.SyntaxTree[]]@($csTree), $csRefs,
+            [Microsoft.CodeAnalysis.CSharp.CSharpCompilationOptions]::new([Microsoft.CodeAnalysis.OutputKind]::DynamicallyLinkedLibrary))
+        $csErr = @($csComp.GetDiagnostics() | Where-Object { $_.Severity -eq [Microsoft.CodeAnalysis.DiagnosticSeverity]::Error } | ForEach-Object { $_.ToString() })
+        Assert-Equal '' ($csErr -join ' / ') '高速化の処理 (C#) を C# 5 としてコンパイルできる (Windows PowerShell 5.1)'
     }
     $batBytes = [IO.File]::ReadAllBytes((Join-Path $toolRoot 'Invoke-LogAnalysis.bat'))
     Assert-Equal 0 @($batBytes | Where-Object { $_ -gt 127 }).Count 'Invoke-LogAnalysis.bat は ASCII のみ'

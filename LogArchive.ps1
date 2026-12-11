@@ -793,6 +793,11 @@ function Read-GcRuleFile {
             $res.Error = ('{0} の値 ({1}) は 0 以上の数値で指定してください' -f $prop.Name, $prop.Value)
             return $res
         }
+        # 停止時間の目標の 0 は「自動」ではなく 0 ms (すべての停止が目標超過) になるため使用できない (-GcPauseTargetMs・画面の 0 は自動)
+        if ($prop.Name -eq 'PauseTargetMs' -and $val -le 0) {
+            $res.Error = ('{0} の値 ({1}) は 0 より大きい数値 (ms) で指定してください (自動にする場合は項目を削除してください)' -f $prop.Name, $prop.Value)
+            return $res
+        }
         $res.Rules[$prop.Name] = $val
         $res.Applied[$prop.Name] = $val
     }
