@@ -198,8 +198,8 @@
     GC一覧シートに出力する最大行数 (既定値 100000)。分析・時系列・グラフには全件が反映されます。
 
 .PARAMETER GcPauseTargetMs
-    GC の停止時間の目標 (ms)。GC考察・GC停止分析の「目標超過」の判定に使います。0 (既定値) の場合は、GC ログの
-    CommandLine flags の -XX:MaxGCPauseMillis、なければ G1 の既定値 200 ms (-GcRuleFile の PauseTargetMs で変更可) を使います。
+    GC の停止時間の目標 (ms)。GC考察・GC停止分析の「目標超過」の判定に使います。0 (既定値) の場合は自動で、
+    -GcRuleFile の PauseTargetMs、GC ログの CommandLine flags の -XX:MaxGCPauseMillis、G1 の既定値 200 ms の順に使います。
 
 .PARAMETER GcTopPauses
     GC停止上位シートに出力する、JVM ごとの停止時間の長い GC の件数 (既定値 20)。
@@ -207,6 +207,7 @@
 .PARAMETER GcRuleFile
     GC考察の判定しきい値を変更する JSON ファイル (例: {"PauseTargetMs": 300, "TtspNoteMs": 50})。
     指定できる項目と既定値は README の「GC考察の判定ルール」と GC解説シートを参照してください。
+    値は 0 以上の数値です (PauseTargetMs は 0 より大きい値。自動にする場合は項目を削除します)。
 
 .PARAMETER TaskBucketMinutes
     タスク負荷グラフ・タスク負荷データシートの時系列の集計単位 (分)。0 (既定値) の場合は、グラフの初期表示の
@@ -2458,6 +2459,11 @@ function Get-TimeSortedRows {
         if ($n -eq 1) { $single[0] = $List[0] }
         return , $single
     }
+    if ($script:Fast) {
+        # (高速化の処理 (C#)。結果は以下の処理と同じ。想定外の値がある場合は $null が返るため、以下の処理で並べ替える)
+        $fastSorted = $script:FastRows::TimeSorted($List, $TieIndex)
+        if ($null -ne $fastSorted) { return , $fastSorted }
+    }
     $items = $List.ToArray()
     $keys = [long[]]::new($n)
     $order = [int[]]::new($n)
@@ -4556,6 +4562,8 @@ $GcListMap = @(
     @(32, $GN_USER), @(33, $GN_SYS), @(34, $GN_REAL), @(35, $GN_WORK), @(36, $GN_PPRE), @(37, $GN_PEVAC), @(38, $GN_PPOST), @(39, $GN_POTHER)
 )
 $GcListWidth = 48
+$GcListMapDst = [int[]]@($GcListMap | ForEach-Object { $_[0] })      # (高速化の処理 (C#) の Rows.CopyGcNums に渡す、GcListMap の列と項目の位置)
+$GcListMapSrc = [int[]]@($GcListMap | ForEach-Object { $_[1] })
 
 function Get-GcJvm {
     # GC イベントの登録先の JVM (ファイルのコンテナ / サービス / タスクID) を返す。JVM が変わった場合は前の JVM を確定する
@@ -5277,6 +5285,7 @@ function Complete-GcJvm {
     $hasAlloc = $false; $hasPromo = $false; $hasMeta = $false; $hasGen = $false; $hasHum = $false
     $listRows = $script:GcListRows
     $used = $script:GcListUsed
+    $fastRows = [bool]$script:Fast        # GC一覧の数値列の書き込みに高速化の処理 (C#) を使う
     $label = $Jvm.Label
     $deep = New-GcDeep $Jvm
 
@@ -5327,9 +5336,12 @@ function Complete-GcJvm {
             if ([int]$ev[5] -ge 0) { $row[7] = [int]$ev[5]; $used[7] = $true }
             $row[8] = $script:GcCatNames[$cat]; $row[9] = $type
             if ($cause.Length -gt 0) { $row[10] = $cause; $used[10] = $true }
-            foreach ($mp in $script:GcListMap) {
-                $v = $nn[$mp[1]]
-                if (-not [double]::IsNaN($v)) { $row[$mp[0]] = $v; $used[$mp[0]] = $true }
+            if ($fastRows) { $script:FastRows::CopyGcNums($row, $used, $nn, $script:GcListMapDst, $script:GcListMapSrc) }
+            else {
+                foreach ($mp in $script:GcListMap) {
+                    $v = $nn[$mp[1]]
+                    if (-not [double]::IsNaN($v)) { $row[$mp[0]] = $v; $used[$mp[0]] = $true }
+                }
             }
             $noteText = [string]$ev[9]
             if ($mark.Length -gt 0) { if ($noteText.Length -gt 0) { $noteText = $mark + ' / ' + $noteText } else { $noteText = $mark } }
@@ -12582,6 +12594,78 @@ namespace LogAnalysisFast
             }
         }
     }
+
+    // 一覧・GC一覧の行の処理 (Get-TimeSortedRows / Complete-GcJvm の GC一覧の数値列と同じ結果)
+    public static class Rows
+    {
+        private static readonly CultureInfo Inv = CultureInfo.InvariantCulture;
+
+        // 行 (先頭要素が DateTime、時刻不明は null) を時刻順に並べ替える。同時刻の行は登録順、または tieIndex の位置の番号 (重複しない long) の順。
+        // 時刻不明の行は末尾 (登録順)。想定外の値 (先頭要素が DateTime でも null でもない行) がある場合は null を返す (スクリプトの処理で並べ替える)
+        public static object[] TimeSorted(IList list, int tieIndex)
+        {
+            int n = list.Count;
+            object[] items = new object[n];
+            for (int i = 0; i < n; i++) { items[i] = Ps.Unwrap(list[i]); }
+            if (n < 2) { return items; }
+            long[] keys = new long[n];
+            int[] order = new int[n];
+            for (int i = 0; i < n; i++)
+            {
+                object[] row = items[i] as object[];
+                if (row == null || row.Length == 0) { return null; }
+                object t = Ps.Unwrap(row[0]);
+                if (t == null) { keys[i] = long.MaxValue; }
+                else if (t is DateTime) { keys[i] = ((DateTime)t).Ticks; }
+                else { return null; }
+                order[i] = i;
+            }
+            Array.Sort(keys, order);
+            int a = 0;
+            while (a < n)
+            {
+                int b = a + 1;
+                long k = keys[a];
+                while (b < n && keys[b] == k) { b++; }
+                if (b - a > 1)
+                {
+                    if (tieIndex >= 0)
+                    {
+                        int m = b - a;
+                        long[] tie = new long[m];
+                        int[] sub = new int[m];
+                        for (int x = 0; x < m; x++)
+                        {
+                            sub[x] = order[a + x];
+                            object[] row = (object[])items[sub[x]];
+                            object v = tieIndex < row.Length ? Ps.Unwrap(row[tieIndex]) : null;
+                            tie[x] = v == null ? 0L : (long)LanguagePrimitives.ConvertTo(v, typeof(long), Inv);
+                        }
+                        Array.Sort(tie, sub);
+                        Array.Copy(sub, 0, order, a, m);
+                    }
+                    else
+                    {
+                        Array.Sort(order, a, b - a);
+                    }
+                }
+                a = b;
+            }
+            object[] sorted = new object[n];
+            for (int i = 0; i < n; i++) { sorted[i] = items[order[i]]; }
+            return sorted;
+        }
+
+        // GC一覧の行に、GC イベントの数値項目 (NaN 以外) を写す (dst[i] 列 ← nums[src[i]]。値のある列は used に記録する)
+        public static void CopyGcNums(object[] row, bool[] used, double[] nums, int[] dst, int[] src)
+        {
+            for (int i = 0; i < dst.Length; i++)
+            {
+                double v = nums[src[i]];
+                if (!double.IsNaN(v)) { row[dst[i]] = v; used[dst[i]] = true; }
+            }
+        }
+    }
 }
 '@
 
@@ -12606,6 +12690,7 @@ function Initialize-FastPath {
         $script:FastXmlRows = [type]($ns + '.XmlRows')
         $script:FastWordMatcher = [type]($ns + '.WordMatcher')
         $script:FastMwSelector = [type]($ns + '.MwDetailSelector')
+        $script:FastRows = [type]($ns + '.Rows')
         $texts = New-Object ($ns + '.Texts')
         $texts.TruncSuffix = $script:TruncSuffix
         $texts.NoValue = $script:FlagNoValue
