@@ -2505,6 +2505,8 @@ continuation NEEDLE
     & $j21Add 200.03 'GC(7) Concurrent Clear Claimed Marks'
     & $j21Add 200.031 'GC(7) Concurrent Clear Claimed Marks 0.010ms'
     & $j21Add 200.031 'GC(7) Concurrent Mark (200.031s)'
+    # (並行マーキングのワーカー数は並行サイクルの GC ID (7) に出力される。同じ GC ID の Remark の停止のワーカー数ではない)
+    & $j21Add 200.032 'GC(7) Using 1 workers of 1 for marking'
     & $j21Add 200.531 'GC(7) Concurrent Mark (200.031s, 200.531s) 500.000ms'
     & $j21Add 200.6 'GC(7) Pause Remark'
     & $j21Add 200.606 'GC(7) Pause Remark 470M->460M(1024M) 6.000ms'
@@ -2560,9 +2562,18 @@ continuation NEEDLE
     foreach ($sn in 'GC考察', 'GC停止分析', 'GC停止上位') { Assert-Equal $true $j21Rep.ContainsKey($sn) "J21: $sn シートを出力" }
     $j21Gc = Get-TableRows $j21Rep['GC一覧']
     Assert-Equal 18 @($j21Gc | Where-Object { $_['ECS タスクID'] -eq 'task-j21' -and $_['区分'] -ne 'JVM 起動' }).Count 'J21: GC 18 件 (停止 17 + 並行サイクル 1)'
+    $j21Remark = @($j21Gc | Where-Object { $_['種別'] -eq 'Pause Remark' })
+    Assert-Equal 1 $j21Remark.Count 'J21: Pause Remark 1 件'
+    Assert-Equal '' ([string]$j21Remark[0]['並列ワーカー数']) 'J21: 並行マーキングのワーカー数 (Using 1 workers of 1 for marking) を同じ GC ID の Remark の停止のワーカー数にしない'
+    Assert-Equal '2' ([string]@($j21Gc | Where-Object { $_['種別'] -eq 'Pause Young (Normal)' })[0]['並列ワーカー数']) 'J21: 退避のワーカー数 (Using 2 workers of 2 for evacuation) は停止のワーカー数'
+    $j21LongFind = @((Get-TableRows $j21Rep['GC所見']) | Where-Object { $_['項目'] -eq '停止時間が長い (Young / Mixed GC など)' })
+    Assert-Equal 1 $j21LongFind.Count 'J21: 停止時間が長い (Full GC 以外の最大 350 ms) の所見'
+    Assert-Equal $true $j21LongFind[0]['状況 (詳細な説明)'].Contains('G1 の停止時間の目標 (200 ms。ツールの既定値') "J21: 停止時間の目標 (既定 200 ms) を超えた説明 ($($j21LongFind[0]['状況 (詳細な説明)']))"
     $j21Ins = @{}
     foreach ($r in (Get-TableRows $j21Rep['GC考察'])) { $j21Ins[$r['観点']] = $r }
-    Assert-Equal 17 $j21Ins.Count 'J21: GC考察は 17 観点'
+    Assert-Equal 18 $j21Ins.Count 'J21: GC考察は 18 観点 (メモリリーク (GC 後ヒープの増加傾向) を含む)'
+    Assert-Equal '評価不可' $j21Ins['メモリリーク (GC 後ヒープの増加傾向)']['判定'] 'J21: 1 時間未満の G1 ログはメモリリークの判定に必要な区間・期間が不足 (評価不可)'
+    Assert-Equal $true $j21Ins['メモリリーク (GC 後ヒープの増加傾向)']['考察'].Contains('判定に必要な情報が不足しているため判定できません') 'J21: メモリリークを判定できない旨を考察に記載'
     Assert-Equal '警告' $j21Ins['停止時間の分布と目標']['判定'] 'J21: P99 1,200 ms (>= 500 ms) で停止時間の分布は警告'
     Assert-Equal $true $j21Ins['停止時間の分布と目標']['根拠 (GC ログの数値)'].Contains('P50 15.0 ms ／ P90 350.0 ms ／ P99 1,200.0 ms') "J21: 停止時間の P50 / P90 / P99 ($($j21Ins['停止時間の分布と目標']['根拠 (GC ログの数値)']))"
     Assert-Equal $true $j21Ins['停止時間の分布と目標']['根拠 (GC ログの数値)'].Contains('目標 200 ms 超過 2 回') 'J21: 目標 (G1 既定 200 ms) の超過 2 回'
@@ -2650,7 +2661,9 @@ continuation NEEDLE
     $cycleFull = (Get-TableRows $cycleRep['GC考察']) | Where-Object { $_['観点'] -eq 'Full GC と Full GC 後のヒープ' }
     Assert-Equal $true $cycleFull['根拠 (GC ログの数値)'].Contains('並行サイクルの途中の Full GC 2 回') '先行区間の復元、終了境界、Undo を区別'
     Assert-Equal $true $cycleFull['根拠 (GC ログの数値)'].Contains('使用量の減少なし 1 回') 'Full GC 前後で差がゼロの回数'
-    Assert-Equal $true $cycleFull['考察'].Contains('最大 3 回連続で増加') 'Full GC 後のヒープ増加は再起動や途中の減少を越えてつなげない'
+    # (100 → 110 → 120 MB の 3 回の Full GC。増加は 2 回)
+    Assert-Equal $true $cycleFull['考察'].Contains('連続する 3 回の Full GC にわたって増え続けました (前回の Full GC 後より増加が 2 回連続)') 'Full GC 後のヒープ増加は再起動や途中の減少を越えてつなげない (Full GC の回数と増加の回数を区別)'
+    Assert-Equal $true $cycleFull['判定のしきい値'].Contains('連続する 3 回以上の Full GC にわたって増加 (前回の Full GC 後より 2 回以上続けて増加): 警告') 'Full GC 後の増加のしきい値の説明'
     Invoke-BothModes $cycleZip 'G1 並行マーキングの終了区間' @{ Section = 'gc' }
 
     # J21: -GcPauseTargetMs で停止時間の目標を変更 (Full GC 1,200 ms だけが 1,000 ms を超える)
@@ -2660,6 +2673,9 @@ continuation NEEDLE
     $j21PsT = (Get-TableRows $j21RepT['GC停止分析'])[0]
     Assert-Equal '1000,1' (($j21PsT['目標(ms)'], $j21PsT['目標超過(回)']) -join ',') 'J21: -GcPauseTargetMs 1000 で目標と超過回数が変わる'
     Assert-Equal $true $j21PsT['停止時間の目標の根拠'].Contains('-GcPauseTargetMs') 'J21: 目標の根拠に指定値と記載'
+    # 目標 1,000 ms では Full GC 以外の最大 350 ms は目標以内のため、GC所見・GCグラフに「目標を超えています」(既定値 200 ms との比較) と書かない
+    $j21LongFindT = @((Get-TableRows $j21RepT['GC所見']) | Where-Object { $_['項目'] -eq '停止時間が長い (Young / Mixed GC など)' })[0]
+    Assert-Equal $false ($j21LongFindT['状況 (詳細な説明)'].Contains('停止時間の目標 (') -or $j21LongFindT['状況 (詳細な説明)'].Contains('既定値 200 ms')) "J21: -GcPauseTargetMs 1000 では目標超過と書かない ($($j21LongFindT['状況 (詳細な説明)']))"
     # J21: -GcRuleFile でしきい値を変更 (TTSP の注意 100 → 200 ms で良好)・不明な項目は警告・負の値はエラー
     $j21Rule = Join-Path $caseDir 'gc-rules.json'
     [IO.File]::WriteAllText($j21Rule, '{ "TtspNoteMs": 200, "NoSuchRule": 1 }', [Text.UTF8Encoding]::new($true))
@@ -2675,6 +2691,228 @@ continuation NEEDLE
     Assert-Fails { & $analyzer -ZipPath $j21Zip -OutputPath (Join-Path $caseDir 'j21-bad.xlsx') -Section gc -GcRuleFile $j21Rule } '0 以上の数値'
     [IO.File]::WriteAllText($j21Rule, '[1, 2]', [Text.UTF8Encoding]::new($false))
     Assert-Fails { & $analyzer -ZipPath $j21Zip -OutputPath (Join-Path $caseDir 'j21-bad.xlsx') -Section gc -GcRuleFile $j21Rule } '形式の JSON'
+
+    # GC2: GC ログの数値・判定の修正 (C# と PowerShell の両方)
+    #   dedup : JDK 8 G1 の [GC concurrent-string-deduplication, …] / [GC concurrent-mark-reset-for-overflow] を停止 (Young GC) として数えない
+    #           (以前は 24 B の重複排除の量を GC 後のヒープ (0 MB)・停止時間 (0.0243 ms) とし、直後の割り当て量をヒープ全体にしていた)
+    #   edge  : GC時系列の区間の GC スループットは、ログの期間との重なりが区間の半分 (最大 5 分) 以上の区間だけ求める
+    #           (以前は区間の終わりの 10 ms 前の 50 ms の停止で 0% になり、GC考察の GC オーバーヘッドを警告にしていた)
+    #   par / ser / j8 : ローテーションで Using … / CommandLine flags が残っていない GC ログの GC 方式を、ヒープの世代の名前から推定する
+    #           (以前は GC 方式が「不明」になり、Parallel / Serial の通常の Full GC を「重大」と判定していた)
+    #   par10 : Parallel の Full GC が 10 分に 1 回 (ちょうど) は「10 分に 1 回以上」で警告
+    $gc2 = [ordered]@{}
+    $gc2['front/logs/api/mid/dedup/gc.log'] = (@(
+            '2026-12-03T10:00:05.000+0900: 5.000: [GC pause (G1 Evacuation Pause) (young), 0.0123456 secs]'
+            '   [Parallel Time: 10.0 ms, GC Workers: 4]'
+            '   [Eden: 100.0M(100.0M)->0.0B(100.0M) Survivors: 0.0B->10.0M Heap: 500.0M(1024.0M)->410.0M(1024.0M)]'
+            ' [Times: user=0.04 sys=0.00, real=0.01 secs]'
+            '2026-12-03T10:00:06.000+0900: 6.000: [GC concurrent-string-deduplication, 24.0B->0.0B(24.0B), avg 99.9%, 0.0000243 secs]'
+            '2026-12-03T10:00:15.000+0900: 15.000: [GC pause (G1 Evacuation Pause) (young), 0.0123456 secs]'
+            '   [Parallel Time: 10.0 ms, GC Workers: 4]'
+            '   [Eden: 100.0M(100.0M)->0.0B(100.0M) Survivors: 10.0M->10.0M Heap: 510.0M(1024.0M)->420.0M(1024.0M)]'
+            ' [Times: user=0.04 sys=0.00, real=0.01 secs]'
+            '2026-12-03T10:00:16.000+0900: 16.000: [GC concurrent-mark-reset-for-overflow]'
+            '2026-12-03T10:00:25.000+0900: 25.000: [GC pause (G1 Evacuation Pause) (young), 0.0123456 secs]'
+            '   [Parallel Time: 10.0 ms, GC Workers: 4]'
+            '   [Eden: 100.0M(100.0M)->0.0B(100.0M) Survivors: 10.0M->10.0M Heap: 520.0M(1024.0M)->430.0M(1024.0M)]'
+            ' [Times: user=0.04 sys=0.00, real=0.01 secs]'
+        ) -join "`n") + "`n"
+    $gc2Edge = [System.Collections.Generic.List[string]]::new()
+    $gc2Edge.Add('[2026-12-03T09:59:59.990+0900][100000ms] Using G1')
+    $gc2Edge.Add('[2026-12-03T09:59:59.990+0900][100000ms] GC(1) Pause Young (Normal) (G1 Evacuation Pause) 500M->400M(1024M) 50.000ms')
+    for ($gi = 0; $gi -lt 30; $gi++) {
+        $gt = ([datetime]'2026-12-03T10:00:30').AddSeconds($gi * 30)
+        $gc2Edge.Add(('[{0}+0900][{1}ms] GC({2}) Pause Young (Normal) (G1 Evacuation Pause) 500M->400M(1024M) 5.000ms' -f $gt.ToString('yyyy-MM-ddTHH:mm:ss.fff'), (130000 + $gi * 30000), ($gi + 2)))
+    }
+    $gc2['front/logs/api/mid/edge/gc.log'] = ($gc2Edge -join "`n") + "`n"
+    $gc2['front/logs/api/mid/par/gc.log.3'] = (@(
+            '[2026-12-03T10:00:01.000+0900][1000ms] GC(10) Pause Young (Allocation Failure)'
+            '[2026-12-03T10:00:01.010+0900][1010ms] GC(10) PSYoungGen: 6144K(9216K)->512K(9216K) Eden: 6144K(8192K)->0K(8192K) From: 0K(1024K)->512K(1024K)'
+            '[2026-12-03T10:00:01.010+0900][1010ms] GC(10) ParOldGen: 0K(20480K)->8K(20480K)'
+            '[2026-12-03T10:00:01.010+0900][1010ms] GC(10) Pause Young (Allocation Failure) 6M->0M(29M) 10.000ms'
+            '[2026-12-03T10:20:01.000+0900][1201000ms] GC(11) Pause Full (Ergonomics)'
+            '[2026-12-03T10:20:01.150+0900][1201150ms] GC(11) PSYoungGen: 6144K(9216K)->0K(9216K) Eden: 6144K(8192K)->0K(8192K) From: 0K(1024K)->0K(1024K)'
+            '[2026-12-03T10:20:01.150+0900][1201150ms] GC(11) ParOldGen: 18000K(20480K)->9000K(20480K)'
+            '[2026-12-03T10:20:01.150+0900][1201150ms] GC(11) Pause Full (Ergonomics) 24M->9M(29M) 150.000ms'
+        ) -join "`n") + "`n"
+    $gc2['front/logs/api/mid/ser/gc.log.2'] = (@(
+            '[2026-12-03T10:00:01.000+0900][1000ms] GC(10) Pause Young (Allocation Failure)'
+            '[2026-12-03T10:00:01.010+0900][1010ms] GC(10) DefNew: 4416K(4928K)->512K(4928K) Eden: 4416K(4416K)->0K(4416K) From: 0K(512K)->512K(512K)'
+            '[2026-12-03T10:00:01.010+0900][1010ms] GC(10) Tenured: 0K(10944K)->1234K(10944K)'
+            '[2026-12-03T10:00:01.010+0900][1010ms] GC(10) Pause Young (Allocation Failure) 4M->1M(15M) 10.000ms'
+            '[2026-12-03T10:20:01.000+0900][1201000ms] GC(11) Pause Full (Allocation Failure)'
+            '[2026-12-03T10:20:01.150+0900][1201150ms] GC(11) Tenured: 9000K(10944K)->5000K(10944K)'
+            '[2026-12-03T10:20:01.150+0900][1201150ms] GC(11) Pause Full (Allocation Failure) 13M->5M(15M) 150.000ms'
+        ) -join "`n") + "`n"
+    $gc2['front/logs/api/mid/j8/gc.log.1'] = (@(
+            '2026-12-03T10:00:05.000+0900: 5.000: [GC (Allocation Failure) [PSYoungGen: 65536K->10720K(76288K)] 65536K->10728K(251392K), 0.0123456 secs] [Times: user=0.03 sys=0.01, real=0.01 secs]'
+            '2026-12-03T10:20:05.000+0900: 1205.000: [Full GC (Ergonomics) [PSYoungGen: 10720K->0K(76288K)] [ParOldGen: 8K->10500K(175104K)] 10728K->10500K(251392K), [Metaspace: 3000K->3000K(1056768K)], 0.0500000 secs] [Times: user=0.10 sys=0.00, real=0.05 secs]'
+        ) -join "`n") + "`n"
+    $gc2['front/logs/api/mid/par10/gc.log.4'] = (@(
+            '[2026-12-03T10:00:01.000+0900][1000ms] GC(20) Pause Full (Ergonomics)'
+            '[2026-12-03T10:00:01.150+0900][1150ms] GC(20) PSYoungGen: 6144K(9216K)->0K(9216K) Eden: 6144K(8192K)->0K(8192K) From: 0K(1024K)->0K(1024K)'
+            '[2026-12-03T10:00:01.150+0900][1150ms] GC(20) ParOldGen: 18000K(20480K)->9000K(20480K)'
+            '[2026-12-03T10:00:01.150+0900][1150ms] GC(20) Pause Full (Ergonomics) 24M->9M(29M) 150.000ms'
+            '[2026-12-03T10:20:01.000+0900][1201000ms] GC(21) Pause Full (Ergonomics)'
+            '[2026-12-03T10:20:01.150+0900][1201150ms] GC(21) PSYoungGen: 6144K(9216K)->0K(9216K) Eden: 6144K(8192K)->0K(8192K) From: 0K(1024K)->0K(1024K)'
+            '[2026-12-03T10:20:01.150+0900][1201150ms] GC(21) ParOldGen: 19000K(20480K)->10000K(20480K)'
+            '[2026-12-03T10:20:01.150+0900][1201150ms] GC(21) Pause Full (Ergonomics) 24M->10M(29M) 150.000ms'
+        ) -join "`n") + "`n"
+    $gc2Zip = Join-Path $caseDir 'gc2.zip'
+    New-LogZip $gc2Zip $gc2
+    $gc2Out = Join-Path $caseDir 'gc2.xlsx'
+    [void](& $analyzer -ZipPath $gc2Zip -OutputPath $gc2Out -Section gc -GcBucketMinutes 10 -AnalysisStart '2026-12-03 09:00')
+    $gc2Rep = Read-Report $gc2Out
+    $gc2An = @{}
+    foreach ($r in (Get-TableRows $gc2Rep['GC分析'])) { $gc2An[$r['ECS タスクID']] = $r }
+    Assert-Equal '3,3' (($gc2An['dedup']['GC 回数(停止)'], $gc2An['dedup']['Young GC']) -join ',') 'GC2: JDK 8 G1 の concurrent-string-deduplication・mark-reset-for-overflow の行を停止として数えない'
+    Assert-Equal '410,10' (($gc2An['dedup']['GC 後ヒープ最小 (MB)'], $gc2An['dedup']['割り当て速度平均 (MB/秒)']) -join ',') 'GC2: 重複排除の量 (24 B) を GC 後のヒープ・割り当て量の起点にしない (100 MB / 10 秒)'
+    $gc2EdgeRows = @((Get-TableRows $gc2Rep['GC時系列']) | Where-Object { $_['ECS タスクID'] -eq 'edge' })
+    Assert-Equal 3 $gc2EdgeRows.Count 'GC2: edge の GC時系列は 09:50 / 10:00 / 10:10 の 3 区間'
+    Assert-Equal '' ([string]$gc2EdgeRows[0]['GC スループット (%)']) 'GC2: ログの期間との重なりが 10 ms の最初の区間のスループットは求めない'
+    Assert-Equal '50' ([string]$gc2EdgeRows[0]['平均停止(ms)']) 'GC2: 最初の区間の平均停止 (停止時間の分かる停止の平均)'
+    Assert-Equal $true ([double]$gc2EdgeRows[1]['GC スループット (%)'] -gt 99 -and [double]$gc2EdgeRows[2]['GC スループット (%)'] -gt 99) 'GC2: 重なりが区間の半分 (最大 5 分) 以上の区間はスループットを求める'
+    $gc2EdgeIns = @((Get-TableRows $gc2Rep['GC考察']) | Where-Object { $_['ECS タスクID'] -eq 'edge' -and $_['観点'] -like 'GC オーバーヘッド*' })[0]
+    Assert-Equal '良好' $gc2EdgeIns['判定'] "GC2: 区間の端の短い重なりで GC オーバーヘッドを警告にしない ($($gc2EdgeIns['根拠 (GC ログの数値)']))"
+    Assert-Equal 'Parallel GC,注意' (($gc2An['par']['GC 方式'], $gc2An['par']['総合評価']) -join ',') 'GC2: Using … のない統合ログの GC 方式を PSYoungGen / ParOldGen から推定 (Parallel の Full GC 1 回は注意)'
+    Assert-Equal $true $gc2An['par']['JVM の設定(GC ログの先頭の情報)'].Contains('GC 方式 (世代名から推定): Parallel') 'GC2: 推定した GC 方式を JVM の設定に表示'
+    Assert-Equal 'Serial GC,注意' (($gc2An['ser']['GC 方式'], $gc2An['ser']['総合評価']) -join ',') 'GC2: DefNew / Tenured から Serial GC と推定'
+    Assert-Equal 'Parallel GC,注意' (($gc2An['j8']['GC 方式'], $gc2An['j8']['総合評価']) -join ',') 'GC2: CommandLine flags のない JDK 8 の GC ログの GC 方式を PSYoungGen から推定'
+    Assert-Equal 'Parallel GC,警告' (($gc2An['par10']['GC 方式'], $gc2An['par10']['総合評価']) -join ',') 'GC2: Parallel の Full GC が 10 分に 1 回 (ちょうど) は警告'
+    Invoke-BothModes $gc2Zip 'GC2 C#/PS 一致 (GC の数値・判定の修正)' @{ Section = @('gc'); GcBucketMinutes = 10; AnalysisStart = [datetime]'2026-12-03 09:00' }
+
+    # GC3: timemillis と uptimemillis を両方出力する統合ログ (JVM はデコレーターを timemillis → uptimemillis の順に出力する) の時刻は timemillis から求める
+    #      (以前は同じグループの最後の値 (uptimemillis) だけを読み、時刻を ZIP の更新日時から推定していた)
+    $gc3T0 = [DateTimeOffset]::new(2026, 12, 3, 10, 0, 1, [TimeSpan]::Zero).ToUnixTimeMilliseconds()
+    $gc3Zip = Join-Path $caseDir 'gc3.zip'
+    New-LogZip $gc3Zip @{
+        'front/logs/api/mid/tmum/gc.log' = ("[{0}ms][1000ms][info][gc] GC(1) Pause Young (Normal) (G1 Evacuation Pause) 50M->20M(200M) 5.000ms`n[{1}ms][61000ms][info][gc] GC(2) Pause Young (Normal) (G1 Evacuation Pause) 60M->22M(200M) 6.000ms`n" -f $gc3T0, ($gc3T0 + 60000))
+    }
+    $gc3Out = Join-Path $caseDir 'gc3.xlsx'
+    [void](& $analyzer -ZipPath $gc3Zip -OutputPath $gc3Out -Section gc)
+    $gc3An = (Get-TableRows (Read-Report $gc3Out)['GC分析'])[0]
+    Assert-Equal '2' $gc3An['GC 回数(停止)'] 'GC3: timemillis と uptimemillis の両方があるログの GC を数える'
+    Assert-Equal ([datetime]'2026-12-03T10:00:01') ([datetime]::FromOADate([double]$gc3An['ログ開始'])) 'GC3: 時刻は timemillis (1970/01/01 からのミリ秒) から求める (ZIP の更新日時からの推定ではない)'
+    Invoke-BothModes $gc3Zip 'GC3 C#/PS 一致 (timemillis + uptimemillis)' @{ Section = @('gc') }
+
+    # LK: メモリリーク (GC 後ヒープの増加傾向) の判定。判定に必要な情報 (最後の JVM の起動以降に 10 分の区間 8 区間以上・2 時間以上) が
+    #     不足する場合は「判定不可」、緩やかな増加の兆候があるのに情報が足りず判定できない場合は「注意」とし、その旨を GC分析・GC所見・
+    #     GCグラフ・GC考察・サマリーに書く (以前は判定できない場合に何も書かず、GCグラフに「2 時間以上・8 点未満のため算出対象外」と誤記していた)
+    $lkLog = {
+        # Start から Minutes 分ごとの G1 の Young GC (Afters: GC 後のヒープ (MB)。MixedAt: Mixed GC にする番号。NoHeap: ヒープ使用量のない停止)
+        param([datetime]$Start, [double]$Minutes, [double[]]$Afters, [int[]]$MixedAt = @(), [switch]$NoHeap, [double]$UpStart = 0)
+        $l = [System.Collections.Generic.List[string]]::new()
+        $l.Add(('[{0}+0900][{1:0.000}s][info][gc] Using G1' -f $Start.ToString('yyyy-MM-ddTHH:mm:ss.fff'), $UpStart))
+        $l.Add(('[{0}+0900][{1:0.000}s][info][gc,init] Heap Max Capacity: 1024M' -f $Start.AddMilliseconds(1).ToString('yyyy-MM-ddTHH:mm:ss.fff'), ($UpStart + 0.001)))
+        for ($i = 0; $i -lt $Afters.Count; $i++) {
+            $t = $Start.AddMinutes($i * $Minutes + 0.5)
+            $up = $UpStart + ($t - $Start).TotalSeconds
+            $ts = $t.ToString('yyyy-MM-ddTHH:mm:ss.fff')
+            if ($NoHeap) { $l.Add(('[{0}+0900][{1:0.000}s][info][gc] GC({2}) Pause Remark 3.000ms' -f $ts, $up, $i)); continue }
+            $kind = 'Young (Normal)'
+            if ($MixedAt -contains $i) { $kind = 'Young (Mixed)' }
+            $l.Add(('[{0}+0900][{1:0.000}s][info][gc] GC({2}) Pause {3} (G1 Evacuation Pause) {4}M->{5}M(1024M) 5.000ms' -f $ts, $up, $i, $kind, ([int]$Afters[$i] + 100), [int]$Afters[$i]))
+        }
+        return $l.ToArray()
+    }
+    $lkT0 = [datetime]'2026-12-03T06:00:00'
+    $lkRise = @(); for ($k = 0; $k -le 12; $k++) { $lkRise += 100 + $k * 5 }           # 1 時間で 100 → 160 MB (7 区間)
+    $lkSlow = @(); for ($k = 0; $k -le 18; $k++) { $lkSlow += 200 + $k }               # 3 時間で 200 → 218 MB (しきい値 51.2 MB 未満・約 8.5 時間で到達するペース)
+    $lkFlat3h = @(); for ($k = 0; $k -le 18; $k++) { $lkFlat3h += 200 + ($k % 2) }
+    $lkSteep = @(); for ($k = 0; $k -le 18; $k++) { $lkSteep += 100 + $k * 20 }
+    $lkRestart = (& $lkLog $lkT0 10 @(100, 110, 120, 130)) + (& $lkLog $lkT0.AddMinutes(150) 10 @(1, 2) -NoHeap)
+    $lkZip = Join-Path $caseDir 'lk.zip'
+    New-LogZip $lkZip ([ordered]@{
+        'front/logs/api/mid/lk-rise/gc.log'    = ((& $lkLog $lkT0 5 $lkRise) -join "`n") + "`n"
+        'front/logs/api/mid/lk-flat/gc.log'    = ((& $lkLog $lkT0 5 @(100, 101, 100, 100, 101, 100, 100, 101, 100, 100, 101)) -join "`n") + "`n"
+        'front/logs/api/mid/lk-slow/gc.log'    = ((& $lkLog $lkT0 10 $lkSlow @(9)) -join "`n") + "`n"
+        'front/logs/api/mid/lk-none/gc.log'    = ((& $lkLog $lkT0 10 $lkFlat3h @(9)) -join "`n") + "`n"
+        'front/logs/api/mid/lk-leak/gc.log'    = ((& $lkLog $lkT0 10 $lkSteep) -join "`n") + "`n"
+        'front/logs/api/mid/lk-noheap/gc.log'  = ((& $lkLog $lkT0 10 @(1, 2, 3, 4) -NoHeap) -join "`n") + "`n"
+        'front/logs/api/mid/lk-restart/gc.log' = ($lkRestart -join "`n") + "`n"
+    })
+    $lkOut = Join-Path $caseDir 'lk.xlsx'
+    [void](& $analyzer -ZipPath $lkZip -OutputPath $lkOut -Section core, gc)
+    $lkRep = Read-Report $lkOut
+    $lkAn = @{}
+    foreach ($r in (Get-TableRows $lkRep['GC分析'])) { $lkAn[$r['ECS タスクID']] = $r }
+    Assert-Equal '注意,注意 (増加の兆候あり・情報不足で判定不可)' (($lkAn['lk-rise']['総合評価'], $lkAn['lk-rise']['メモリリークの判定']) -join ',') 'LK: 1 時間で上昇 (暫定の回帰直線) は増加の兆候 (注意。判定に必要な情報が不足)'
+    Assert-Equal '良好,判定不可 (情報不足)' (($lkAn['lk-flat']['総合評価'], $lkAn['lk-flat']['メモリリークの判定']) -join ',') 'LK: 1 時間未満・平坦は判定不可 (総合評価は変えない)'
+    Assert-Equal '注意,注意 (増加の兆候あり・情報不足で判定不可)' (($lkAn['lk-slow']['総合評価'], $lkAn['lk-slow']['メモリリークの判定']) -join ',') 'LK: 3 時間の緩やかな上昇 (増加量がしきい値未満) は判定に必要な期間が不足 (注意)'
+    Assert-Equal '良好,増加傾向なし' (($lkAn['lk-none']['総合評価'], $lkAn['lk-none']['メモリリークの判定']) -join ',') 'LK: 3 時間・平坦は増加傾向なし'
+    Assert-Equal '重大,重大 (増加傾向あり)' (($lkAn['lk-leak']['総合評価'], $lkAn['lk-leak']['メモリリークの判定']) -join ',') 'LK: 3 時間で急上昇は増加傾向あり (従来どおり重大)'
+    Assert-Equal '判定不可 (記録なし)' $lkAn['lk-noheap']['メモリリークの判定'] 'LK: GC 後のヒープ使用量のない GC ログは判定不可 (記録なし)'
+    Assert-Equal '判定不可 (情報不足)' $lkAn['lk-restart']['メモリリークの判定'] 'LK: 再起動後に GC 後のヒープ使用量がない JVM は判定不可'
+    $lkFind = @{}
+    foreach ($r in (Get-TableRows $lkRep['GC所見'])) {
+        if (-not $lkFind.ContainsKey($r['ECS タスクID'])) { $lkFind[$r['ECS タスクID']] = [System.Collections.Generic.List[object]]::new() }
+        $lkFind[$r['ECS タスクID']].Add($r)
+    }
+    $lkSign = @($lkFind['lk-rise'] | Where-Object { $_['項目'] -eq 'ヒープ使用量の緩やかな増加 (メモリリークの判定に必要な情報が不足)' })
+    Assert-Equal 1 $lkSign.Count 'LK: lk-rise の GC所見に「ヒープ使用量の緩やかな増加 (メモリリークの判定に必要な情報が不足)」'
+    Assert-Equal '注意' $lkSign[0]['重要度'] 'LK: 増加の兆候の所見は注意'
+    $lkSit = $lkSign[0]['状況 (詳細な説明)']
+    Assert-Equal $true ($lkSit.Contains('判定に必要な情報が不足しているため判定できません') -and $lkSit.Contains('7 区間 (8 区間以上が必要)') -and $lkSit.Contains('メモリリークの兆候の可能性があります')) "LK: 判定できない理由と増加の兆候を状況に記載 ($lkSit)"
+    Assert-Equal $true $lkSit.Contains('Old 領域を回収する GC (Full GC・Mixed GC・並行サイクル) の記録がない') 'LK: Old 領域の回収がない期間の増加は区別できない旨'
+    Assert-Equal $true $lkSign[0]['推奨対応'].Contains('少なくとも約 2.2 時間') "LK: 判定に必要なログの時間 ($($lkSign[0]['推奨対応']))"
+    $lkSlowSit = @($lkFind['lk-slow'] | Where-Object { $_['項目'] -like 'ヒープ使用量の緩やかな増加*' })[0]['状況 (詳細な説明)']
+    Assert-Equal $true ($lkSlowSit.Contains('判定に必要な期間が不足') -and $lkSlowSit.Contains('約 8.5 時間の記録で増加量がメモリリークの判定のしきい値 51.2 MB')) "LK: 判定できる期間でも増加量がしきい値未満の緩やかな上昇 ($lkSlowSit)"
+    Assert-Equal $false $lkSlowSit.Contains('Old 領域を回収する GC (Full GC・Mixed GC・並行サイクル) の記録がない') 'LK: Mixed GC がある期間には Old 領域の回収がない旨を書かない'
+    $lkNg = @($lkFind['lk-flat'] | Where-Object { $_['項目'] -eq 'メモリリークの判定 (判定不可)' })
+    Assert-Equal '情報' $lkNg[0]['重要度'] 'LK: 判定不可の所見は情報'
+    Assert-Equal $true ($lkNg[0]['状況 (詳細な説明)'].Contains('判定に必要な情報が不足しているため判定できません') -and $lkNg[0]['状況 (詳細な説明)'].Contains('総合評価が良好でも、メモリリークがないとは言えません')) 'LK: 判定不可の理由と総合評価に含まれない旨'
+    $lkStat = @($lkFind['lk-flat'] | Where-Object { $_['項目'] -eq 'GC の状況' })[0]['状況 (詳細な説明)']
+    Assert-Equal $true $lkStat.Contains('ただし、メモリリーク (GC 直後のヒープ使用量の増加傾向) は、判定に必要な情報が不足しているため判定していません') "LK: 「大きな問題は見られません」に判定していない旨を添える ($lkStat)"
+    Assert-Equal 0 @($lkFind['lk-none'] | Where-Object { $_['項目'] -like '*メモリリーク*' }).Count 'LK: 判定できて増加傾向がない場合は所見を出さない'
+    $lkRs = @($lkFind['lk-restart'] | Where-Object { $_['項目'] -eq 'メモリリークの判定 (判定不可)' })[0]['状況 (詳細な説明)']
+    Assert-Equal $true $lkRs.Contains('最後の JVM の再起動 (2026/12/03 08:30:00) 以降に GC 後のヒープ使用量の記録がない') "LK: 再起動後の記録がない理由 ($lkRs)"
+    Assert-Equal $true (@($lkFind['lk-noheap'] | Where-Object { $_['項目'] -eq 'メモリリークの判定 (判定不可)' })[0]['状況 (詳細な説明)'].Contains('GC 後のヒープ使用量がないため判定できません')) 'LK: GC 後のヒープ使用量のない GC ログの理由'
+    $lkIns = @{}
+    foreach ($r in (Get-TableRows $lkRep['GC考察'])) { if ($r['観点'] -eq 'メモリリーク (GC 後ヒープの増加傾向)') { $lkIns[$r['ECS タスクID']] = $r['判定'] } }
+    Assert-Equal '注意,評価不可,注意,良好,重大,評価不可,評価不可' ((@('lk-rise', 'lk-flat', 'lk-slow', 'lk-none', 'lk-leak', 'lk-noheap', 'lk-restart') | ForEach-Object { $lkIns[$_] }) -join ',') 'LK: GC考察のメモリリークの観点の判定'
+    $lkChart = @{}
+    $lkInTbl = $false
+    foreach ($xr in $lkRep['GCグラフ'].row) {
+        $byCol = @{}
+        foreach ($cc in $xr.c) { $byCol[($cc.r -replace '\d+$')] = $cc.InnerText }
+        if ($byCol['A'] -like '■ グラフ別の読み取り・評価一覧*') { $lkInTbl = $true; continue }
+        if (-not $lkInTbl -or $byCol['A'] -eq 'No' -or $byCol['F'] -notlike 'ヒープ使用量*') { continue }
+        $lkChart[($byCol['B'] -split ' / ')[-1]] = $byCol
+    }
+    Assert-Equal '注意' $lkChart['lk-rise']['I'] 'LK: GCグラフ (ヒープ使用量) の評価は増加の兆候で注意'
+    Assert-Equal $true ($lkChart['lk-rise']['R'].Contains('判定に必要な情報が不足しているため判定できません') -and $lkChart['lk-rise']['R'].Contains('メモリリークの兆候の可能性があります')) 'LK: GCグラフの評価に判定できない旨と兆候'
+    Assert-Equal $true $lkChart['lk-rise']['J'].Contains('増加傾向 (暫定の回帰。区間・期間が不足のため判定には使わない)') 'LK: GCグラフの読み取りに暫定の回帰直線'
+    Assert-Equal '良好' $lkChart['lk-flat']['I'] 'LK: 判定不可でもヒープ使用量のグラフ (生存データ量) の評価は変えない'
+    Assert-Equal $true $lkChart['lk-flat']['R'].Contains('メモリリークの判定: 判定不可 (') "LK: GCグラフの評価に判定不可を明記 ($($lkChart['lk-flat']['R']))"
+    Assert-Equal $false (($lkChart.Values | ForEach-Object { $_['J'] + $_['R'] }) -join '').Contains('8 点未満のため算出対象外') 'LK: 「2 時間以上・8 点未満」の誤記を出さない'
+    $lkGcOv = Get-OverviewText $lkRep['サマリー'] 'GC'
+    Assert-Equal $true $lkGcOv.Contains('メモリリーク (GC 後ヒープの増加傾向) の判定は、増加傾向あり 1 個、緩やかな増加の兆候があるが判定に必要な情報が不足 2 個、判定に必要な情報が不足して判定不可 3 個です') "LK: サマリーにメモリリークの判定の内訳 ($lkGcOv)"
+    Invoke-BothModes $lkZip 'LK C#/PS 一致 (メモリリークの判定)' @{ Section = @('core', 'gc') }
+    # 対象期間 (既定はログの終了日の 0:00 から) の外に同じ JVM の稼働中の GC がある場合は、開始時刻を前にすると判定できる旨を案内する
+    $lkWinZip = Join-Path $caseDir 'lk-win.zip'
+    New-LogZip $lkWinZip @{ 'front/logs/api/mid/lk-win/gc.log' = ((& $lkLog ([datetime]'2026-12-02T22:00:00') 10 @(200, 201, 200, 201, 200, 201, 200, 201, 200, 201, 200, 201, 200, 201, 200, 201, 200, 201, 200)) -join "`n") + "`n" }
+    $lkWinOut = Join-Path $caseDir 'lk-win.xlsx'
+    [void](& $analyzer -ZipPath $lkWinZip -OutputPath $lkWinOut -Section gc)
+    $lkWinRep = Read-Report $lkWinOut
+    $lkWinFind = @((Get-TableRows $lkWinRep['GC所見']) | Where-Object { $_['項目'] -eq 'メモリリークの判定 (判定不可)' })
+    Assert-Equal 1 $lkWinFind.Count 'LK: 対象期間 (00:00 以降の 1 時間) だけでは判定不可'
+    Assert-Equal $true $lkWinFind[0]['推奨対応'].Contains('対象期間の開始時刻 (2026/12/03 00:00) より前の GC の記録 12 件は集計していません。開始時刻を前にすると') "LK: 開始時刻の変更の案内 ($($lkWinFind[0]['推奨対応']))"
+    [void](& $analyzer -ZipPath $lkWinZip -OutputPath $lkWinOut -Section gc -AnalysisStart '2026-12-02 21:00')
+    Assert-Equal '増加傾向なし' (Get-TableRows (Read-Report $lkWinOut)['GC分析'])[0]['メモリリークの判定'] 'LK: 開始時刻を前にすると判定できる (3 時間・平坦は増加傾向なし)'
+
+    # T09: 均等配分との比がちょうど 0.90 のタスクは「0.90 以下」でやや偏り (2 - 1.10 = 0.8999999999999999 の浮動小数点の誤差で外さない)
+    $t09 = [ordered]@{}
+    foreach ($t09Spec in @(@('taskA', 105), @('taskB', 105), @('taskC', 90))) {
+        $t09Sb = [Text.StringBuilder]::new()
+        for ($k = 0; $k -lt $t09Spec[1]; $k++) { [void]$t09Sb.AppendLine(('10.0.0.1 - - [03/Dec/2026:10:00:{0:00} +0900] "GET /api/x HTTP/1.1" 200 12' -f ($k % 60))) }
+        $t09[('front/logs/api/mid/{0}/access_log.log' -f $t09Spec[0])] = $t09Sb.ToString()
+    }
+    $t09Zip = Join-Path $caseDir 't09.zip'
+    New-LogZip $t09Zip $t09
+    $t09Out = Join-Path $caseDir 't09.xlsx'
+    [void](& $analyzer -ZipPath $t09Zip -OutputPath $t09Out -Section task)
+    $t09Row = @((Get-SheetRows (Read-Report $t09Out)['タスク負荷分散']).ToArray() | Where-Object { $_['D'] -eq 'api' -and $_['E'] -like 'access_log*' })[0]
+    Assert-Equal 'やや偏り,1.05,0.9' (($t09Row['B'], $t09Row['M'], $t09Row['N']) -join ',') 'T09: 均等配分との比の最小がちょうど 0.90 (90 ÷ 100) のサービスはやや偏り'
 
     # S1: 一覧の並べ替え (Get-TimeSortedRows。C# と PowerShell)。同時刻の行はファイル順・行番号順 (1 行マージ後・GC一覧は番号順)、時刻不明の行は末尾
     $s1Zip = Join-Path $caseDir 's1-ties.zip'

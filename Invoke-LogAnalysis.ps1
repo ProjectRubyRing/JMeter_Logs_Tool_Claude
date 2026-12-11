@@ -397,7 +397,7 @@ $MaxContLinesSql = 200       # 複数行 SQL の最大行数
 $MaxCellChars = 32000
 $MaxSheetRows = 1048576       # Excel ワークシートの行数 (タイトル・ヘッダーも含む)
 $FormatSampleLines = 300     # ログ形式の判定に使う先頭行数
-$CkptMagic = 'LGCK12'        # 再開用ファイルの形式識別子 (保存内容を変更した場合は値を変えること)
+$CkptMagic = 'LGCK13'        # 再開用ファイルの形式識別子 (保存内容を変更した場合は値を変えること)
 
 # SQL のパラメーター (?) の置換の状態 (0: ? なし / 1: 実値に置換済 / 2: 実値を特定できないため未置換) の表示名
 $SqlBindLabels = @('-', '置換済', '未置換')
@@ -481,6 +481,10 @@ $GcUnitCandidates = @(1, 2, 5, 10, 15, 30, 60, 120, 180, 360, 720, 1440)   # GC�
 $GcMaxBuckets = 600           # GC時系列: 1 JVM あたりの区間数の目安 (自動で集計単位を決める場合)
 $GcRestartUptimeMs = 5000     # JVM の稼働時間がこの値 (ミリ秒) 以上巻き戻った場合を JVM の再起動とみなす
 $GcBaselineMinutes = 10       # 生存データ量・増加傾向の算出に使う区間 (分): 区間ごとの GC 後ヒープの最小値を使う
+# JVM の設定の項目名: ヒープの世代の名前 (PSYoungGen / ParOldGen → Parallel、DefNew / Tenured → Serial、ParNew / CMS → CMS) から推定した GC 方式。
+# ローテーションで JVM の起動時の行 (Using … / CommandLine flags) が残っていない GC ログでも GC 方式を判定するために記録する
+# (GC 方式が分からないと Parallel / Serial の通常の Full GC を「通常は発生しない Full GC (重大)」と判定するため)
+$GcGenInfoKey = 'GC 方式 (世代名から推定)'
 # GC考察 (詳細分析) の判定しきい値 ($GcRules)・-GcRuleFile の読み取りは LogArchive.ps1 (画面と共用)
 $GcRuleLoad = Read-GcRuleFile $GcRuleFile
 if ($GcRuleLoad.Error.Length -gt 0) { throw ('-GcRuleFile の ' + $GcRuleLoad.Error) }
@@ -528,6 +532,10 @@ $TaskMaxSeries = 8             # グラフにタスクごとの系列として�
 $TaskMaxHourlyCols = 24        # タスク負荷時間帯シートにタスクごとの列として表示する最大数 (同上)
 $TaskBalanceNote = 1.10        # 偏り: 平均との比 (リクエスト数 ÷ 均等配分 (均等に分散した場合の件数)) の最大がこの値以上 (最小が 2 - この値以下) で「やや偏り」
 $TaskBalanceWarn = 1.30        # 同 この値以上 (2 - この値以下) で「偏りあり」
+# 下側のしきい値 (2 - 上のしきい値)。浮動小数点の計算では 2 - 1.10 = 0.8999999999999999 となり、比がちょうど 0.90 のタスクを
+# 「0.90 以下」と判定できないため、丸めた値を使う (比 (リクエスト数 ÷ 均等配分) も New-TaskGroup で丸めてから比べる)
+$TaskBalanceNoteLow = [Math]::Round(2 - $TaskBalanceNote, 6)
+$TaskBalanceWarnLow = [Math]::Round(2 - $TaskBalanceWarn, 6)
 $TaskMinMeanCount = 100        # 1 タスクあたりの平均件数がこの値未満の場合は、偏りの判定を参考値とする (偶然のばらつきが大きいため)
 $TaskShortLife = 0.90          # ログの期間がサービスの期間のこの割合未満のタスクは「ログの期間が短い」(期間の途中での起動・停止)
 $TaskEligibleLife = 0.25       # 偏りの判定の対象: 均等に分散した場合の件数が、1 タスクあたりの平均件数のこの割合以上のタスク (稼働時間が短すぎるタスクは除く)
@@ -738,7 +746,9 @@ $ReGcGen      = New-Object regex('^(?<g>PSYoungGen|ParOldGen|PSOldGen|DefNew|Ten
 $ReGcMeta     = New-Object regex('^Metaspace: (?<b>\d+)K(?:\((?<bc>\d+)K\))?->(?<a>\d+)K\((?<c>\d+)K\)', $roC)
 $ReGcCpu      = New-Object regex(('^User=(?<u>' + $gcNum + ')s Sys=(?<s>' + $gcNum + ')s Real=(?<r>' + $gcNum + ')s'), $roC)
 $ReGcPhase    = New-Object regex(('^(?<ph>Pre Evacuate Collection Set|Merge Heap Roots|Evacuate Collection Set|Post Evacuate Collection Set|Other): (?<v>' + $gcNum + ')ms'), $roC)
-$ReGcWorkers  = New-Object regex('^Using (?<n>\d+) workers of (?<m>\d+) for', $roC)
+#   停止の並列ワーカー数 (Using N workers of M for evacuation / full compaction)。並行マーキングの Using N workers of M for marking は、
+#   並行サイクルの GC ID (同じ GC ID の Remark・Cleanup の停止と共通) に出力される並行処理のワーカー数のため、停止のワーカー数として使わない
+$ReGcWorkers  = New-Object regex('^Using (?<n>\d+) workers of (?<m>\d+) for (?!marking\b)', $roC)
 $ReGcConc     = New-Object regex(('^(?<name>Concurrent (?:Mark |Undo )?Cycle|Concurrent marking)\b.*?(?<ms>' + $gcNum + ')ms$'), $roC)
 $ReGcConcStart = New-Object regex('^Concurrent (?:Mark |Undo )?Cycle$', $roC)
 # G1 の並行サイクル内のフェーズの終了行: Concurrent Mark 55.123ms (JDK 11 以前は Concurrent Mark (1.234s, 1.456s) 222.000ms)・
@@ -3531,6 +3541,7 @@ function Reset-GcParser {
     $script:GcUpVal = [double]-1
     $script:GcLineUnified = $false
     $script:GcLineTicks = [long]0
+    $script:GcGenKind = ''                # ヒープの世代の名前から推定した GC 方式 (ファイルごとに 1 回だけ記録する)
 }
 
 # GC イベント 1 件の作業領域のひな形 (New-GcRecord で複製する。項目の多いハッシュテーブルを毎回作るより速いため)
@@ -3629,6 +3640,26 @@ function Write-GcInfoRecord {
     $w.Write([long]$Ticks)
     $w.Write([string]$Key)
     $w.Write([string]$Value)
+}
+
+function Get-GcGenKind {
+    # ヒープの世代の名前から GC 方式を推定する (高速化の処理 (C#) の GcUnifiedParser.GenKind と同じ。該当しない場合は空文字)
+    param([string]$Name)
+    $ord = [System.StringComparison]::Ordinal
+    if ($Name.StartsWith('PSYoungGen', $ord) -or $Name.StartsWith('ParOldGen', $ord) -or $Name.StartsWith('PSOldGen', $ord)) { return 'Parallel' }
+    if ($Name.StartsWith('DefNew', $ord) -or $Name.StartsWith('Tenured', $ord)) { return 'Serial' }
+    if ($Name.StartsWith('ParNew', $ord) -or $Name.StartsWith('CMS', $ord) -or $Name.StartsWith('ASParNew', $ord) -or $Name.StartsWith('ASCMS', $ord)) { return 'Concurrent Mark Sweep' }
+    return ''
+}
+
+function Set-GcGenKind {
+    # ヒープの世代の名前から推定した GC 方式を、JVM の設定として記録する (ファイルごとに最初の 1 回だけ。呼び出し側で $script:GcGenKind が空の場合だけ呼ぶ)
+    param([string]$Name, [long]$Ticks)
+    if ($script:GcGenKind.Length -gt 0) { return }
+    $k = Get-GcGenKind $Name
+    if ($k.Length -eq 0) { return }
+    $script:GcGenKind = $k
+    Write-GcInfoRecord $Ticks $script:GcGenInfoKey $k
 }
 
 function Write-GcSafepointRecord {
@@ -3752,6 +3783,10 @@ function Read-GcLine {
                 # ----- JDK 9 以降の統合ログ -----
                 # 時刻・稼働時間 (同じ GC の行は同じ時刻・稼働時間のことが多いため、直前と完全一致なら変換を省く)
                 $tVal = $gt.Value; $msVal = $gms.Value; $nsVal = $gns.Value; $upVal = $gup.Value
+                # timemillis と uptimemillis (timenanos と uptimenanos) を両方出力するログでは、同じグループに 2 つ取り出される
+                # (JVM はデコレーターを timemillis → uptimemillis の順に出力するため、最後の 1 つ (Value) だけでは時刻が分からない)。すべての値で比べる
+                if ($gms.Captures.Count -gt 1) { $msVal = (@($gms.Captures | ForEach-Object { $_.Value }) -join '|') }
+                if ($gns.Captures.Count -gt 1) { $nsVal = (@($gns.Captures | ForEach-Object { $_.Value }) -join '|') }
                 $inv = $script:Inv
                 if ($tVal -ceq $script:GcTsT -and $upVal -ceq $script:GcTsUp -and $msVal -ceq $script:GcTsMs -and $nsVal -ceq $script:GcTsNs) {
                     $ticks = $script:GcTsVal
@@ -3770,19 +3805,24 @@ function Read-GcLine {
                     }
                     $up = [double]-1
                     if ($gms.Success) {
-                        $v = [double]::Parse($msVal, $inv)
-                        if ($v -ge 100000000000) {
-                            # timemillis (1970/01/01 からのミリ秒。UTC)
-                            if ($ticks -le 0) { $ticks = $script:EpochTicks + [long]$v * 10000 }
+                        foreach ($cap in $gms.Captures) {
+                            $v = [double]::Parse($cap.Value, $inv)
+                            if ($v -ge 100000000000) {
+                                # timemillis (1970/01/01 からのミリ秒。UTC)
+                                if ($ticks -le 0) { $ticks = $script:EpochTicks + [long]$v * 10000 }
+                            }
+                            elseif ($up -lt 0) { $up = $v }      # uptimemillis
                         }
-                        else { $up = $v }
                     }
                     if ($gns.Success) {
-                        $v = [double]::Parse($nsVal, $inv)
-                        if ($v -ge 1e17) {
-                            if ($ticks -le 0) { $ticks = $script:EpochTicks + [long]($v / 100) }
+                        foreach ($cap in $gns.Captures) {
+                            $v = [double]::Parse($cap.Value, $inv)
+                            if ($v -ge 1e17) {
+                                # timenanos
+                                if ($ticks -le 0) { $ticks = $script:EpochTicks + [long]($v / 100) }
+                            }
+                            elseif ($up -lt 0) { $up = $v / 1000000 }      # uptimenanos
                         }
-                        elseif ($up -lt 0) { $up = $v / 1000000 }
                     }
                     if ($gup.Success -and $up -lt 0) { $up = [double]::Parse($upVal.Replace(',', '.'), $inv) * 1000 }
                     $script:GcTsT = $tVal
@@ -3841,6 +3881,7 @@ function Read-GcLine {
                     if ($m.StartsWith('PS', $ord) -or $m.StartsWith('Par', $ord)) {
                         $x = $script:ReGcGen.Match($m)
                         if ($x.Success) {
+                            if ($script:GcGenKind.Length -eq 0) { Set-GcGenKind $x.Groups['g'].Value $ticks }
                             if (-not $pend.TryGetValue($id, [ref]$p)) { $p = Get-GcPending $id $ticks $up $LineNo }
                             $n = $p.N
                             $b = [double]::Parse($x.Groups['b'].Value, $inv) / 1024
@@ -4007,6 +4048,7 @@ function Read-GcLine {
                     if ($m.StartsWith('CMS:', $ord)) {
                         $x = $script:ReGcGen.Match($m)
                         if ($x.Success) {
+                            if ($script:GcGenKind.Length -eq 0) { Set-GcGenKind 'CMS' $ticks }
                             if (-not $pend.TryGetValue($id, [ref]$p)) { $p = Get-GcPending $id $ticks $up $LineNo }
                             $p.N[$script:GN_OB] = [double]::Parse($x.Groups['b'].Value, $inv) / 1024
                             $p.N[$script:GN_OA] = [double]::Parse($x.Groups['a'].Value, $inv) / 1024
@@ -4030,6 +4072,7 @@ function Read-GcLine {
                     if ($m.StartsWith('Tenured:', $ord)) {
                         $x = $script:ReGcGen.Match($m)
                         if ($x.Success) {
+                            if ($script:GcGenKind.Length -eq 0) { Set-GcGenKind 'Tenured' $ticks }
                             if (-not $pend.TryGetValue($id, [ref]$p)) { $p = Get-GcPending $id $ticks $up $LineNo }
                             $p.N[$script:GN_OB] = [double]::Parse($x.Groups['b'].Value, $inv) / 1024
                             $p.N[$script:GN_OA] = [double]::Parse($x.Groups['a'].Value, $inv) / 1024
@@ -4041,6 +4084,7 @@ function Read-GcLine {
                 if ($ch0 -ceq 'D' -and $m.StartsWith('DefNew:', $ord)) {
                     $x = $script:ReGcGen.Match($m)
                     if ($x.Success) {
+                        if ($script:GcGenKind.Length -eq 0) { Set-GcGenKind 'DefNew' $ticks }
                         if (-not $pend.TryGetValue($id, [ref]$p)) { $p = Get-GcPending $id $ticks $up $LineNo }
                         $n = $p.N
                         $n[$script:GN_YB] = [double]::Parse($x.Groups['b'].Value, $inv) / 1024
@@ -4317,6 +4361,9 @@ function Start-GcLegacy {
         }
         return
     }
+    # G1 のその他の並行処理の行 ([GC concurrent-string-deduplication, 24.0B->0.0B(24.0B), avg 99.9%, 0.0000243 secs]・
+    # [GC concurrent-mark-reset-for-overflow] など) は停止ではない (Young GC として数えると、文字列の重複排除の量を GC 後のヒープ・停止時間と取り違える)
+    if ($Rest.StartsWith('[GC concurrent-', [System.StringComparison]::Ordinal)) { return }
     $hm = $script:ReGcLegHead.Match($Rest)
     if (-not $hm.Success) { return }
     $e = New-GcRecord $Ticks $Uptime $LineNo -1
@@ -4416,6 +4463,7 @@ function Complete-GcLegacy {
     $cmk = $null
     if ($body.IndexOf('CMS-', $ord) -ge 0) { $cmk = $script:ReGcCmsMark.Match($body) }
     if ($null -ne $cmk -and $cmk.Success) {
+        if ($script:GcGenKind.Length -eq 0) { Set-GcGenKind 'CMS' $e.Ticks }
         $o = [double]::Parse($cmk.Groups['o'].Value, $script:Inv) / 1024
         $h = [double]::Parse($cmk.Groups['h'].Value, $script:Inv) / 1024
         $n[$script:GN_OB] = $o; $n[$script:GN_OA] = $o; $n[$script:GN_OC] = [double]::Parse($cmk.Groups['oc'].Value, $script:Inv) / 1024
@@ -4425,6 +4473,7 @@ function Complete-GcLegacy {
     $total = $null
     foreach ($x in $script:ReGcLegTrans.Matches($body)) {
         $name = $x.Groups['name'].Value
+        if ($name.Length -gt 0 -and $script:GcGenKind.Length -eq 0) { Set-GcGenKind $name $e.Ticks }
         $b = ([double]::Parse($x.Groups['b'].Value, $script:Inv) * $script:GcUnitMb[$x.Groups['bu'].Value])
         $a = ([double]::Parse($x.Groups['a'].Value, $script:Inv) * $script:GcUnitMb[$x.Groups['au'].Value])
         $c = ([double]::Parse($x.Groups['c'].Value, $script:Inv) * $script:GcUnitMb[$x.Groups['cu'].Value])
@@ -4669,8 +4718,11 @@ function Resolve-GcJvmInfo {
             $gc = @{ UseG1GC = 'G1'; UseParallelGC = 'Parallel'; UseParallelOldGC = 'Parallel'; UseConcMarkSweepGC = 'Concurrent Mark Sweep'
                 UseSerialGC = 'Serial'; UseZGC = 'The Z Garbage Collector'; UseShenandoahGC = 'Shenandoah' }[$m.Groups['g'].Value]
         }
-        else { $gc = 'Parallel' }        # JDK 8 の既定 (サーバークラスのマシン)
     }
+    # JVM の起動時の行 (Using …) と CommandLine flags の GC の指定がない場合 (ローテーションで GC ログの先頭が残っていない場合など) は、
+    # ヒープの世代の名前 (PSYoungGen / DefNew / ParNew など) から推定する
+    if ($gc.Length -eq 0 -and $info.Contains($script:GcGenInfoKey)) { $gc = [string]$info[$script:GcGenInfoKey] }
+    if ($gc.Length -eq 0 -and $flags.Length -gt 0) { $gc = 'Parallel' }        # CommandLine flags に GC の指定がない JDK 8 の既定 (サーバークラスのマシン)
     if ($gc.Length -eq 0) {
         # GC の種別の書式から推定する
         foreach ($ev in $Jvm.Events) {
@@ -5200,7 +5252,7 @@ function Complete-GcJvm {
     param($Jvm)
     $Jvm.Done = $true
     Resolve-GcJvmInfo $Jvm
-    $outWinGc = 0; $outWinSp = 0
+    $outWinGc = 0; $outWinSp = 0; $outWinGcBefore = 0
     if ($script:WinOn) {
         # 対象期間 (ログの終了日の 0:00 ～ 終了時刻) の外の GC イベント・安全点の停止は集計しない
         # (稼働時間だけのログは、更新日時から復元した時刻で判定する。時刻不明のものは従来どおり集計しない)
@@ -5210,6 +5262,7 @@ function Complete-GcJvm {
             if ($t -gt 0 -and ($t -lt $script:WinStart -or $t -gt $script:WinEnd)) {
                 if ([int]$ev[2] -le $script:GcCatConc) {
                     $outWinGc++
+                    if ($t -lt $script:WinStart) { $outWinGcBefore++ }     # (開始時刻より前。メモリリークの判定の期間が足りない場合の案内に使う)
                     $script:GcEventTotal--
                     $gf = $ev[12]
                     if ($null -ne $gf) { $gf.GcEvents--; Add-WinOut $gf 'GC' 1 }
@@ -5229,6 +5282,7 @@ function Complete-GcJvm {
         $Jvm.Safepoints = $keptSp
     }
     $Jvm.OutWinGc = $outWinGc
+    $Jvm.OutWinGcBefore = $outWinGcBefore
     $Jvm.OutWinSp = $outWinSp
     $evs = $Jvm.Events
     $n = $evs.Count
@@ -5281,6 +5335,9 @@ function Complete-GcJvm {
     $exits = New-Object System.Collections.Generic.List[long]
     $winTicks = [long]$script:GcBaselineMinutes * $mt
     $heapMins = [System.Collections.Generic.SortedDictionary[long,double]]::new()
+    # 最後の JVM の起動以降、最初の GC 後のヒープ使用量の記録より後に、Old 領域を回収する GC (Full GC・Mixed GC・並行サイクル) があった回数。
+    # 0 の場合、GC 後のヒープの増加は、回収前の不要なオブジェクトが Old 領域に残っているだけの可能性がある (Get-GcLeakAssessment)
+    $oldReclaim = 0
     $causes = New-Object 'System.Collections.Generic.Dictionary[string,object]'
     $hasAlloc = $false; $hasPromo = $false; $hasMeta = $false; $hasGen = $false; $hasHum = $false
     $listRows = $script:GcListRows
@@ -5306,7 +5363,7 @@ function Complete-GcJvm {
             if ($prevTicks -gt 0) { $restarts.Add($ticks); $mark = 'JVM 再起動' } else { $mark = 'JVM 起動' }
             $starts.Add($ticks)
             $prevHa = [double]::NaN; $prevPauseTicks = 0; $lastYoungTicks = 0
-            $heapMins.Clear()
+            $heapMins.Clear(); $oldReclaim = 0
             Reset-GcDeepRun $deep
         }
         elseif ($up -ge 0 -and $prevUp -ge 0 -and $up -lt ($prevUp - $script:GcRestartUptimeMs)) {
@@ -5314,7 +5371,7 @@ function Complete-GcJvm {
             $starts.Add($ticks)
             $prevHa = [double]::NaN; $prevPauseTicks = 0; $lastYoungTicks = 0
             $mark = 'JVM 再起動 (稼働時間の巻き戻り)'
-            $heapMins.Clear()
+            $heapMins.Clear(); $oldReclaim = 0
             Reset-GcDeepRun $deep
         }
         elseif ($prevTicks -eq 0 -and $up -ge 0 -and $up -lt 120000) {
@@ -5373,6 +5430,7 @@ function Complete-GcJvm {
                 $markAbort++
                 if ($evacFirst -eq 0) { $evacFirst = $ticks }
             }
+            elseif ($heapMins.Count -gt 0) { $oldReclaim++ }
             Add-GcDeepConc $deep $ticks $type $flags $nn
             if ($null -ne $row) {
                 if (($flags -band $script:GF_MARKABORT) -ne 0) { $row[44] = '並行マーキング中止'; $used[44] = $true }
@@ -5383,6 +5441,7 @@ function Complete-GcJvm {
 
         # ----- 停止 (Young / Mixed / Full / 並行サイクルの停止 / その他) -----
         $cnt[$cat]++
+        if (($cat -eq $script:GcCatFull -or $cat -eq $script:GcCatMixed) -and $heapMins.Count -gt 0) { $oldReclaim++ }
         $agg[$script:GA_CNT]++
         $agg[$script:GA_YOUNG + $cat]++
         $p = $nn[$script:GN_PAUSE]
@@ -5607,26 +5666,20 @@ function Complete-GcJvm {
         $bx.Add(($w + $winTicks / 2 - $runStart) / 36000000000.0)
         $by.Add($kv.Value)
     }
-    # 増加傾向: 10 分ごとの GC 後ヒープの最小値の回帰直線の傾き (MB/時) と決定係数
+    # 増加傾向: 10 分ごとの GC 後ヒープの最小値の回帰直線の傾き (MB/時) と決定係数。メモリリークの判定に使うのは 8 区間以上・2 時間以上の場合だけ。
+    # 区間・期間が足りない場合も、増加の兆候を示すため、4 区間以上あれば暫定の回帰直線 (Prov*) を求める (判定には使わない。Get-GcLeakAssessment)
     $slope = [double]::NaN; $r2 = [double]::NaN; $trendFrom = [double]::NaN; $trendTo = [double]::NaN; $trendSpan = 0.0
-    if ($bx.Count -ge 8) {
-        $trendSpan = $bx[$bx.Count - 1] - $bx[0]
-        if ($trendSpan -ge 2) {
-            $mx = 0.0; $my = 0.0
-            for ($i = 0; $i -lt $bx.Count; $i++) { $mx += $bx[$i]; $my += $by[$i] }
-            $mx /= $bx.Count; $my /= $bx.Count
-            $sxy = 0.0; $sxx = 0.0; $syy = 0.0
-            for ($i = 0; $i -lt $bx.Count; $i++) {
-                $dx = $bx[$i] - $mx; $dy = $by[$i] - $my
-                $sxy += $dx * $dy; $sxx += $dx * $dx; $syy += $dy * $dy
-            }
-            if ($sxx -gt 0) {
-                $slope = $sxy / $sxx
-                if ($syy -gt 0) { $r2 = ($sxy * $sxy) / ($sxx * $syy) } else { $r2 = 0 }
-                $trendFrom = $my + $slope * ($bx[0] - $mx)
-                $trendTo = $my + $slope * ($bx[$bx.Count - 1] - $mx)
-            }
-        }
+    $provSlope = [double]::NaN; $provR2 = [double]::NaN; $provFrom = [double]::NaN; $provTo = [double]::NaN
+    $trendFirstY = [double]::NaN; $trendLastY = [double]::NaN
+    if ($bx.Count -ge 1) { $trendFirstY = $by[0]; $trendLastY = $by[$by.Count - 1] }
+    if ($bx.Count -ge 2) { $trendSpan = $bx[$bx.Count - 1] - $bx[0] }
+    if ($bx.Count -ge 8 -and $trendSpan -ge 2) {
+        $reg = Get-GcRegression $bx $by
+        $slope = $reg.Slope; $r2 = $reg.R2; $trendFrom = $reg.From; $trendTo = $reg.To
+    }
+    elseif ($bx.Count -ge 4) {
+        $reg = Get-GcRegression $bx $by
+        $provSlope = $reg.Slope; $provR2 = $reg.R2; $provFrom = $reg.From; $provTo = $reg.To
     }
     # 1 分ごとの割り当て速度の最大値。その分に終わった測定間隔の割り当て量 ÷ 測定した秒数。
     # 間隔が 60 秒でないときに割り当て量を 60 で割ると、10 秒で 100 MB 増えた場合を 1.7 MB/秒と過小に、10 分の増加を 1 分に詰めて過大にする。
@@ -5651,6 +5704,8 @@ function Complete-GcJvm {
         HbMax = $hbMax; HcMax = $hcMax; HumMax = $humMax
         LiveMax = $liveMax; LiveMaxTicks = $liveMaxTicks; RunStart = $runStart
         Slope = $slope; R2 = $r2; TrendFrom = $trendFrom; TrendTo = $trendTo; TrendSpan = $trendSpan; TrendPoints = $bx.Count
+        ProvSlope = $provSlope; ProvR2 = $provR2; ProvFrom = $provFrom; ProvTo = $provTo; TrendFirstY = $trendFirstY; TrendLastY = $trendLastY
+        OldReclaim = $oldReclaim
         MetaFirst = $metaFirst; MetaLast = $metaLast; MetaMax = $metaMax; MetaCMax = $metaCMax
         AllocRate = $(if ($allocMs -gt 0) { $allocSum / ($allocMs / 1000) } else { [double]::NaN }); AllocPeak = $allocPeak; AllocPeakTicks = $allocPeakTicks
         AllocSum = $allocSum; AllocCnt = $allocCnt; AllocMs = $allocMs
@@ -5673,6 +5728,8 @@ function Complete-GcJvm {
     $gcTotalInWin = $cnt[$script:GcCatYoung] + $cnt[$script:GcCatMixed] + $cnt[$script:GcCatFull] + $cnt[$script:GcCatConcPause] + $cnt[$script:GcCatOther] + $concCnt
     $Jvm.HasMeasure = ($gcTotalInWin -gt 0 -or $pauses.Count -gt 0 -or $haCnt -gt 0 -or $spCnt -gt 0)
     $Jvm.Causes = @($causes.Values | Sort-Object @{ Expression = { $_.Cat } }, @{ Expression = { $_.Num }; Descending = $true })
+    # メモリリークの判定 (GC所見・GCグラフ・GC考察・サマリーで共通に使う。判定できない場合の理由・増加の兆候も含む)
+    $Jvm.Leak = Get-GcLeakAssessment $Jvm
     $Jvm.Findings = Get-GcFindings $Jvm
     $sev = $script:SevInfo
     foreach ($fd in $Jvm.Findings) { if ($fd[0] -gt $sev) { $sev = $fd[0] } }
@@ -5690,7 +5747,6 @@ function Get-GcFullGcSummary {
     $st = $Jvm.Stats
     $fs = $st.Fulls
     $nFull = $st.Cnt[$script:GcCatFull]
-    $hours = $st.ElapsedMs / 3600000
     $isConc = -not $Jvm.FullIsNormal
     $fSum = 0.0; $fMax = [double]::NaN; $fMaxTicks = [long]0
     $byCause = [ordered]@{}
@@ -5710,13 +5766,253 @@ function Get-GcFullGcSummary {
         if (-not [double]::IsNaN($fha) -and ([double]::IsNaN($liveAfter) -or $fha -gt $liveAfter)) { $liveAfter = $fha }
     }
     $sev = $script:SevNote
+    # Parallel / Serial: 1 秒以上の停止、または 10 分に 1 回以上の頻度 (ログの期間 ÷ 回数 が 10 分以下) で警告
+    $minutesPerFull = [double]::NaN
+    if ($nFull -ge 2 -and $st.ElapsedMs -gt 0) { $minutesPerFull = $st.ElapsedMs / 60000.0 / $nFull }
     if ($explicitOnly) { $sev = $script:SevNote }
     elseif ($isConc) { $sev = $script:SevCrit }
-    elseif ((-not [double]::IsNaN($fMax) -and $fMax -ge 1000) -or ($nFull -ge 2 -and $hours -gt 0 -and ($hours * 60 / $nFull) -lt 10)) { $sev = $script:SevWarn }
+    elseif ((-not [double]::IsNaN($fMax) -and $fMax -ge 1000) -or (-not [double]::IsNaN($minutesPerFull) -and $minutesPerFull -le 10)) { $sev = $script:SevWarn }
     return @{
         Count = $nFull; Sum = $fSum; Max = $fMax; MaxTicks = $fMaxTicks
         ByCause = $byCause; LiveAfter = $liveAfter; ExplicitOnly = $explicitOnly; Severity = $sev
     }
+}
+
+function Format-GcRate {
+    # 符号のある値 (傾きなど) の表示。丸めて 0 になる負の値を -0.0 と表示しない (値がない場合は -)
+    param([double]$Value, [int]$Decimals = 1)
+    if ([double]::IsNaN($Value)) { return '-' }
+    $v = [Math]::Round($Value, $Decimals, [MidpointRounding]::AwayFromZero)
+    if ($v -eq 0) { $v = 0.0 }
+    return $v.ToString(('N{0}' -f $Decimals), $script:Inv)
+}
+
+function Get-GcLeakAssessment {
+    # メモリリーク (GC 直後のヒープ使用量の増加傾向) の判定と、その説明 (GC所見・GCグラフ・GC考察・GC分析・サマリーで共通。判定の基準はこの関数にまとめる)。
+    #   対象: 最後の JVM の起動以降の、10 分ごとの GC 後ヒープの最小値 (Complete-GcJvm の TrendPoints 区間)
+    #   Status:
+    #     Leak         増加傾向あり: 8 区間以上・2 時間以上の回帰直線の決定係数 R² 0.6 以上・増加量が最大ヒープの 5% (最低 20 MB) 以上で警告、
+    #                  24 時間以内に最大ヒープの 90% に達するペースで重大 (従来の基準)
+    #     Sign         緩やかな増加の兆候があるが、判定に必要な情報が不足しているため判定できない (注意)。
+    #                  兆候 = 回帰直線の傾きが正・R² 0.6 以上・増加量が 5 MB (しきい値の 10% のほうが大きければその値) 以上で、
+    #                  このペースでは 24 時間以内の記録で増加量がしきい値に達するもの。
+    #                  8 区間未満・2 時間未満の場合は、4 区間以上の暫定の回帰直線で見る (暫定の回帰直線はメモリリークの判定 (警告・重大) には使わない)
+    #     Insufficient 判定に必要な区間数・期間が不足し、増加の兆候も確認できないため判定できない (情報。GC考察は評価不可)
+    #     NoData       GC 後のヒープ使用量の記録がないため判定できない (情報。GC考察は評価不可)
+    #     None         判定できて、メモリリークを疑う増加傾向はない
+    #   Severity: GC所見の重要度 (-1 は所見なし) / Level: GC考察・GCグラフの判定 (-1 は評価不可) / Short: GC分析の「メモリリークの判定」
+    #   Title / Situation / Cause / Action: GC所見の項目・状況・考えられる原因・推奨対応 / Brief: GCグラフの評価の文 / Evidence: GC考察の根拠
+    param($Jvm)
+    $st = $Jvm.Stats
+    $heapMax = [double]$Jvm.HeapMax
+    $hasHeapMax = (-not [double]::IsNaN($heapMax) -and $heapMax -gt 0)
+    $minInc = 20.0
+    if ($hasHeapMax) { $minInc = [Math]::Max(20.0, $heapMax * 0.05) }
+    $signFloor = [Math]::Max(5.0, $minInc * 0.1)
+    $estNote = ''
+    if ($hasHeapMax -and $Jvm.HeapMaxEstimated) { $estNote = '推定の' }
+    $minIncText = ('{0} MB ({1}最大ヒープの 5%、最低 20 MB)' -f (Format-GcNum $minInc 1), $estNote)
+    if (-not $hasHeapMax) { $minIncText = '20 MB (最大ヒープが不明なため最低値)' }
+    $winH = $script:GcBaselineMinutes / 60.0
+    $a = @{
+        Status = 'None'; Severity = -1; Level = 0; Short = ''; Judgeable = $false; Provisional = $false; NoReclaim = $false
+        Slope = [double]::NaN; R2 = [double]::NaN; From = [double]::NaN; To = [double]::NaN; Inc = [double]::NaN
+        Points = [int]$st.TrendPoints; Span = [double]$st.TrendSpan; MinInc = $minInc; SignFloor = $signFloor; HasHeapMax = $hasHeapMax
+        HoursToThreshold = [double]::NaN; Remain = [double]::NaN; NeedHours = [double]::NaN
+        Reason = ''; Title = ''; Situation = ''; Cause = ''; Action = ''; Brief = ''; Evidence = ''; Related = ''
+    }
+    $judgeText = 'この JVM の総合評価には、メモリリークの判定は含まれていません (総合評価が良好でも、メモリリークがないとは言えません)。'
+    if ([double]::IsNaN([double]$st.HaMax)) {
+        $a.Status = 'NoData'; $a.Severity = $script:SevInfo; $a.Level = -1; $a.Short = '判定不可 (記録なし)'
+        $a.Reason = 'GC 後のヒープ使用量の記録がない'
+        $a.Title = 'メモリリークの判定 (判定不可)'
+        $a.Situation = ('メモリリーク (GC 直後のヒープ使用量の増加傾向) は、対象期間内の GC の記録に GC 後のヒープ使用量がないため判定できません。' + $judgeText)
+        if ($Jvm.Gc -ceq 'ZGC') {
+            $a.Cause = 'ZGC のログでは、GC 後のヒープ使用量は GC のサイクルの行 (Garbage Collection (…) 前->後) にだけ出力されます。このツールのメモリリークの判定は、停止を伴う GC の GC 後のヒープ使用量を使うため、ZGC は対象外です。'
+            $a.Action = 'ZGC の GC のサイクルの行 (GC後のヒープ使用量) の推移、または時間をおいて 2 回取得したクラスヒストグラム (jcmd <pid> GC.class_histogram) で確認してください。'
+        }
+        else {
+            $a.Cause = 'GC の停止の要約行 (Pause … 前->後(容量)) や -XX:+PrintGCDetails のヒープ使用量が出力されていない、またはヒープ使用量を読み取れない形式です。'
+            $a.Action = 'JVM の起動オプションで -Xlog:gc* (JDK 9 以降) または -XX:+PrintGCDetails (JDK 8) を指定し、GC 後のヒープ使用量が出力されているか確認してください。'
+        }
+        $a.Brief = 'メモリリークの判定: 判定不可 (GC 後のヒープ使用量の記録がないため)。'
+        $a.Evidence = 'GC 後のヒープ使用量の記録なし'
+        return $a
+    }
+
+    # 判定の対象の期間 (最後の JVM の起動以降) の説明
+    $spanText = Format-GcNum $a.Span 1
+    $runText = Format-GcTime ([long]$st.RunStart)
+    if ($Jvm.Restarts.Count -gt 0) { $sinceLong = ('最後に JVM が再起動してから ({0} 以降、{1} 時間)' -f $runText, $spanText); $sinceShort = ('再起動 {0} 以降' -f $runText) }
+    elseif ($Jvm.Starts.Count -gt 0) {
+        $startText = Format-GcTime ([long]$Jvm.Starts[$Jvm.Starts.Count - 1])
+        $sinceLong = ('JVM が起動してから ({0} 以降、{1} 時間)' -f $startText, $spanText); $sinceShort = ('起動 {0} 以降' -f $startText)
+    }
+    else { $sinceLong = ('対象期間の GC の記録の最初から ({0} 以降、{1} 時間)' -f $runText, $spanText); $sinceShort = ('{0} 以降' -f $runText) }
+    $a.Related = $runText
+    # 判定に必要な情報が不足している理由 (8 区間以上・2 時間以上が必要)
+    $reasons = New-Object System.Collections.Generic.List[string]
+    if ($a.Points -eq 0) {
+        # (GC 後のヒープ使用量の記録はあるが、すべて最後の再起動より前)
+        $reasons.Add(('最後の JVM の再起動 ({0}) 以降に GC 後のヒープ使用量の記録がない' -f $runText))
+    }
+    else {
+        if ($a.Points -lt 8) { $reasons.Add(('GC 後のヒープ使用量を記録した 10 分の区間が {0} 区間 (8 区間以上が必要)' -f $a.Points)) }
+        if ($a.Span -lt 2) { $reasons.Add(('最初と最後の区間の間が約 {0} 時間 (2 時間以上が必要)' -f $spanText)) }
+        if ($Jvm.Restarts.Count -gt 0) { $reasons.Add(('最後の JVM の再起動 ({0}) 以降の記録だけを使うため' -f $runText)) }
+    }
+    # 期間を長くするための確認事項 (対象期間の開始時刻より前に、同じ JVM の稼働中の GC の記録がある場合は開始時刻の変更を案内する)
+    $hints = ''
+    if ($script:WinOn -and [int]$Jvm.OutWinGcBefore -gt 0 -and $Jvm.Starts.Count -eq 0) {
+        $hints = ('対象期間の開始時刻 ({0}) より前の GC の記録 {1:N0} 件は集計していません。開始時刻を前にすると (-AnalysisStart、画面では開始時刻のダイアログで変更)、より長い期間で判定できる場合があります。' -f ([datetime]::new($script:WinStart)).ToString('yyyy/MM/dd HH:mm'), [int]$Jvm.OutWinGcBefore)
+    }
+    $hints += 'ローテーションされた GC ログ (gc.log.0 など) も ZIP に含めると、期間が長くなる場合があります。'
+    # 起動直後の記録か (起動直後はキャッシュの読み込みなどで GC 後のヒープが増えやすい)
+    $warmText = ''
+    if ($Jvm.Starts.Count -gt 0 -and $Jvm.Last -gt 0) {
+        $sinceStartH = ($Jvm.Last - [long]$Jvm.Starts[$Jvm.Starts.Count - 1]) / 36000000000.0
+        if ($sinceStartH -ge 0 -and $sinceStartH -lt 6) { $warmText = (' JVM の起動から約 {0} 時間の記録のため、起動直後の増加 (キャッシュ・クラスの読み込みなど) の可能性もあります。' -f (Format-GcNum $sinceStartH 1)) }
+    }
+    # Old 領域を回収する GC がない期間の増加は、回収前の不要なオブジェクトか、生存し続けるオブジェクトかを区別できない
+    $a.NoReclaim = ($a.Points -gt 0 -and [int]$st.OldReclaim -eq 0)
+    $reclaimText = ''
+    if ($a.NoReclaim) { $reclaimText = ' この期間に Old 領域を回収する GC (Full GC・Mixed GC・並行サイクル) の記録がないため、増えているのが回収前の不要なオブジェクト (Old 領域に移ったまま、まだ回収されていないもの) か、生存し続けるオブジェクト (メモリリーク) かは、GC ログからは区別できません。' }
+
+    # 回帰直線 (判定に使うもの、または区間・期間が足りない場合の暫定のもの)
+    if (-not [double]::IsNaN([double]$st.Slope)) {
+        $a.Judgeable = $true
+        $a.Slope = [double]$st.Slope; $a.R2 = [double]$st.R2; $a.From = [double]$st.TrendFrom; $a.To = [double]$st.TrendTo
+    }
+    elseif (-not [double]::IsNaN([double]$st.ProvSlope)) {
+        $a.Provisional = $true
+        $a.Slope = [double]$st.ProvSlope; $a.R2 = [double]$st.ProvR2; $a.From = [double]$st.ProvFrom; $a.To = [double]$st.ProvTo
+    }
+    $hasLine = -not [double]::IsNaN($a.Slope)
+    if ($hasLine) { $a.Inc = $a.To - $a.From }
+    $rising = ($hasLine -and $a.Slope -gt 0 -and -not [double]::IsNaN($a.R2) -and $a.R2 -ge 0.6)
+    if ($rising) { $a.HoursToThreshold = $minInc / $a.Slope }
+    $slopeText = Format-GcRate $a.Slope 1
+    $r2Text = Format-GcNum $a.R2 2
+    $yRange = ''
+    if ($a.Points -ge 2) { $yRange = ('{0} MB → {1} MB' -f (Format-GcNum ([double]$st.TrendFirstY) 1), (Format-GcNum ([double]$st.TrendLastY) 1)) }
+    elseif ($a.Points -eq 1) { $yRange = ('{0} MB' -f (Format-GcNum ([double]$st.TrendFirstY) 1)) }
+
+    # 根拠 (GC考察)
+    if ($a.Points -eq 0) { $ev = ('最後の JVM の再起動 ({0}) 以降の GC 後のヒープ使用量の記録なし' -f $runText) }
+    else { $ev = ('{0} 区間・{1} 時間 ({2}) ／ GC 直後のヒープ (10 分ごとの最小値) {3}' -f $a.Points, $spanText, $sinceShort, $yRange) }
+    if ($a.Judgeable) { $ev += (' ／ 回帰直線: 傾き {0} MB/時・決定係数 {1}・{2} MB → {3} MB (増加量 {4} MB) ／ 増加量のしきい値 {5}' -f $slopeText, $r2Text, (Format-GcNum $a.From 1), (Format-GcNum $a.To 1), (Format-GcRate $a.Inc 1), $minIncText) }
+    elseif ($a.Provisional) { $ev += (' ／ 暫定の回帰直線: 傾き {0} MB/時・決定係数 {1}・増加量 {2} MB (判定には 8 区間以上・2 時間以上が必要)' -f $slopeText, $r2Text, (Format-GcRate $a.Inc 1)) }
+    elseif ($a.Points -gt 0) { $ev += ' ／ 回帰直線なし (4 区間未満。判定には 8 区間以上・2 時間以上が必要)' }
+
+    # 増加の兆候としない理由 (傾き・決定係数・増加量・ペース)
+    $notSign = ''
+    if ($hasLine) {
+        if ($a.Slope -le 0) { $notSign = '増加していません' }
+        elseif ([double]::IsNaN($a.R2) -or $a.R2 -lt 0.6) { $notSign = '上下の変動が大きく (決定係数 R² が 0.6 未満)、一定の増加とはいえません' }
+        elseif ($a.Inc -lt $signFloor) { $notSign = ('増加量 {0} MB が小さく ({1} MB 未満)、測定の誤差と区別できません' -f (Format-GcRate $a.Inc 1), (Format-GcNum $signFloor 1)) }
+        else { $notSign = ('このペースでは 24 時間の記録でも増加量がしきい値 ({0} MB) に達しません' -f (Format-GcNum $minInc 1)) }
+    }
+
+    $isSign = ($rising -and $a.Inc -ge $signFloor -and $a.HoursToThreshold -le 24)
+    if ($a.Judgeable -and $rising -and $a.Inc -ge $minInc) {
+        # ----- 増加傾向あり (警告 / 重大) -----
+        $a.Status = 'Leak'; $a.Severity = $script:SevWarn
+        $sit = ('{0}、GC 直後のヒープ使用量 (10 分ごとの最小値) が約 {1} MB/時 で増加し続けています (決定係数 R² = {2}、{3} MB → {4} MB)。' -f $sinceLong, $slopeText, $r2Text, (Format-GcNum $a.From 1), (Format-GcNum $a.To 1))
+        $brief = ('GC 後ヒープが約 {0} MB/時で増加しており、メモリリークの可能性があります。' -f $slopeText)
+        if ($hasHeapMax) {
+            $a.Remain = ($heapMax * 0.9 - $a.To) / $a.Slope
+            if ($a.Remain -lt 24) { $a.Severity = $script:SevCrit }
+            if ($a.Remain -gt 0) {
+                $sit += (' このペースが続くと、約 {0} 時間後に最大ヒープの 90% ({1} MB) に達します。' -f (Format-GcNum $a.Remain 1), (Format-GcNum ($heapMax * 0.9) 0))
+                $brief += ('(継続すると約 {0} 時間後に最大ヒープの 90% に到達見込み)' -f (Format-GcNum $a.Remain 1))
+                $ev += (' ／ 最大ヒープの 90% ({0} MB) まで約 {1} 時間' -f (Format-GcNum ($heapMax * 0.9) 0), (Format-GcNum $a.Remain 1))
+            }
+            else {
+                $sit += (' 回帰直線の終点は、すでに最大ヒープの 90% ({0} MB) 以上です。' -f (Format-GcNum ($heapMax * 0.9) 0))
+                $brief += '(すでに最大ヒープの 90% に到達しています)'
+                $ev += (' ／ すでに最大ヒープの 90% ({0} MB) 以上' -f (Format-GcNum ($heapMax * 0.9) 0))
+            }
+            if ($Jvm.HeapMaxEstimated) { $sit += ' (最大ヒープは推定値: 確保済みのヒープ容量の最大値)' }
+        }
+        else { $sit += ' 最大ヒープが不明なため、増加量のしきい値は 20 MB とし、最大ヒープの 90% に達する見込み (重大の判定) は求めていません。' }
+        $sit += $reclaimText
+        if ($a.NoReclaim) {
+            $brief += ' (この期間に Old 領域を回収する GC がないため、回収前の不要なオブジェクトの可能性もあります)'
+            $ev += ' ／ この期間の Old 領域を回収する GC なし'
+        }
+        $a.Level = $a.Severity
+        $a.Short = ('{0} (増加傾向あり)' -f $script:SevLabels[$a.Severity])
+        $a.Title = 'ヒープ使用量の増加傾向 (メモリリークの可能性)'
+        $a.Situation = $sit
+        $a.Cause = '回収されないオブジェクトが増え続けている (メモリリーク) 可能性があります。上限のないキャッシュ、static なコレクションへの追加、セッション・ThreadLocal の解放漏れ、接続・ストリームのクローズ漏れなどが代表的な原因です。負荷の増加に伴う一時的な増加の場合もあります。'
+        $a.Action = '時間をおいて 2 回ヒープダンプ (またはクラスごとのインスタンス数: jcmd <pid> GC.class_histogram) を取得し、増えているオブジェクトを比較してください。'
+        if ($a.NoReclaim) { $a.Action += ' Full GC 後・Mixed GC 後のヒープ使用量が下がるかどうかでも確認できます。' }
+        $a.Brief = $brief
+    }
+    elseif ($isSign) {
+        # ----- 緩やかな増加の兆候があるが、判定に必要な情報が不足しているため判定できない (注意) -----
+        $a.Status = 'Sign'; $a.Severity = $script:SevNote; $a.Level = 1; $a.Short = '注意 (増加の兆候あり・情報不足で判定不可)'
+        $a.NeedHours = [Math]::Ceiling(([Math]::Max(2.0, $a.HoursToThreshold) + $winH) * 10) / 10
+        $hText = Format-GcNum $a.HoursToThreshold 1
+        $needText = Format-GcNum $a.NeedHours 1
+        if ($a.Judgeable) {
+            $a.Reason = ('約 {0} 時間の記録では、期間中の増加量 {1} MB がしきい値 {2} MB に達していない' -f $spanText, (Format-GcRate $a.Inc 1), (Format-GcNum $minInc 1))
+            $sit = ('メモリリークかどうかは、判定に必要な期間が不足しているため判定できません ({0})。ただし、{1}、GC 直後のヒープ使用量 (10 分ごとの最小値) が約 {2} MB/時 で緩やかに増加しています (決定係数 R² = {3}、回帰直線 {4} MB → {5} MB、{6} 区間)。' -f
+                $a.Reason, $sinceLong, $slopeText, $r2Text, (Format-GcNum $a.From 1), (Format-GcNum $a.To 1), $a.Points)
+        }
+        else {
+            $a.Reason = ($reasons.ToArray() -join '、')
+            $sit = ('メモリリークかどうかは、判定に必要な情報が不足しているため判定できません ({0})。ただし、{1}、GC 直後のヒープ使用量 (10 分ごとの最小値) は {2} と推移し、暫定の回帰直線では約 {3} MB/時 で増加しています (決定係数 R² = {4}、{5} 区間)。' -f
+                $a.Reason, $sinceLong, $yRange, $slopeText, $r2Text, $a.Points)
+        }
+        $sit += (' このペースが続くと、約 {0} 時間の記録で増加量がメモリリークの判定のしきい値 {1} に達するため、メモリリークの兆候の可能性があります。' -f $hText, $minIncText)
+        $sit += $reclaimText
+        $ev += (' ／ このペースでは約 {0} 時間の記録でしきい値に達する' -f $hText)
+        if ($a.NoReclaim) { $ev += ' ／ この期間の Old 領域を回収する GC なし' }
+        $a.Title = 'ヒープ使用量の緩やかな増加 (メモリリークの判定に必要な情報が不足)'
+        $a.Situation = $sit
+        $cause = 'メモリリーク (回収されないオブジェクトの蓄積) の初期段階のほか、起動後のキャッシュ・セッションの増加や、負荷の増加に伴う一時的な増加が考えられます。'
+        if ($a.NoReclaim) { $cause += ' Old 領域を回収する GC がまだ発生していないため、回収前の不要なオブジェクトが Old 領域に溜まっているだけの可能性もあります。' }
+        $a.Cause = $cause + ' この期間の GC ログだけでは区別できません。' + $warmText
+        $a.Action = ('判定には、最後の JVM の起動以降に少なくとも約 {0} 時間 (GC 後のヒープ使用量を記録した 10 分の区間が 8 区間以上) の GC ログが必要です。{1} 時間をおいて 2 回クラスヒストグラム (jcmd <pid> GC.class_histogram) またはヒープダンプを取得し、増えているオブジェクトを比較すると、ログの期間が短くても確認できます。' -f $needText, $hints)
+        $brief = ('メモリリークの判定: 判定に必要な情報が不足しているため判定できません ({0})。ただし、GC 後ヒープが約 {1} MB/時で緩やかに増加しており (約 {2} 時間の記録でしきい値 {3} MB に達するペース)、メモリリークの兆候の可能性があります。約 {4} 時間以上のログで確認してください。' -f
+            $a.Reason, $slopeText, $hText, (Format-GcNum $minInc 1), $needText)
+        if ($a.NoReclaim) { $brief += ' (この期間に Old 領域を回収する GC がないため、回収前の不要なオブジェクトの可能性もあります)' }
+        $a.Brief = $brief
+    }
+    elseif (-not $a.Judgeable) {
+        # ----- 判定に必要な区間・期間が不足し、増加の兆候も確認できないため判定できない -----
+        $a.Status = 'Insufficient'; $a.Severity = $script:SevInfo; $a.Level = -1; $a.Short = '判定不可 (情報不足)'
+        $a.Reason = ($reasons.ToArray() -join '、')
+        $ref = ''
+        if ($a.Provisional) {
+            $ref = (' 参考: GC 直後のヒープ使用量 (10 分ごとの最小値) は {0} で、暫定の回帰直線の傾きは約 {1} MB/時 (決定係数 R² = {2}) です ({3}。増加の兆候とはしていません)。' -f $yRange, $slopeText, $r2Text, $notSign)
+        }
+        elseif ($a.Points -ge 2) { $ref = (' 参考: GC 直後のヒープ使用量 (10 分ごとの最小値) は {0} です ({1} 区間。増加の兆候を見るには 4 区間以上が必要)。' -f $yRange, $a.Points) }
+        elseif ($a.Points -eq 1) { $ref = (' 参考: GC 直後のヒープ使用量 (10 分ごとの最小値) は {0} です (1 区間)。' -f $yRange) }
+        $a.Title = 'メモリリークの判定 (判定不可)'
+        $a.Situation = ('メモリリーク (GC 直後のヒープ使用量の増加傾向) は、判定に必要な情報が不足しているため判定できません ({0})。{1} {2}' -f $a.Reason, $ref, $judgeText)
+        $cause = 'メモリリークの判定には、最後の JVM の起動以降に、GC 後のヒープ使用量を記録した 10 分の区間が 8 区間以上あり、最初と最後の区間の間が 2 時間以上であることが必要です。'
+        $cp = New-Object System.Collections.Generic.List[string]
+        if ($a.Points -eq 0) { $cp.Add('最後の JVM の再起動以降に、GC 後のヒープ使用量を記録した GC がない') }
+        else {
+            if ($a.Span -lt 2) { $cp.Add('対象期間内のこの JVM の GC ログの期間が短い') }
+            if ($a.Points -lt 8 -and $a.Span -ge 2) { $cp.Add('GC の間隔が長く、GC 後のヒープ使用量を記録した区間が少ない') }
+            if ($Jvm.Restarts.Count -gt 0) { $cp.Add('期間の途中で JVM が再起動した (再起動より前の記録は使わない)') }
+        }
+        if ($cp.Count -gt 0) { $cause += (' この JVM は、' + ($cp.ToArray() -join '、') + 'ため、これを満たしていません。') }
+        $a.Cause = $cause
+        $a.Action = ('最後の JVM の起動以降に約 {0} 時間以上 (GC 後のヒープ使用量を記録した 10 分の区間が 8 区間以上) の GC ログで確認してください。{1} ログの期間が短い場合は、時間をおいて 2 回クラスヒストグラム (jcmd <pid> GC.class_histogram) を取得し、増えているオブジェクトを比較してください。' -f (Format-GcNum (2 + $winH) 1), $hints)
+        $a.Brief = ('メモリリークの判定: 判定不可 ({0})。' -f $a.Reason)
+    }
+    else {
+        # ----- 判定できて、メモリリークを疑う増加傾向はない -----
+        $a.Status = 'None'; $a.Severity = -1; $a.Level = 0; $a.Short = '増加傾向なし'
+        if ($a.Slope -le 0) { $a.Brief = ('メモリリークを疑う増加傾向は見られません (GC 直後のヒープ使用量の回帰直線の傾き {0} MB/時・{1} 時間)。' -f $slopeText, $spanText) }
+        else { $a.Brief = ('GC 直後のヒープ使用量の回帰直線の傾きは約 {0} MB/時 (決定係数 R² = {1}・{2} 時間) ですが、{3}。メモリリークを疑う増加傾向とは判定していません。' -f $slopeText, $r2Text, $spanText, $notSign) }
+    }
+    $a.Evidence = $ev
+    return $a
 }
 
 function Get-GcFindings {
@@ -5803,7 +6099,11 @@ function Get-GcFindings {
         $sit = ('Full GC 以外の停止 (Young / Mixed GC など) の最大が {0} ms です ({1}、{2}' -f (Format-GcNum $st.MaxNF 1), (Format-GcTime $st.MaxNFTicks), $st.MaxNFType)
         if ($st.MaxNFCause.Length -gt 0) { $sit += (' / ' + $st.MaxNFCause) }
         $sit += (')。停止時間の 95 パーセンタイルは {0} ms、99 パーセンタイルは {1} ms です。' -f (Format-GcNum $st.P95 1), (Format-GcNum $st.P99 1))
-        if ($Jvm.IsG1) { $sit += ' G1 の停止時間の目標 (既定値 200 ms) を超えています。' }
+        # 停止時間の目標は GC考察と同じ値 (-GcPauseTargetMs・-GcRuleFile・GC ログの -XX:MaxGCPauseMillis・既定値 200 ms)。目標を超えた場合だけ書く
+        # (既定値 200 ms 以外の目標の JVM で「既定値 200 ms を超えている」と書くと、GC考察の目標との比較と食い違うため)
+        if ($Jvm.IsG1 -and $null -ne $Jvm.Deep -and $st.MaxNF -gt [double]$Jvm.Deep.Target) {
+            $sit += (' G1 の停止時間の目標 ({0} ms。{1}) を超えています。' -f (Format-GcNum ([double]$Jvm.Deep.Target) 0), $Jvm.Deep.TargetSrc)
+        }
         $cause = '退避するデータ (生き残るオブジェクト) が多い、Young 領域が大きすぎる、GC スレッドが CPU を十分に使えない (ECS の CPU 制限・他の処理との競合)、スワップ・I/O の遅延などが考えられます。'
         if ($st.Starved -gt 0) { $cause += (' GC の CPU 時間が経過時間より短い停止が {0} 回あり、CPU 不足の可能性があります。' -f $st.Starved) }
         $list.Add(@($sev, '停止時間が長い (Young / Mixed GC など)', $sit, $cause,
@@ -5846,27 +6146,13 @@ function Get-GcFindings {
         }
     }
 
-    # --- 増加傾向 (メモリリークの可能性) ---
-    if (-not [double]::IsNaN($st.Slope) -and $st.Slope -gt 0 -and $st.R2 -ge 0.6) {
-        $inc = $st.TrendTo - $st.TrendFrom
-        $minInc = 20.0
-        if (-not [double]::IsNaN($heapMax) -and $heapMax -gt 0) { $minInc = [Math]::Max(20.0, $heapMax * 0.05) }
-        if ($inc -ge $minInc) {
-            $sev = $script:SevWarn
-            $sit = ('最後に JVM が起動してから ({0} 以降、{1} 時間)、GC 直後のヒープ使用量 (10 分ごとの最小値) が約 {2} MB/時 で増加し続けています (決定係数 R² = {3}、{4} MB → {5} MB)。' -f (Format-GcTime $st.RunStart), (Format-GcNum $st.TrendSpan 1), (Format-GcNum $st.Slope 1), (Format-GcNum $st.R2 2), (Format-GcNum $st.TrendFrom 1), (Format-GcNum $st.TrendTo 1))
-            if (-not [double]::IsNaN($heapMax) -and $heapMax -gt 0) {
-                $remain = ($heapMax * 0.9 - $st.TrendTo) / $st.Slope
-                if ($remain -gt 0) {
-                    $sit += (' このペースが続くと、約 {0} 時間後に最大ヒープの 90% ({1} MB) に達します。' -f (Format-GcNum $remain 1), (Format-GcNum ($heapMax * 0.9) 0))
-                    if ($remain -lt 24) { $sev = $script:SevCrit }
-                }
-                else { $sev = $script:SevCrit }
-            }
-            $list.Add(@($sev, 'ヒープ使用量の増加傾向 (メモリリークの可能性)', $sit,
-                    '回収されないオブジェクトが増え続けている (メモリリーク) 可能性があります。上限のないキャッシュ、static なコレクションへの追加、セッション・ThreadLocal の解放漏れ、接続・ストリームのクローズ漏れなどが代表的な原因です。負荷の増加に伴う一時的な増加の場合もあります。',
-                    '時間をおいて 2 回ヒープダンプ (またはクラスごとのインスタンス数: jcmd <pid> GC.class_histogram) を取得し、増えているオブジェクトを比較してください。',
-                    (Format-GcTime $st.RunStart)))
-        }
+    # --- 増加傾向 (メモリリーク)。判定の基準と説明は Get-GcLeakAssessment ($Jvm.Leak)。
+    #     増加傾向あり (警告 / 重大) のほか、緩やかな増加の兆候があるが判定に必要な情報が不足している場合 (注意)、
+    #     判定に必要な情報が不足している場合 (情報: メモリリークの判定 (判定不可)) も、その旨を所見にする
+    #     (対象期間内に測定記録のない JVM は「GC の状況 (評価不可)」に含めるため除く) ---
+    $lk = $Jvm.Leak
+    if ($null -ne $lk -and $lk.Severity -ge 0 -and $Jvm.HasMeasure) {
+        $list.Add(@($lk.Severity, $lk.Title, $lk.Situation, $lk.Cause, $lk.Action, $lk.Related))
     }
 
     # --- 巨大オブジェクト (Humongous) ---
@@ -5984,6 +6270,14 @@ function Get-GcFindings {
     # --- 問題が見られない場合・補足 ---
     $hasIssue = $false
     foreach ($fd in $list) { if ($fd[0] -ge $script:SevNote) { $hasIssue = $true; break } }
+    # (メモリリークを判定できなかった場合は「大きな問題は見られません」にその旨を添える。問題がないと読み違えないため)
+    $leakNote = ''
+    if ($null -ne $lk -and $lk.Status -ceq 'Insufficient') {
+        $leakNote = ' ただし、メモリリーク (GC 直後のヒープ使用量の増加傾向) は、判定に必要な情報が不足しているため判定していません (「メモリリークの判定 (判定不可)」の所見を参照)。'
+    }
+    elseif ($null -ne $lk -and $lk.Status -ceq 'NoData') {
+        $leakNote = ' ただし、メモリリーク (GC 直後のヒープ使用量の増加傾向) は、GC 後のヒープ使用量の記録がないため判定していません (「メモリリークの判定 (判定不可)」の所見を参照)。'
+    }
     if (-not $hasIssue) {
         if (-not $Jvm.HasMeasure) {
             $reason = 'GC ログに対象期間内の時系列の測定記録 (停止・並行サイクル・ヒープ使用量・安全点) が含まれていません。'
@@ -6014,13 +6308,20 @@ function Get-GcFindings {
             $sit = 'GC の状況に大きな問題は見られません。対象期間内に GC による停止 (STW) の記録はありません'
             if ($mParts.Count -gt 0) { $sit += (' (' + ($mParts.ToArray() -join '、') + ')') }
             $sit += '。'
-            $list.Add(@($script:SevInfo, 'GC の状況', $sit, '-', '引き続き、負荷の高い時間帯の GC の停止時間とヒープ使用量の推移を確認してください。', ''))
+            $list.Add(@($script:SevInfo, 'GC の状況', ($sit + $leakNote), '-', '引き続き、負荷の高い時間帯の GC の停止時間とヒープ使用量の推移を確認してください。', ''))
         }
         else {
-            $sit = ('GC の状況に大きな問題は見られません。GC スループット {0}%、停止時間の最大 {1} ms (95 パーセンタイル {2} ms)、GC 後のヒープ使用量 最大 {3} MB' -f (Format-GcNum $st.Throughput 2), (Format-GcNum $st.MaxP 1), (Format-GcNum $st.P95 1), (Format-GcNum $st.HaMax 1))
-            if (-not [double]::IsNaN($heapMax)) { $sit += (' / 最大ヒープ {0} MB{1}' -f (Format-GcNum $heapMax 0), $estText) }
-            $sit += '。'
-            $list.Add(@($script:SevInfo, 'GC の状況', $sit, '-', '引き続き、負荷の高い時間帯の GC の停止時間とヒープ使用量の推移を確認してください。', ''))
+            # (値のない項目は書かない。GC が 1 回だけでスループットがない場合・停止の行にヒープ使用量がない場合 (Shenandoah など) に「-%」「- MB」と書かないため)
+            $parts = New-Object System.Collections.Generic.List[string]
+            if (-not [double]::IsNaN($st.Throughput)) { $parts.Add(('GC スループット {0}%' -f (Format-GcNum $st.Throughput 2))) }
+            $parts.Add(('停止時間の最大 {0} ms (95 パーセンタイル {1} ms)' -f (Format-GcNum $st.MaxP 1), (Format-GcNum $st.P95 1)))
+            if (-not [double]::IsNaN($st.HaMax)) {
+                $hPart = ('GC 後のヒープ使用量 最大 {0} MB' -f (Format-GcNum $st.HaMax 1))
+                if (-not [double]::IsNaN($heapMax)) { $hPart += (' / 最大ヒープ {0} MB{1}' -f (Format-GcNum $heapMax 0), $estText) }
+                $parts.Add($hPart)
+            }
+            $sit = ('GC の状況に大きな問題は見られません。' + ($parts.ToArray() -join '、') + '。')
+            $list.Add(@($script:SevInfo, 'GC の状況', ($sit + $leakNote), '-', '引き続き、負荷の高い時間帯の GC の停止時間とヒープ使用量の推移を確認してください。', ''))
         }
     }
     if ($Jvm.HeapMaxEstimated) {
@@ -6116,6 +6417,10 @@ function Get-GcSeriesRows {
         $heapMax = Get-GcCellValue $j.HeapMax
         $b0 = $j.First - ($j.First % $ut)
         $b1 = $j.Last - ($j.Last % $ut)
+        # 区間の GC スループットを求める最小の稼働時間 (区間とログの期間の重なり): 区間の半分 (最大 5 分。GC所見の 10 分間の値と同じ考え方)。
+        # ログの最初・最後の区間は重なりがごく短いことがあり (例: 区間の終わりの 10 ms 前に最初の GC)、その区間に記録された 1 回の停止だけで
+        # スループットが 0% 近くになる (GC考察の GC オーバーヘッドを誤って警告にする) ため、重なりが短い区間は求めない
+        $minAliveMs = [Math]::Min($ut / 20000.0, 300000.0)
         # GC 後の状態 (領域別の使用量・メタスペース・ヒープ容量) は、区間内に GC がない場合は直前の GC の値を引き継ぐ (JVM の再起動で引き継ぎをやめる)
         $carry = $script:GaTemplate.Clone()
         $carryFields = @($script:GA_YALAST, $script:GA_OALAST, $script:GA_HUMLAST, $script:GA_METALAST, $script:GA_METACLAST, $script:GA_HCMAX)
@@ -6139,8 +6444,12 @@ function Get-GcSeriesRows {
             $r[9] = [int]$acc[$script:GA_CONCP]; $r[10] = [int]$acc[$script:GA_OTHER]; $r[11] = [int]$acc[$script:GA_CONC]
             $r[12] = $acc[$script:GA_PSUM]
             $r[13] = Get-GcCellValue $acc[$script:GA_PMAX]
-            if ($acc[$script:GA_CNT] -gt 0) { $r[14] = $acc[$script:GA_PSUM] / $acc[$script:GA_CNT] }
-            if ($aliveMs -gt 0) { $r[15] = [Math]::Max(0.0, 100 * (1 - $acc[$script:GA_PSUM] / [Math]::Max($aliveMs, $acc[$script:GA_PSUM]))) }
+            # 区間の停止時間の一覧 (停止時間の分かる停止のみ。停止時間の合計 GA_PSUM と同じ停止)
+            $lst = $null
+            [void]$bPauses.TryGetValue($bs, [ref]$lst)
+            # 平均停止 = 停止時間の合計 ÷ 停止時間の分かる停止の回数 (GA_CNT は停止時間の分からない停止も数えるため、分母にすると平均が小さくなる)
+            if ($null -ne $lst -and $lst.Count -gt 0) { $r[14] = $acc[$script:GA_PSUM] / $lst.Count }
+            if ($aliveMs -gt 0 -and $aliveMs -ge $minAliveMs) { $r[15] = [Math]::Max(0.0, 100 * (1 - $acc[$script:GA_PSUM] / [Math]::Max($aliveMs, $acc[$script:GA_PSUM]))) }
             $r[16] = Get-GcCellValue $acc[$script:GA_HBMAX]
             $r[17] = Get-GcCellValue $acc[$script:GA_HAMIN]
             if ($acc[$script:GA_HACNT] -gt 0) { $r[18] = $acc[$script:GA_HASUM] / $acc[$script:GA_HACNT] }
@@ -6170,8 +6479,7 @@ function Get-GcSeriesRows {
             if ($acc[$script:GA_FULL] -gt 0) { $notes.Add(('Full GC {0} 回' -f [int]$acc[$script:GA_FULL])) }
             if ($acc[$script:GA_EVAC] -gt 0) { $notes.Add(('退避失敗 {0} 回' -f [int]$acc[$script:GA_EVAC])) }
             if ($notes.Count -gt 0) { $r[39] = [string]::Join(' / ', $notes.ToArray()) }
-            $lst = $null
-            if ($bPauses.TryGetValue($bs, [ref]$lst) -and $lst.Count -gt 0) {
+            if ($null -ne $lst -and $lst.Count -gt 0) {
                 $pa = $lst.ToArray()
                 [Array]::Sort($pa)
                 $r[40] = Get-GcPercentile $pa 50; $r[41] = Get-GcPercentile $pa 90; $r[42] = Get-GcPercentile $pa 99
@@ -6304,20 +6612,11 @@ function Get-GcChartSummaries {
     # 共通判定フラグ (Get-GcFindings と同一しきい値)
     $liveRatio = [double]::NaN
     if ($hasHeapMax -and -not [double]::IsNaN($st.LiveMax)) { $liveRatio = $st.LiveMax / $heapMax * 100.0 }
-    $hasLeak = $false; $leakSev = $script:SevInfo; $leakInc = [double]::NaN; $leakRemain = [double]::NaN
-    if (-not [double]::IsNaN($st.Slope) -and $st.Slope -gt 0 -and -not [double]::IsNaN($st.R2) -and $st.R2 -ge 0.6) {
-        $leakInc = $st.TrendTo - $st.TrendFrom
-        $minInc = 20.0
-        if ($hasHeapMax) { $minInc = [Math]::Max(20.0, $heapMax * 0.05) }
-        if ($leakInc -ge $minInc) {
-            $hasLeak = $true
-            $leakSev = $script:SevWarn
-            if ($hasHeapMax) {
-                $leakRemain = ($heapMax * 0.9 - $st.TrendTo) / $st.Slope
-                if ($leakRemain -lt 24) { $leakSev = $script:SevCrit }
-            }
-        }
-    }
+    # メモリリークの判定は Get-GcLeakAssessment (GC所見と同じ結果) を使う
+    $lk = $Jvm.Leak
+    $hasLeak = ($null -ne $lk -and $lk.Status -ceq 'Leak')
+    $leakSev = $script:SevInfo
+    if ($hasLeak) { $leakSev = $lk.Severity }
     $failTotal = $st.Evac + $st.PromoFail + $st.CmFail + $st.MarkAbort
     $fullInfo = $null
     if ($nFull -gt 0) { $fullInfo = Get-GcFullGcSummary $Jvm }
@@ -6341,7 +6640,7 @@ function Get-GcChartSummaries {
             $out[0] = & $mkItem $script:SevCrit $rText $eText
         }
         else {
-            $eText = 'ヒープ使用量の測定記録がないため評価できません。'
+            $eText = 'ヒープ使用量の測定記録がないため評価できません (メモリリーク (GC 後ヒープの増加傾向) も判定できません)。'
             if ($hasRestart) { $eText += ' (JVM 再起動の詳細は GC所見シートを確認してください。)' }
             $out[0] = & $mkItem -1 $rText $eText
         }
@@ -6371,14 +6670,14 @@ function Get-GcChartSummaries {
             if ($st.LiveMaxTicks -gt 0) { $ls += (' [{0} 頃]' -f (Format-GcTime $st.LiveMaxTicks)) }
             $rText += $ls + '。'
         }
-        if ($hasLeak) {
-            $rText += (' 増加傾向: 約 {0} MB/時 (R²={1}、{2}→{3} MB、{4} 時間)。' -f (Format-GcNum $st.Slope 1), (Format-GcNum $st.R2 2), (Format-GcNum $st.TrendFrom 1), (Format-GcNum $st.TrendTo 1), (Format-GcNum $st.TrendSpan 1))
+        if ($null -ne $lk -and $lk.Judgeable) {
+            $rText += (' 増加傾向 (回帰): 約 {0} MB/時 (R²={1}、{2}→{3} MB、{4} 区間・{5} 時間)。' -f (Format-GcRate $lk.Slope 1), (Format-GcNum $lk.R2 2), (Format-GcNum $lk.From 1), (Format-GcNum $lk.To 1), $lk.Points, (Format-GcNum $lk.Span 1))
         }
-        elseif (-not [double]::IsNaN($st.Slope)) {
-            $rText += (' 増加傾向 (回帰): 傾き {0} MB/時 (R²={1}) で顕著な上昇なし。' -f (Format-GcNum $st.Slope 1), (Format-GcNum $st.R2 2))
+        elseif ($null -ne $lk -and $lk.Provisional) {
+            $rText += (' 増加傾向 (暫定の回帰。区間・期間が不足のため判定には使わない): 約 {0} MB/時 (R²={1}、{2} 区間・{3} 時間)。' -f (Format-GcRate $lk.Slope 1), (Format-GcNum $lk.R2 2), $lk.Points, (Format-GcNum $lk.Span 1))
         }
-        elseif (-not [double]::IsNaN($st.HaMax)) {
-            $rText += ' 増加傾向は 2 時間以上・8 点未満のため算出対象外。'
+        elseif ($null -ne $lk -and $lk.Status -cne 'NoData') {
+            $rText += (' 増加傾向は算出していません (10 分ごとの GC 後ヒープの最小値が {0} 区間・{1} 時間。判定には 8 区間以上・2 時間以上が必要)。' -f $lk.Points, (Format-GcNum $lk.Span 1))
         }
         if ($failTotal -gt 0) { $rText += (' 退避失敗・昇格失敗等 {0:N0} 回あり。' -f $failTotal) }
         if ($hasRestart) { $rText += (' JVM 再起動 {0:N0} 回 (生存データ量・傾向は最終起動以降で算出)。' -f $Jvm.Restarts.Count) }
@@ -6394,33 +6693,39 @@ function Get-GcChartSummaries {
             $lv = [Math]::Max($lv, $sLv)
             $ep.Add(('生存データ量が最大ヒープの {0}% と高く (基準: 70% 警告 / 85% 重大)、空きが少ない状態です。ヒープダンプ確認や -Xmx 拡大を検討してください。' -f (Format-GcNum $liveRatio 1)))
         }
+        # メモリリーク: 増加傾向あり (警告 / 重大) と、判定に必要な情報が不足しているが緩やかな増加の兆候がある場合 (注意) は評価に含める。
+        # それ以外 (判定不可・増加傾向なし) も、メモリリークの判定の結果を評価の文に必ず書く (判定できなかったことを読み落とさないため)
+        $leakText = ''
+        if ($null -ne $lk) { $leakText = $lk.Brief }
         if ($hasLeak) {
             $lv = [Math]::Max($lv, $leakSev)
-            $lkMsg = ('GC 後ヒープが約 {0} MB/時で増加しており、メモリリークの可能性があります。' -f (Format-GcNum $st.Slope 1))
-            if (-not [double]::IsNaN($leakRemain)) {
-                if ($leakRemain -gt 0) { $lkMsg += ('(継続すると約 {0} 時間後に最大ヒープの 90% に到達見込み)' -f (Format-GcNum $leakRemain 1)) }
-                else { $lkMsg += '(すでに最大ヒープの 90% に到達しています)' }
-            }
-            $ep.Add($lkMsg)
+            $ep.Add($leakText); $leakText = ''
         }
+        elseif ($null -ne $lk -and $lk.Status -ceq 'Sign') {
+            $lv = [Math]::Max($lv, $script:SevNote)
+            $ep.Add($leakText); $leakText = ''
+        }
+        if ($leakText.Length -gt 0) { $leakText = ' ' + $leakText }
         if ($ep.Count -gt 0) {
-            $eText = $ep.ToArray() -join ' '
+            $eText = ($ep.ToArray() -join ' ') + $leakText
             if ($Jvm.HeapMaxEstimated) { $eText += ' ※最大ヒープは確保済み容量からの推定値のため -Xmx の確認を推奨します。' }
             if ($hasRestart) { $eText += ' ※再起動直前のヒープ推移もあわせて確認してください。' }
             $out[0] = & $mkItem $lv $rText $eText
         }
         elseif ([double]::IsNaN($st.LiveMax)) {
-            $out[0] = & $mkItem -1 $rText 'GC 後のヒープ使用量が記録されていないため、生存データ量・増加傾向を評価できません。'
+            if ([double]::IsNaN($st.HaMax)) { $eText = 'GC 後のヒープ使用量が記録されていないため、生存データ量・メモリリーク (増加傾向) を評価できません。' }
+            else { $eText = '最後の JVM の再起動以降に GC 後のヒープ使用量の記録がないため、生存データ量・メモリリーク (増加傾向) を評価できません。' }
+            $out[0] = & $mkItem -1 $rText $eText
         }
         elseif (-not $hasHeapMax) {
-            $out[0] = & $mkItem -1 $rText '最大ヒープが不明のため、使用率の基準 (70% / 85%) による評価ができません。起動オプション (-Xmx) を確認してください。'
+            $out[0] = & $mkItem -1 $rText ('最大ヒープが不明のため、使用率の基準 (70% / 85%) による評価ができません。起動オプション (-Xmx) を確認してください。' + $leakText)
         }
         else {
             $eText = ('生存データ量は最大ヒープの {0}% で基準 (70% 未満) に収まり、空き容量に余裕があります。' -f (Format-GcNum $liveRatio 1))
-            if (-not [double]::IsNaN($st.Slope)) { $eText += ' メモリリークを疑う継続的な増加傾向も見られません。' }
             if (-not [double]::IsNaN($st.HbMax) -and ($st.HbMax / $heapMax * 100.0) -ge 90) {
                 $eText += (' (GC 前は一時的に {0}% まで上昇していますが、GC 後に回収されています。)' -f (Format-GcNum ($st.HbMax / $heapMax * 100.0) 1))
             }
+            $eText += $leakText
             if ($Jvm.HeapMaxEstimated) { $eText += ' ※最大ヒープは確保済み容量からの推定値です。' }
             if ($hasRestart) { $eText += ' ※JVM 再起動を検出しているため、再起動直前の推移も確認してください。' }
             $out[0] = & $mkItem $script:SevInfo $rText $eText
@@ -6488,7 +6793,11 @@ function Get-GcChartSummaries {
         }
         if ($hasLeak -and $oRunCnt -ge 2 -and -not [double]::IsNaN($oRunFirst) -and -not [double]::IsNaN($oLast) -and $oLast -gt $oRunFirst) {
             $lv = [Math]::Max($lv, $leakSev)
-            $ep.Add(('Old 領域が {0}→{1} MB と増加しており、ヒープ全体の増加傾向 (約 {2} MB/時) と一致します。' -f (Format-GcNum $oRunFirst 1), (Format-GcNum $oLast 1), (Format-GcNum $st.Slope 1)))
+            $ep.Add(('Old 領域が {0}→{1} MB と増加しており、ヒープ全体の増加傾向 (約 {2} MB/時) と一致します。' -f (Format-GcNum $oRunFirst 1), (Format-GcNum $oLast 1), (Format-GcRate $lk.Slope 1)))
+        }
+        elseif ($null -ne $lk -and $lk.Status -ceq 'Sign' -and $oRunCnt -ge 2 -and -not [double]::IsNaN($oRunFirst) -and -not [double]::IsNaN($oLast) -and $oLast -gt $oRunFirst) {
+            $lv = [Math]::Max($lv, $script:SevNote)
+            $ep.Add(('Old 領域が {0}→{1} MB と増加しており、GC 後ヒープの緩やかな増加 (約 {2} MB/時) と一致します (メモリリークかどうかは、判定に必要な情報が不足しているため判定できません。ヒープ使用量のグラフの評価を参照)。' -f (Format-GcNum $oRunFirst 1), (Format-GcNum $oLast 1), (Format-GcRate $lk.Slope 1)))
         }
         if ($ep.Count -gt 0) {
             $eText = $ep.ToArray() -join ' '
@@ -6574,7 +6883,8 @@ function Get-GcChartSummaries {
             $nfLv = $script:SevNote
             if ($st.MaxNF -ge 1000) { $nfLv = $script:SevCrit } elseif ($st.MaxNF -ge 500) { $nfLv = $script:SevWarn }
             $lv = [Math]::Max($lv, $nfLv)
-            $g1Note = ''; if ($Jvm.IsG1) { $g1Note = ' (G1 既定目標 200 ms 超過)' }
+            $g1Note = ''
+            if ($Jvm.IsG1 -and $null -ne $Jvm.Deep -and $st.MaxNF -gt [double]$Jvm.Deep.Target) { $g1Note = (' (G1 の停止時間の目標 {0} ms 超過)' -f (Format-GcNum ([double]$Jvm.Deep.Target) 0)) }
             $ep.Add(('Full GC 以外の最大停止が {0} ms で目安 (200 注意 / 500 警告 / 1,000 ms 重大) を超えています{1}。' -f (Format-GcNum $st.MaxNF 1), $g1Note))
             if ($st.Starved -gt 0) { $ep.Add(('CPU 待ちの疑いがある停止が {0:N0} 回あります。' -f $st.Starved)) }
         }
@@ -7089,7 +7399,7 @@ function Get-GcInsights {
 
     # ----- 4. Full GC と Full GC 後のヒープ -----
     $nFull = $c[$script:GcCatFull]
-    $thr = ('G1 / CMS の Full GC: 重大 (System.gc()・診断操作のみは注意。GC所見と同じ) ／ Full GC 後のヒープが最大ヒープの {0}% 以上: 警告、{1}% 以上: 重大 ／ 同一稼働区間で 3 回以上連続して Full GC 後の使用量が増加: 警告' -f (& $fmt $R.FullLiveWarnPct 0), (& $fmt $R.FullLiveCritPct 0))
+    $thr = ('G1 / CMS の Full GC: 重大 (System.gc()・診断操作のみは注意。GC所見と同じ) ／ Full GC 後のヒープが最大ヒープの {0}% 以上: 警告、{1}% 以上: 重大 ／ 同一稼働区間で、Full GC 後の使用量が連続する 3 回以上の Full GC にわたって増加 (前回の Full GC 後より 2 回以上続けて増加): 警告' -f (& $fmt $R.FullLiveWarnPct 0), (& $fmt $R.FullLiveCritPct 0))
     if ($nFull -eq 0 -and $overall.Cnt -eq 0) {
         & $add 'full' 'Full GC と Full GC 後のヒープ' -1 'GC 停止の記録なし' $thr '対象期間内に GC 停止の測定値がないため、Full GC の発生状況は評価できません。' '-'
     }
@@ -7118,7 +7428,8 @@ function Get-GcInsights {
             }
             if ($d.FullLongestRise -ge 3) {
                 $lv = [Math]::Max($lv, 2)
-                $dis.Add(('同一の JVM 稼働区間で、Full GC 後の使用量が最大 {0} 回連続で増加しました。同程度の負荷でも増加が続く場合は、クラス別の保持量を比較してください。' -f $d.FullLongestRise))
+                # (FullLongestRise は増え続けた Full GC の回数 (最初の 1 回を含む)。増加の回数はその 1 つ少ない)
+                $dis.Add(('同一の JVM 稼働区間で、Full GC 後の使用量が連続する {0} 回の Full GC にわたって増え続けました (前回の Full GC 後より増加が {1} 回連続)。同程度の負荷でも増加が続く場合は、クラス別の保持量を比較してください。' -f $d.FullLongestRise, ($d.FullLongestRise - 1)))
             }
         }
         if ($d.FpCnt -gt 0) {
@@ -7211,51 +7522,94 @@ function Get-GcInsights {
     }
 
     # ----- 8. Mixed GC 後のヒープの推移 (メモリリークの指標) -----
-    $thr = ('Mixed GC の連続が終わった時点のヒープ ({0} 点以上) の回帰直線: 決定係数 {1} 以上 かつ 増加量が最大ヒープの {2}% 以上: 警告' -f [int]$R.MixedLiveMinPoints, (& $fmt $R.MixedLiveR2 2), (& $fmt $R.MixedLiveHeapPct 0))
+    $thr = ('Mixed GC の連続が終わった時点のヒープ ({0} 点以上) の回帰直線: 決定係数 {1} 以上 かつ 増加量が最大ヒープの {2}% 以上: 警告 ／ 増加量がしきい値未満でも、このペースで 24 時間以内の記録でしきい値に達する (増加量 5 MB 以上): 注意 (判定に必要な期間が不足) ／ 最大ヒープが不明で増加している (増加量 5 MB 以上): 注意 (判定に必要な情報が不足)' -f [int]$R.MixedLiveMinPoints, (& $fmt $R.MixedLiveR2 2), (& $fmt $R.MixedLiveHeapPct 0))
     $mt = $d.MixedTrend
+    $mtAction = '増加傾向がある場合は、時間をおいて 2 回ヒープダンプ (jcmd <pid> GC.heap_dump) またはクラスヒストグラム (jcmd <pid> GC.class_histogram) を取得し、増えているオブジェクトを比較してください。'
     if (-not $isG1) {
-        & $add 'mixedtrend' 'Mixed GC 後のヒープの推移 (リークの指標)' -1 '-' $thr ('{0} のため対象外です (Full GC 後のヒープ・生存データ量の推定を参照してください)。' -f $Jvm.Gc) '-'
+        & $add 'mixedtrend' 'Mixed GC 後のヒープの推移 (リークの指標)' -1 '-' $thr ('{0} のため対象外です (Full GC と Full GC 後のヒープ・メモリリーク (GC 後ヒープの増加傾向) の観点を参照してください)。' -f $Jvm.Gc) '-'
     }
     elseif ($mt.N -lt [int]$R.MixedLiveMinPoints) {
-        & $add 'mixedtrend' 'Mixed GC 後のヒープの推移 (リークの指標)' -1 ('Mixed GC の連続が終わった時点 {0} 点' -f $mt.N) $thr ('Mixed GC の連続 (並行サイクル後の Old 領域の回収) が終わった時点が {0} 点以上ないため、傾向を判定できません。生存データ量の推定 (10 分ごとの GC 後ヒープの最小値) の観点を参照してください。' -f [int]$R.MixedLiveMinPoints) '-'
+        $ev = ('Mixed GC の連続が終わった時点 {0} 点' -f $mt.N)
+        if ($mt.N -ge 2) { $ev += (' ／ {0} MB → {1} MB' -f (& $fmt $mt.First 1), (& $fmt $mt.Last 1)) }
+        elseif ($mt.N -eq 1) { $ev += (' ／ {0} MB' -f (& $fmt $mt.First 1)) }
+        $dis = ('Mixed GC の連続 (並行サイクル後の Old 領域の回収) が終わった時点が {0} 点以上ないため、この観点では判定できません (判定に必要な情報が不足)。メモリリーク (GC 後ヒープの増加傾向) の観点を参照してください。' -f [int]$R.MixedLiveMinPoints)
+        & $add 'mixedtrend' 'Mixed GC 後のヒープの推移 (リークの指標)' -1 $ev $thr $dis '-'
     }
     else {
         $inc = $mt.To - $mt.From
-        $ev = ('{0} 点 ({1} 時間) ／ {2} MB → {3} MB (回帰直線: {4} MB → {5} MB、傾き {6} MB/時、決定係数 {7})' -f $mt.N, (& $fmt $mt.Span 1), (& $fmt $mt.First 1), (& $fmt $mt.Last 1), (& $fmt $mt.From 1), (& $fmt $mt.To 1), (& $fmt $mt.Slope 2), (& $fmt $mt.R2 2))
+        $ev = ('{0} 点 ({1} 時間) ／ {2} MB → {3} MB (回帰直線: {4} MB → {5} MB、傾き {6} MB/時、決定係数 {7})' -f $mt.N, (& $fmt $mt.Span 1), (& $fmt $mt.First 1), (& $fmt $mt.Last 1), (& $fmt $mt.From 1), (& $fmt $mt.To 1), (Format-GcRate $mt.Slope 2), (& $fmt $mt.R2 2))
         $lv = 0
         $dis = ''
         $incPct = [double]::NaN
         if ($hasHeapMax) { $incPct = $inc / $heapMax * 100 }
-        if ($mt.Slope -gt 0 -and -not [double]::IsNaN($mt.R2) -and $mt.R2 -ge $R.MixedLiveR2 -and -not [double]::IsNaN($incPct) -and $incPct -ge $R.MixedLiveHeapPct) {
+        $mtRising = ($mt.Slope -gt 0 -and -not [double]::IsNaN($mt.R2) -and $mt.R2 -ge $R.MixedLiveR2)
+        if ($mtRising -and -not [double]::IsNaN($incPct) -and $incPct -ge $R.MixedLiveHeapPct) {
             $lv = 2
             $dis = ('Old 領域を回収した直後 (Mixed GC の連続の終了時点) のヒープが、期間中に {0} MB (最大ヒープの {1}%) 増えています。Mixed GC で回収できないデータが増え続けており、メモリリークまたはキャッシュ等の増加の可能性があります。' -f (& $fmt $inc 1), (& $fmt $incPct 1))
-            if ($mt.Slope -gt 0 -and $hasHeapMax -and $mt.To -lt $heapMax) { $dis += (' このペースが続くと約 {0} 時間で最大ヒープに達します。' -f (& $fmt (($heapMax - $mt.To) / $mt.Slope) 0)) }
+            if ($hasHeapMax -and $mt.To -lt $heapMax) { $dis += (' このペースが続くと約 {0} 時間で最大ヒープに達します。' -f (& $fmt (($heapMax - $mt.To) / $mt.Slope) 0)) }
         }
-        elseif ($mt.Slope -gt 0 -and -not [double]::IsNaN($mt.R2) -and $mt.R2 -ge $R.MixedLiveR2) { $dis = 'Mixed GC 後のヒープはわずかに増加していますが、増加量はしきい値未満です。長時間のログで継続して確認してください。' }
+        elseif ($mtRising -and -not $hasHeapMax) {
+            # (最大ヒープが不明なため、増加量の割合 (しきい値) を判定できない)
+            if ($inc -ge 5) {
+                $lv = 1
+                $dis = ('Mixed GC 後のヒープが期間中に {0} MB 増えています (傾き {1} MB/時・決定係数 {2}) が、最大ヒープが不明なため、増加量がしきい値 (最大ヒープの {3}%) 以上かどうかを判定できません (判定に必要な情報が不足)。メモリリークの兆候の可能性があるため、起動オプション (-Xmx) を確認し、長時間のログで確認してください。' -f (& $fmt $inc 1), (Format-GcRate $mt.Slope 1), (& $fmt $mt.R2 2), (& $fmt $R.MixedLiveHeapPct 0))
+            }
+            else { $dis = ('Mixed GC 後のヒープはわずかに増加していますが (期間中 {0} MB)、増加量が小さく (5 MB 未満)、増加の兆候とはしていません (最大ヒープが不明なため、増加量の割合は判定していません)。' -f (& $fmt $inc 1)) }
+        }
+        elseif ($mtRising) {
+            # (増加量はしきい値未満。このペースでしきい値に達するまでの記録の時間で、兆候かどうかを見る)
+            $thrMb = $heapMax * $R.MixedLiveHeapPct / 100
+            $toThr = $thrMb / $mt.Slope
+            if ($inc -ge 5 -and $toThr -le 24) {
+                $lv = 1
+                $dis = ('Mixed GC 後のヒープは緩やかに増加しています (傾き {0} MB/時・決定係数 {1})。期間中の増加量 {2} MB (最大ヒープの {3}%) はしきい値 ({4}%) 未満のため警告とはしていませんが、このペースでは約 {5} 時間の記録でしきい値に達するため、メモリリークの兆候の可能性があります (判定に必要な期間が不足)。約 {6} 時間以上のログで確認してください。' -f
+                    (Format-GcRate $mt.Slope 1), (& $fmt $mt.R2 2), (& $fmt $inc 1), (& $fmt $incPct 1), (& $fmt $R.MixedLiveHeapPct 0), (& $fmt $toThr 1), (& $fmt ([Math]::Ceiling($toThr * 10) / 10) 1))
+            }
+            elseif ($inc -lt 5) { $dis = ('Mixed GC 後のヒープはわずかに増加していますが (期間中 {0} MB)、増加量が小さく (5 MB 未満)、増加の兆候とはしていません。' -f (& $fmt $inc 1)) }
+            else { $dis = ('Mixed GC 後のヒープはわずかに増加していますが (期間中 {0} MB)、増加量はしきい値未満で、このペースでは 24 時間の記録でもしきい値 (最大ヒープの {1}%) に達しません。' -f (& $fmt $inc 1), (& $fmt $R.MixedLiveHeapPct 0)) }
+        }
         elseif ($mt.Slope -gt 0) { $dis = ('Mixed GC 後のヒープは上下の変動が大きく (決定係数 {0})、一定の増加傾向とは判定していません。Full GC・再起動をはさむ場合は、その前後で水準が変わっていないかを GCグラフで確認してください。' -f (& $fmt $mt.R2 2)) }
         else { $dis = 'Mixed GC 後のヒープに増加傾向は見られません (回収後の水準が安定しています)。' }
-        if ([double]::IsNaN($incPct)) { $dis += ' (最大ヒープが不明なため、増加量の割合は判定していません)' }
-        & $add 'mixedtrend' 'Mixed GC 後のヒープの推移 (リークの指標)' $lv $ev $thr $dis '増加傾向がある場合は、時間をおいて 2 回ヒープダンプ (jcmd <pid> GC.heap_dump) またはクラスヒストグラム (jcmd <pid> GC.class_histogram) を取得し、増えているオブジェクトを比較してください。'
+        if ($lv -eq 0 -and -not $hasHeapMax -and -not $mtRising) { $dis += ' (最大ヒープが不明なため、増加量の割合は判定していません)' }
+        if ($Jvm.HeapMaxEstimated -and $lv -ge 1) { $dis += ' (最大ヒープは推定値です)' }
+        & $add 'mixedtrend' 'Mixed GC 後のヒープの推移 (リークの指標)' $lv $ev $thr $dis $mtAction
     }
 
     # ----- 9. 生存データ量の推定 (10 分ごとの GC 後ヒープの最小値) -----
-    $thr = '生存データ量が最大ヒープの 70% 以上: 警告、85% 以上: 重大 ／ 増加傾向 R² 0.6 以上・増加量が最大ヒープの 5% (最低 20 MB) 以上: 警告 (GC所見と同じ)'
+    $thr = '生存データ量が最大ヒープの 70% 以上: 警告、85% 以上: 重大 (GC所見と同じ)'
     if ([double]::IsNaN($st.LiveMax)) {
-        & $add 'live' '生存データ量の推定 (10 分ごとの GC 後ヒープの最小値)' -1 '-' $thr 'GC 後のヒープ使用量の記録がないため判定できません。' '-Xlog:gc (停止の要約行のヒープ使用量) を確認してください。'
+        if ([double]::IsNaN($st.HaMax)) { $dis = 'GC 後のヒープ使用量の記録がないため判定できません。' }
+        else { $dis = '最後の JVM の再起動以降に GC 後のヒープ使用量の記録がないため判定できません。' }
+        & $add 'live' '生存データ量の推定 (10 分ごとの GC 後ヒープの最小値)' -1 '-' $thr $dis '-Xlog:gc (停止の要約行のヒープ使用量) を確認してください。'
     }
     else {
-        $lv = [Math]::Max(0, (Get-GcFindingSev $Jvm @('ヒープの空きが少ない (生存データが多い)', 'ヒープ使用量の増加傾向 (メモリリークの可能性)')))
         $ev = ('最大 {0} MB{1} ({2})' -f (& $fmt $st.LiveMax 1), (& $pct $st.LiveMax), (Format-GcTime $st.LiveMaxTicks))
-        if (-not [double]::IsNaN($st.Slope)) { $ev += (' ／ 傾き {0} MB/時・決定係数 {1} ({2} 区間・{3} 時間)' -f (& $fmt $st.Slope 2), (& $fmt $st.R2 2), $st.TrendPoints, (& $fmt $st.TrendSpan 1)) }
-        else { $ev += (' ／ 傾向: 判定に必要な区間 (10 分 × 8 区間・2 時間以上) が不足 ({0} 区間)' -f $st.TrendPoints) }
-        $dis = '生存データ量に対してヒープに余裕があり、増加傾向もしきい値未満です。'
-        if ($lv -ge 2) { $dis = '生存データ量が多い、または増加傾向があります。詳細は GC所見シートの該当項目を参照してください。' }
-        elseif ($lv -eq 1) { $dis = '生存データ量に注意が必要です。詳細は GC所見シートを参照してください。' }
-        & $add 'live' '生存データ量の推定 (10 分ごとの GC 後ヒープの最小値)' $lv $ev $thr $dis '-'
+        if (-not $hasHeapMax) {
+            & $add 'live' '生存データ量の推定 (10 分ごとの GC 後ヒープの最小値)' -1 $ev $thr '最大ヒープが不明なため、生存データ量の割合を判定できません。' '起動オプション (-Xmx) で最大ヒープを確認してください。'
+        }
+        else {
+            $lv = [Math]::Max(0, (Get-GcFindingSev $Jvm @('ヒープの空きが少ない (生存データが多い)')))
+            $dis = ('生存データ量は最大ヒープの {0}% で、ヒープに余裕があります。' -f (& $fmt ($st.LiveMax / $heapMax * 100) 1))
+            if ($lv -ge 2) { $dis = '生存データ量が多く、ヒープの空きが少ない状態です。詳細は GC所見シートの該当項目を参照してください。' }
+            if ($Jvm.HeapMaxEstimated) { $dis += ' (最大ヒープは推定値です)' }
+            $dis += ' 時間とともに増えているか (メモリリーク) は、メモリリーク (GC 後ヒープの増加傾向) の観点を参照してください。'
+            & $add 'live' '生存データ量の推定 (10 分ごとの GC 後ヒープの最小値)' $lv $ev $thr $dis '-'
+        }
+    }
+
+    # ----- 9-2. メモリリーク (GC 後ヒープの増加傾向)。判定は GC所見と同じ (Get-GcLeakAssessment)。判定できない場合は評価不可とし、理由と必要なログを示す -----
+    $thr = ('最後の JVM の起動以降の 10 分ごとの GC 後ヒープの最小値 (8 区間以上・2 時間以上) の回帰直線: 決定係数 R² 0.6 以上・増加量が最大ヒープの 5% (最低 20 MB) 以上: 警告、24 時間以内に最大ヒープの 90% に達するペース: 重大 ／ 区間・期間・増加量が足りないが、傾きが正・R² 0.6 以上・増加量 5 MB (しきい値の 10%) 以上で、このペースでは 24 時間以内の記録で増加量がしきい値に達する: 注意 (増加の兆候。判定に必要な情報が不足) ／ 区間・期間が足りず増加の兆候もない: 評価不可 (GC所見と同じ)')
+    $lk = $Jvm.Leak
+    if ($null -ne $lk) {
+        $lkDis = $lk.Situation
+        if ($lk.Status -ceq 'None') { $lkDis = $lk.Brief }
+        $lkAction = $lk.Action
+        if ($lkAction.Length -eq 0) { $lkAction = '-' }
+        & $add 'leak' 'メモリリーク (GC 後ヒープの増加傾向)' $lk.Level $lk.Evidence $thr $lkDis $lkAction
     }
 
     # ----- 10. GC オーバーヘッド (全体・区間ごと) -----
-    $thr = ('全体の GC スループット 95% 未満: 警告、90% 未満: 重大 (GC所見と同じ) ／ {0}区間の GC オーバーヘッド {1}% 以上: 注意、{2}% 以上: 警告' -f $UnitText, (& $fmt $R.BucketOverheadNotePct 0), (& $fmt $R.BucketOverheadWarnPct 0))
+    $thr = ('全体の GC スループット 95% 未満: 警告、90% 未満: 重大 (GC所見と同じ) ／ {0}区間の GC オーバーヘッド {1}% 以上: 注意、{2}% 以上: 警告 (区間の値は、ログの期間との重なりが区間の半分 (最大 5 分) 以上の区間で求める)' -f $UnitText, (& $fmt $R.BucketOverheadNotePct 0), (& $fmt $R.BucketOverheadWarnPct 0))
     if ([double]::IsNaN($st.Throughput)) {
         & $add 'overhead' 'GC オーバーヘッド (停止時間の割合)' -1 '-' $thr '経過時間がない (GC が 1 回のみ等) ため判定できません。' '-'
     }
@@ -7269,15 +7623,23 @@ function Get-GcInsights {
             if ($oh -ge $R.BucketOverheadNotePct) { $nNote++ }
             if ([double]::IsNaN($worst) -or $oh -gt $worst) { $worst = $oh; $worstDt = $row[4] }
         }
-        $lv = [Math]::Max(0, (Get-GcFindingSev $Jvm @('GC スループットが低い')))
+        $tpLv = [Math]::Max(0, (Get-GcFindingSev $Jvm @('GC スループットが低い')))
+        $bucketLv = 0
         if (-not [double]::IsNaN($worst)) {
-            if ($worst -ge $R.BucketOverheadWarnPct) { $lv = [Math]::Max($lv, 2) } elseif ($worst -ge $R.BucketOverheadNotePct) { $lv = [Math]::Max($lv, 1) }
+            if ($worst -ge $R.BucketOverheadWarnPct) { $bucketLv = 2 } elseif ($worst -ge $R.BucketOverheadNotePct) { $bucketLv = 1 }
         }
-        $ev = ('全体 {0}% (スループット {1}%) ／ {2}区間の最大 {3}% ({4}) ／ {5}% 以上の区間 {6:N0} / {7:N0}' -f (& $fmt (100 - $st.Throughput) 2), (& $fmt $st.Throughput 2), $UnitText, (& $fmt $worst 2),
-            $(if ($null -ne $worstDt) { ([datetime]$worstDt).ToString('yyyy/MM/dd HH:mm') } else { '-' }), (& $fmt $R.BucketOverheadNotePct 0), $nNote, $nB)
-        $dis = 'GC による停止は経過時間のごく一部で、アプリケーションの処理能力への影響は小さいと考えられます。'
-        if ($lv -ge 1) { $dis = ('GC による停止が集中した区間があり、その区間はアプリケーションが処理できる時間が {0}% 減っています。同じ時刻の応答時間・エラーとあわせて確認してください。' -f (& $fmt $worst 1)) }
-        & $add 'overhead' 'GC オーバーヘッド (停止時間の割合)' $lv $ev $thr $dis 'GC時系列シートの GC スループット・停止時間の合計、GCグラフの「GC スループット」で区間を確認してください。'
+        $lv = [Math]::Max($tpLv, $bucketLv)
+        $ev = ('全体 {0}% (スループット {1}%)' -f (& $fmt (100 - $st.Throughput) 2), (& $fmt $st.Throughput 2))
+        if ($nB -gt 0) {
+            $ev += (' ／ {0}区間の最大 {1}% ({2}) ／ {3}% 以上の区間 {4:N0} / {5:N0}' -f $UnitText, (& $fmt $worst 2),
+                $(if ($null -ne $worstDt) { ([datetime]$worstDt).ToString('yyyy/MM/dd HH:mm') } else { '-' }), (& $fmt $R.BucketOverheadNotePct 0), $nNote, $nB)
+        }
+        else { $ev += (' ／ {0}区間の値なし (どの区間もログの期間との重なりが区間の半分 (最大 5 分) 未満)' -f $UnitText) }
+        $disParts = New-Object System.Collections.Generic.List[string]
+        if ($tpLv -ge 1) { $disParts.Add(('期間全体の GC スループットが {0}% で、経過時間の {1}% が GC の停止に使われています (GC所見の「GC スループットが低い」)。' -f (& $fmt $st.Throughput 2), (& $fmt (100 - $st.Throughput) 1))) }
+        if ($bucketLv -ge 1) { $disParts.Add(('GC による停止が集中した区間があり、その区間はアプリケーションが処理できる時間が {0}% 減っています。同じ時刻の応答時間・エラーとあわせて確認してください。' -f (& $fmt $worst 1))) }
+        if ($disParts.Count -eq 0) { $disParts.Add('GC による停止は経過時間のごく一部で、アプリケーションの処理能力への影響は小さいと考えられます。') }
+        & $add 'overhead' 'GC オーバーヘッド (停止時間の割合)' $lv $ev $thr ($disParts -join ' ') 'GC時系列シートの GC スループット・停止時間の合計、GCグラフの「GC スループット」で区間を確認してください。'
     }
 
     # ----- 11. 割り当て・昇格 -----
@@ -8501,8 +8863,8 @@ function Get-TaskJudge {
     if ($G.N -le 1) { return , @('分散なし (1 タスク)', 1) }
     if ($G.EligibleCount -le 1) { return , @('判定不可 (期間の重なるタスクが 1 つ)', 0) }
     $level = 0
-    if ($G.RatioMax -ge $script:TaskBalanceWarn -or $G.RatioMin -le (2 - $script:TaskBalanceWarn)) { $level = 2 }
-    elseif ($G.RatioMax -ge $script:TaskBalanceNote -or $G.RatioMin -le (2 - $script:TaskBalanceNote)) { $level = 1 }
+    if ($G.RatioMax -ge $script:TaskBalanceWarn -or $G.RatioMin -le $script:TaskBalanceWarnLow) { $level = 2 }
+    elseif ($G.RatioMax -ge $script:TaskBalanceNote -or $G.RatioMin -le $script:TaskBalanceNoteLow) { $level = 1 }
     $text = @('均等', 'やや偏り', '偏りあり')[$level]
     if ($G.MeanCount -lt $script:TaskMinMeanCount) {
         $text += ' (参考: 件数が少ない)'
@@ -8521,8 +8883,8 @@ function Get-TaskJudgeTask {
     $res = @('平均的', 0)
     if ($r -ge $script:TaskBalanceWarn) { $res = @('多い (偏り)', 2) }
     elseif ($r -ge $script:TaskBalanceNote) { $res = @('やや多い', 1) }
-    elseif ($r -le (2 - $script:TaskBalanceWarn)) { $res = @('少ない (偏り)', 2) }
-    elseif ($r -le (2 - $script:TaskBalanceNote)) { $res = @('やや少ない', 1) }
+    elseif ($r -le $script:TaskBalanceWarnLow) { $res = @('少ない (偏り)', 2) }
+    elseif ($r -le $script:TaskBalanceNoteLow) { $res = @('やや少ない', 1) }
     if ($G.MeanCount -lt $script:TaskMinMeanCount -and $res[1] -gt 0) {
         $res[0] = $res[0] + ' (参考)'
         $res[1] = 1
@@ -8681,7 +9043,9 @@ function New-TaskGroup {
     foreach ($t in $liveTasks) {
         $t.Share = $t.Total * 100.0 / $gTotal
         $t.Ratio = [double]::NaN
-        if ($t.Even -gt 0) { $t.Ratio = $t.Total / $t.Even }
+        # (均等配分は分ごとの按分 (合計 ÷ 稼働タスク数) の和で、浮動小数点の誤差を含む (例: 1.0999999999999999)。
+        #  しきい値ちょうど (1.10 / 0.90 など) の判定が誤差で変わらないよう、比は小数第 9 位に丸める)
+        if ($t.Even -gt 0) { $t.Ratio = [Math]::Round($t.Total / $t.Even, 9) }
         $t.Rate = $t.Total / [double]$t.LifeMinutes
         $t.Short = ($winMin -gt 10 -and $t.LifeMinutes -lt $script:TaskShortLife * $winMin)
         $t.Eligible = ($t.Even -gt 0 -and ($winMin -le 10 -or $t.Even -ge $script:TaskEligibleLife * $meanCount))
@@ -9320,7 +9684,7 @@ function Write-TaskAnalysisSheet {
     $merges = New-Object System.Collections.Generic.List[string]
     Write-XlsxRow $sheet 1 @('タスク負荷分散 (ECS タスクごとのリクエスト数と、1 タスクに集中した場合の負荷)') @($script:S_TITLE) 27
     Write-XlsxRow $sheet 2 @(('{0} ／ tracelog {1:N0} ファイル (ファイル名の IP アドレス = タスク) ／ access_log {2:N0} ファイル (mid/<ECSタスクID>/ = タスク)' -f $script:scopeNote, $script:taskTraceFiles.Length, $script:taskAccessFiles.Length)) @($script:S_NOTE)
-    $note3 = ('偏り (最大 ÷ 均等配分 / 最小 ÷ 均等配分) = タスクのリクエスト数 ÷ 均等配分 (均等に分散した場合の件数: 各時刻の全タスクの合計を、その時刻に稼働していたタスクで均等に分けた件数) の最大 / 最小 (単純な 1 タスク平均で割った値ではない。{0:N2} 以上 / {1:N2} 以下: やや偏り、{2:N2} 以上 / {3:N2} 以下: 偏りあり) ／ 1 タスクに集中した場合 = 同時刻の全タスクの合計 ／ グラフは「{4}」、1 時間ごとの表は「{5}」、ECS メトリクスとの突き合わせは「{6}」シート' -f $script:TaskBalanceNote, (2 - $script:TaskBalanceNote), $script:TaskBalanceWarn, (2 - $script:TaskBalanceWarn), $script:TaskSheetChart, $script:TaskSheetHourly, $script:TaskSheetEcs)
+    $note3 = ('偏り (最大 ÷ 均等配分 / 最小 ÷ 均等配分) = タスクのリクエスト数 ÷ 均等配分 (均等に分散した場合の件数: 各時刻の全タスクの合計を、その時刻に稼働していたタスクで均等に分けた件数) の最大 / 最小 (単純な 1 タスク平均で割った値ではない。{0:N2} 以上 / {1:N2} 以下: やや偏り、{2:N2} 以上 / {3:N2} 以下: 偏りあり) ／ 1 タスクに集中した場合 = 同時刻の全タスクの合計 ／ グラフは「{4}」、1 時間ごとの表は「{5}」、ECS メトリクスとの突き合わせは「{6}」シート' -f $script:TaskBalanceNote, $script:TaskBalanceNoteLow, $script:TaskBalanceWarn, $script:TaskBalanceWarnLow, $script:TaskSheetChart, $script:TaskSheetHourly, $script:TaskSheetEcs)
     Write-XlsxRow $sheet 3 @($note3) @($script:S_NOTE)
 
     # ----- サービス別の負荷分散の状況 -----
@@ -9345,7 +9709,7 @@ function Write-TaskAnalysisSheet {
         $hiS = $script:S_DEC2
         if ($g.RatioMax -ge $script:TaskBalanceNote) { $hiS = $script:S_DEC2_ALERT }
         $loS = $script:S_DEC2
-        if ($g.RatioMin -le (2 - $script:TaskBalanceNote)) { $loS = $script:S_DEC2_ALERT }
+        if ($g.RatioMin -le $script:TaskBalanceNoteLow) { $loS = $script:S_DEC2_ALERT }
         $c5 = $null
         if ($g.Src -eq 'ACCESS') { $c5 = $g.C5xx }
         $rows.Add([object[]]@($no, @{ V = $g.Judge; S = $script:TaskJudgeStyles[$g.JudgeLevel] }, $g.Container, $g.Service, $g.SrcLabel, $g.N, $g.Concurrent, $g.Total, $g.MeanCount,
@@ -9539,7 +9903,7 @@ function Write-TaskChartSheet {
             $rv[19] = $t.Share; $rs[19] = $script:S_DEC1
             $rv[20] = $t.Even; $rs[20] = $script:S_INT
             $rv[21] = (Get-TaskNum $t.Ratio); $rs[21] = $script:S_DEC2
-            if ($g.N -gt 1 -and ($t.Ratio -ge $script:TaskBalanceNote -or $t.Ratio -le (2 - $script:TaskBalanceNote))) { $rs[21] = $script:S_DEC2_ALERT }
+            if ($g.N -gt 1 -and ($t.Ratio -ge $script:TaskBalanceNote -or $t.Ratio -le $script:TaskBalanceNoteLow)) { $rs[21] = $script:S_DEC2_ALERT }
             $rv[22] = $t.PeakMinCount; $rs[22] = $script:S_INT
             $rv[23] = $t.Judge; $rs[23] = $script:TaskJudgeStyles[$t.JudgeLevel]
             Write-XlsxRow $sheet $rr $rv $rs
@@ -9711,7 +10075,7 @@ function Get-TaskCheckRows {
                 }
                 elseif ($t.Ratio -le $script:TaskCheckLowRatio) {
                     $prio = 1
-                    if ($t.Ratio -le (2 - $script:TaskBalanceWarn) -and -not $weak) { $prio = 2 }
+                    if ($t.Ratio -le $script:TaskBalanceWarnLow -and -not $weak) { $prio = 2 }
                     # 時間帯: サービス全体のピーク 1 時間 (このタスクが稼働していなかった場合は、このタスクのピーク 1 時間)
                     $from = $g.PeakHour.Ticks
                     $what = 'サービス全体のピーク 1 時間'
@@ -9870,7 +10234,7 @@ function Write-TaskEcsSheet {
                 $tCnt = $null; $tShare = $null; $ip = ''; $srcText = 'access_log'
                 if ($null -ne $t) { $tCnt = $t.Total; $tShare = $t.Share; $ip = $t.Ip; $srcText = 'access_log + tracelog' }
                 $ratioS = $script:S_DEC2
-                if ($ag.N -gt 1 -and ($a.Ratio -ge $script:TaskBalanceNote -or $a.Ratio -le (2 - $script:TaskBalanceNote))) { $ratioS = $script:S_DEC2_ALERT }
+                if ($ag.N -gt 1 -and ($a.Ratio -ge $script:TaskBalanceNote -or $a.Ratio -le $script:TaskBalanceNoteLow)) { $ratioS = $script:S_DEC2_ALERT }
                 $rows.Add([object[]]@($no, @{ V = $a.Judge; S = $script:TaskJudgeStyles[$a.JudgeLevel] }, $ag.Container, $ag.Service, $a.Key, $ip, $method,
                         (Get-TaskDate $a.LifeFirst), (Get-TaskDate $a.LifeLast), (Get-TaskDate $a.PeakMin), $a.PeakMinCount,
                         $a.Total, $a.Share, @{ V = (Get-TaskNum $a.Ratio); S = $ratioS }, $tCnt, $tShare, $a.C5xx, $note, $srcText))
@@ -9889,7 +10253,7 @@ function Write-TaskEcsSheet {
                 $judgeV = '-'; $judgeS = $script:S_JUDGE0; $ratioV = $null; $ratioS = $script:S_DEC2
                 if ($null -eq $ag) {
                     $judgeV = $t.Judge; $judgeS = $script:TaskJudgeStyles[$t.JudgeLevel]; $ratioV = (Get-TaskNum $t.Ratio)
-                    if ($tg.N -gt 1 -and ($t.Ratio -ge $script:TaskBalanceNote -or $t.Ratio -le (2 - $script:TaskBalanceNote))) { $ratioS = $script:S_DEC2_ALERT }
+                    if ($tg.N -gt 1 -and ($t.Ratio -ge $script:TaskBalanceNote -or $t.Ratio -le $script:TaskBalanceNoteLow)) { $ratioS = $script:S_DEC2_ALERT }
                 }
                 $rows.Add([object[]]@($no, @{ V = $judgeV; S = $judgeS }, $tg.Container, $tg.Service, (Get-TaskIdText $t), $t.Ip, $method,
                         (Get-TaskDate $t.LifeFirst), (Get-TaskDate $t.LifeLast), (Get-TaskDate $t.PeakMin), $t.PeakMinCount,
@@ -11964,6 +12328,7 @@ namespace LogAnalysisFast
         public Regex ReDeco, RePauseSum, ReKind, ReParen, ReSubKind, ReConcPauseKind, ReRegion, ReGen, ReMeta, ReCpu, RePhase, ReWorkers;
         public Regex ReConc, ReConcStart, ReConcPhase, ReFullPhase, ReZgc, ReUsing, ReInfo, ReSafepoint, ReStopped, ReSize, ReYoungName;
         public string TypeJvmStart = "", TypeJvmStop = "", RawHeapExit = "", RegionNoteFormat = "{0}", TruncSuffix = "";
+        public string GenInfoKey = "";    // ヒープの世代の名前から推定した GC 方式を記録する JVM の設定の項目名 (スクリプトの $GcGenInfoKey)
 
         private static readonly CultureInfo Inv = CultureInfo.InvariantCulture;
         private const StringComparison Ord = StringComparison.Ordinal;
@@ -11982,6 +12347,7 @@ namespace LogAnalysisFast
         private readonly Dictionary<int, double[]> cycleMark = new Dictionary<int, double[]>();
         private readonly HashSet<string> infoSeen = new HashSet<string>(StringComparer.Ordinal);
         private double regionMb;
+        private string genKind = "";      // ヒープの世代の名前から推定した GC 方式 (ファイルごとに最初の 1 回だけ記録する。Set-GcGenKind と同じ)
         private string tsT, tsMs = "", tsNs = "", tsUp = "";
         private long tsVal; private double upVal = -1;
 
@@ -12001,10 +12367,38 @@ namespace LogAnalysisFast
             p.ReConc = ReConc; p.ReConcStart = ReConcStart; p.ReConcPhase = ReConcPhase; p.ReFullPhase = ReFullPhase; p.ReZgc = ReZgc; p.ReUsing = ReUsing;
             p.ReInfo = ReInfo; p.ReSafepoint = ReSafepoint; p.ReStopped = ReStopped; p.ReSize = ReSize; p.ReYoungName = ReYoungName;
             p.TypeJvmStart = TypeJvmStart; p.TypeJvmStop = TypeJvmStop; p.RawHeapExit = RawHeapExit; p.RegionNoteFormat = RegionNoteFormat; p.TruncSuffix = TruncSuffix;
+            p.GenInfoKey = GenInfoKey;
             return p;
         }
 
+        // ヒープの世代の名前から GC 方式を推定する (スクリプトの Get-GcGenKind と同じ。該当しない場合は空文字)
+        private static string GenKind(string name)
+        {
+            if (name.StartsWith("PSYoungGen", Ord) || name.StartsWith("ParOldGen", Ord) || name.StartsWith("PSOldGen", Ord)) return "Parallel";
+            if (name.StartsWith("DefNew", Ord) || name.StartsWith("Tenured", Ord)) return "Serial";
+            if (name.StartsWith("ParNew", Ord) || name.StartsWith("CMS", Ord) || name.StartsWith("ASParNew", Ord) || name.StartsWith("ASCMS", Ord)) return "Concurrent Mark Sweep";
+            return "";
+        }
+
+        // 推定した GC 方式を JVM の設定として記録する (スクリプトの Set-GcGenKind と同じ。ファイルごとに最初の 1 回だけ)
+        private void SetGenKind(string name, long ticks)
+        {
+            if (genKind.Length > 0) return;
+            string k = GenKind(name);
+            if (k.Length == 0) return;
+            genKind = k;
+            WriteInfo(ticks, GenInfoKey, k);
+        }
+
         private static double P(string s) { return double.Parse(s, Inv); }
+
+        // グループのすべての取り出し値を | でつなぐ (スクリプトの -join '|' と同じ)
+        private static string JoinCaptures(Group g)
+        {
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < g.Captures.Count; i++) { if (i > 0) sb.Append('|'); sb.Append(g.Captures[i].Value); }
+            return sb.ToString();
+        }
 
         private static double UnitMb(string u)
         {
@@ -12351,6 +12745,9 @@ namespace LogAnalysisFast
             if (!(gt.Success || gup.Success || gms.Success || gns.Success)) return false;
             Lines++;
             string tVal = gt.Value, msVal = gms.Value, nsVal = gns.Value, upStr = gup.Value;
+            // (timemillis と uptimemillis (timenanos と uptimenanos) の両方がある場合は、すべての値で比べる。スクリプトの Read-GcLine と同じ)
+            if (gms.Captures.Count > 1) msVal = JoinCaptures(gms);
+            if (gns.Captures.Count > 1) nsVal = JoinCaptures(gns);
             long ticks; double up;
             if (tVal == tsT && upStr == tsUp && msVal == tsMs && nsVal == tsNs) { ticks = tsVal; up = upVal; }
             else
@@ -12370,15 +12767,21 @@ namespace LogAnalysisFast
                 up = -1;
                 if (gms.Success)
                 {
-                    double v = P(msVal);
-                    if (v >= 100000000000) { if (ticks <= 0) ticks = EpochTicks + (long)Math.Round(v, MidpointRounding.ToEven) * 10000; }
-                    else up = v;
+                    foreach (Capture cap in gms.Captures)
+                    {
+                        double v = P(cap.Value);
+                        if (v >= 100000000000) { if (ticks <= 0) ticks = EpochTicks + (long)Math.Round(v, MidpointRounding.ToEven) * 10000; }
+                        else if (up < 0) up = v;
+                    }
                 }
                 if (gns.Success)
                 {
-                    double v = P(nsVal);
-                    if (v >= 1e17) { if (ticks <= 0) ticks = EpochTicks + (long)Math.Round(v / 100, MidpointRounding.ToEven); }
-                    else if (up < 0) up = v / 1000000;
+                    foreach (Capture cap in gns.Captures)
+                    {
+                        double v = P(cap.Value);
+                        if (v >= 1e17) { if (ticks <= 0) ticks = EpochTicks + (long)Math.Round(v / 100, MidpointRounding.ToEven); }
+                        else if (up < 0) up = v / 1000000;
+                    }
                 }
                 if (gup.Success && up < 0) up = P(upStr.Replace(',', '.')) * 1000;
                 tsT = tVal; tsMs = msVal; tsNs = nsVal; tsUp = upStr; tsVal = ticks; upVal = up;
@@ -12429,7 +12832,12 @@ namespace LogAnalysisFast
                     if (m.StartsWith("PS", Ord) || m.StartsWith("Par", Ord))
                     {
                         x = ReGen.Match(m);
-                        if (x.Success) { if (!pend.TryGetValue(id, out p)) p = GetPending(id, ticks, up, lineNo); SetGen(p, x, false); }
+                        if (x.Success)
+                        {
+                            if (genKind.Length == 0) SetGenKind(x.Groups["g"].Value, ticks);
+                            if (!pend.TryGetValue(id, out p)) p = GetPending(id, ticks, up, lineNo);
+                            SetGen(p, x, false);
+                        }
                     }
                     return true;
                 case 'U':
@@ -12557,6 +12965,7 @@ namespace LogAnalysisFast
                         x = ReGen.Match(m);
                         if (x.Success)
                         {
+                            if (genKind.Length == 0) SetGenKind("CMS", ticks);
                             if (!pend.TryGetValue(id, out p)) p = GetPending(id, ticks, up, lineNo);
                             p.N[OB] = P(x.Groups["b"].Value) / 1024; p.N[OA] = P(x.Groups["a"].Value) / 1024; p.N[OC] = P(x.Groups["c"].Value) / 1024;
                         }
@@ -12577,6 +12986,7 @@ namespace LogAnalysisFast
                         x = ReGen.Match(m);
                         if (x.Success)
                         {
+                            if (genKind.Length == 0) SetGenKind("Tenured", ticks);
                             if (!pend.TryGetValue(id, out p)) p = GetPending(id, ticks, up, lineNo);
                             p.N[OB] = P(x.Groups["b"].Value) / 1024; p.N[OA] = P(x.Groups["a"].Value) / 1024; p.N[OC] = P(x.Groups["c"].Value) / 1024;
                         }
@@ -12586,7 +12996,12 @@ namespace LogAnalysisFast
                     if (m.StartsWith("DefNew:", Ord))
                     {
                         x = ReGen.Match(m);
-                        if (x.Success) { if (!pend.TryGetValue(id, out p)) p = GetPending(id, ticks, up, lineNo); SetGen(p, x, true); }
+                        if (x.Success)
+                        {
+                            if (genKind.Length == 0) SetGenKind("DefNew", ticks);
+                            if (!pend.TryGetValue(id, out p)) p = GetPending(id, ticks, up, lineNo);
+                            SetGen(p, x, true);
+                        }
                     }
                     return true;
                 default:
@@ -12765,6 +13180,7 @@ function Initialize-FastPath {
         $gcp.RawHeapExit = 'Heap (JVM の終了時のヒープの状態)'
         $gcp.RegionNoteFormat = 'リージョンサイズ {0} MB'
         $gcp.TruncSuffix = $script:TruncSuffix
+        $gcp.GenInfoKey = $script:GcGenInfoKey
         $script:FastGcTemplate = $gcp
         Write-Verbose ('FastPath: enabled ({0})' -f $ns)
         return $true
@@ -14779,6 +15195,24 @@ function Get-LogReportNotes {
         $gcUnkText = ''
         if ($gcUnk -gt 0) { $gcUnkText = ('、評価不可 {0:N0} 個 (対象期間内に測定記録なし)' -f $gcUnk) }
         $gcText = ('JVM {0:N0} 個の総合評価は、重大 {1:N0} 個、警告 {2:N0} 個、注意 {3:N0} 個、良好 {4:N0} 個{5}です。総合評価はその JVM の所見で最も高い重要度です。基準 (Full GC、停止時間 200 / 500 / 1,000 ms、スループット 95% / 90%、生存データ量 70% / 85% など) は「{6}」シートに書いてあります。' -f $script:GcJvms.Count, $gcCrit, $gcWarn, $gcNote, $gcGood, $gcUnkText, $GcSheetGuide)
+        # メモリリークの判定の内訳 (判定できなかった JVM・増加の兆候がある JVM を明記する。総合評価が良好でも、メモリリークがないとは言えないため)
+        $lkLeak = 0; $lkSign = 0; $lkNg = 0
+        foreach ($j in $script:GcJvms) {
+            if (-not $j.HasMeasure -or $null -eq $j.Leak) { continue }       # (測定記録のない JVM は評価不可に含めている)
+            if ($j.Leak.Status -ceq 'Leak') { $lkLeak++ }
+            elseif ($j.Leak.Status -ceq 'Sign') { $lkSign++ }
+            elseif ($j.Leak.Status -ceq 'Insufficient' -or $j.Leak.Status -ceq 'NoData') { $lkNg++ }
+        }
+        $lkParts = New-Object System.Collections.Generic.List[string]
+        if ($lkLeak -gt 0) { $lkParts.Add(('増加傾向あり {0:N0} 個' -f $lkLeak)) }
+        if ($lkSign -gt 0) { $lkParts.Add(('緩やかな増加の兆候があるが判定に必要な情報が不足 {0:N0} 個' -f $lkSign)) }
+        if ($lkNg -gt 0) { $lkParts.Add(('判定に必要な情報が不足して判定不可 {0:N0} 個' -f $lkNg)) }
+        if ($lkSign -gt 0 -or $lkNg -gt 0) {
+            $gcText += (' メモリリーク (GC 後ヒープの増加傾向) の判定は、{0}です (判定には、最後の JVM の起動以降に 10 分の区間 8 区間以上・2 時間以上の GC ログが必要。理由と必要なログは「{1}」シートを参照)。' -f ($lkParts.ToArray() -join '、'), $GcSheetFindings)
+        }
+        elseif ($lkLeak -gt 0) {
+            $gcText += (' メモリリーク (GC 後ヒープの増加傾向) の判定は、{0}です (「{1}」シートを参照)。' -f ($lkParts.ToArray() -join '、'), $GcSheetFindings)
+        }
     }
     $overview.Add(@('GC', $gcText, ($gcCrit -gt 0 -or $gcWarn -gt 0)))
 
@@ -15354,7 +15788,7 @@ function Write-LogWorkbook {
     if ($script:optGc) {
         $sheetGuide += , @($GcSheetAnalysis, 'GC ログ: JVM (ECS タスク) ごとの総合評価と、GC の回数・停止時間 (平均・P95・P99・最大)・GC スループット・ヒープ使用量・割り当て速度などの統計値・JVM の設定')
         $sheetGuide += , @($GcSheetFindings, 'GC ログ: JVM ごとの状況の説明 (所見)。重要度・状況・考えられる原因・推奨対応')
-        $sheetGuide += , @($GcSheetInsight, 'GC ログ: JVM ごと・観点ごと (停止時間の分布と目標・種別・G1 のフェーズ・Full GC・退避失敗・Humongous・並行マーキング・Mixed GC 後のヒープ・生存データ量・オーバーヘッド・割り当て・ヒープの構成・CPU・メタスペース・安全点・再起動・access_log との突合せ) の判定と、根拠の数値・しきい値・考察・確認と対応')
+        $sheetGuide += , @($GcSheetInsight, 'GC ログ: JVM ごと・観点ごと (停止時間の分布と目標・種別・G1 のフェーズ・Full GC・退避失敗・Humongous・並行マーキング・Mixed GC 後のヒープ・生存データ量・メモリリーク (GC 後ヒープの増加傾向)・オーバーヘッド・割り当て・ヒープの構成・CPU・メタスペース・安全点・再起動・access_log との突合せ) の判定と、根拠の数値・しきい値・考察・確認と対応')
         $sheetGuide += , @($GcSheetChart, ('GC ログ: JVM をプルダウンで選んで表示する時系列グラフと各グラフの読み取り・評価 (ヒープ使用量・領域別使用量・停止時間・GC 回数・GC スループット・割り当て速度/昇格速度・メタスペース・CPU 時間・停止時間の分布 (P50/P90/P99)・安全点。{0})' -f $gcUnitPhrase).Replace('。)', ')'))
         $sheetGuide += , @($GcSheetSeries, ('GC ログ: JVM ごと・{0}の集計表 (GCグラフの元データ)' -f $gcUnitPhrase).Replace('・の', 'の'))
         $sheetGuide += , @($GcSheetPause, 'GC ログ: JVM ごと・種別ごとの停止時間の統計 (回数・合計・平均・P50 / P90 / P99・最大・目標超過・分布) と並行サイクルの時間')
@@ -15758,6 +16192,12 @@ function Write-LogWorkbook {
             $sMax = $S_DEC1; if (-not [double]::IsNaN($st.MaxP) -and $st.MaxP -ge 1000) { $sMax = $S_DEC1_ALERT }
             $sLive = $S_DEC1; if (-not [double]::IsNaN($liveRatio) -and $liveRatio -ge 70) { $sLive = $S_DEC1_ALERT }
             $sFail = $S_INT; if ($fail -gt 0) { $sFail = $S_INT_ALERT_B }
+            # メモリリークの判定 (Get-GcLeakAssessment。判定できない場合もその旨を書く)
+            $leakShort = ''; $sLeak = $S_WRAP
+            if ($null -ne $j.Leak) {
+                $leakShort = [string]$j.Leak.Short
+                if ($j.Leak.Status -ceq 'Leak' -or $j.Leak.Status -ceq 'Sign') { $sLeak = $S_ALERT_B }
+            }
             $rows.Add(@(
                     (Get-GcAssessText $j), $j.Container, $j.Service, $j.Task, $j.Gc, $j.Version, $j.Cpus,
                     (Get-GcCellValue $j.HeapMax), $heapNote, (& $fmtTime $j.First), (& $fmtTime $j.Last), (Get-GcCellValue $hours), $lifeText,
@@ -15770,7 +16210,8 @@ function Write-LogWorkbook {
                     (Get-GcCellValue $st.LiveMax), (Get-GcCellValue $liveRatio), (Get-GcCellValue $trend), (Get-GcCellValue $st.MetaMax),
                     $fail, ('{0} / {1} / {2}' -f $sevCnt[3], $sevCnt[2], $sevCnt[1]), ($top -join "`n"),
                     ($j.Files.ToArray() -join "`n"), $j.ConfigText,
-                    (Get-GcAssessStyle $j), $sFull, $sTp, $sMax, $sLive, $sFail
+                    (Get-GcAssessStyle $j), $sFull, $sTp, $sMax, $sLive, $sFail,
+                    $leakShort, $sLeak
                 ))
         }
         $cols = @(
@@ -15812,6 +16253,7 @@ function Write-LogWorkbook {
             @{ H = ('生存データ量' + "`n" + 'の推定 (MB)'); W = 11; S = $S_DEC1; I = 34 },
             @{ H = ('最大ヒープ' + "`n" + 'に対する割合 (%)'); W = 12; S = $S_DEC1; I = 35; SI = 47 },
             @{ H = ('増加傾向' + "`n" + '(MB/時)'); W = 10; S = $S_DEC1; I = 36 },
+            @{ H = ('メモリリーク' + "`n" + 'の判定'); W = 16; S = $S_WRAP; I = 49; SI = 50 },
             @{ H = ('メタスペース' + "`n" + '最大 (MB)'); W = 11; S = $S_DEC1; I = 37 },
             @{ H = ('退避失敗・' + "`n" + '昇格失敗等'); W = 10; S = $S_INT; I = 38; SI = 48 },
             @{ H = ('所見 (重大 /' + "`n" + '警告 / 注意)'); W = 12; S = $S_CENTER; I = 39 },
@@ -16206,7 +16648,7 @@ function Write-LogWorkbook {
         $cols = $gcSeriesCols
         $note = ('{0} ／ {1}に集計 ({2:N0} 行) ／ JVM ごとに時刻順 (各 JVM のログの期間)' -f $gcScopeNote, $gcUnitPhrase, $gcSeriesRows.Count)
         if ($gcSeriesRows.Count -eq 0) { $note = ('{0} ／ 時刻の分かる GC のイベントがないため、時系列の集計はありません' -f $gcScopeNote) }
-        $note2 = ('※ {0}シートのグラフがこの表を行の位置で参照しています。行の並べ替え・削除はしないでください (絞り込みは可能)。GC 後の領域別の使用量・メタスペース・ヒープ容量は、区間内に GC がない場合は直前の GC の値です' -f $GcSheetChart)
+        $note2 = ('※ {0}シートのグラフがこの表を行の位置で参照しています。行の並べ替え・削除はしないでください (絞り込みは可能)。GC 後の領域別の使用量・メタスペース・ヒープ容量は、区間内に GC がない場合は直前の GC の値です。GC スループットは、区間と JVM のログの期間の重なりが区間の半分 (最大 5 分) 以上の区間だけ求めます (ログの最初・最後の短い重なりでは 1 回の停止で値が大きく下がるため)' -f $GcSheetChart)
         Write-TableSheet -Zip $xlsx -Name $GcSheetSeries -Title ('GC 時系列 ({0})' -f $gcUnitPhrase).Replace(' ()', '') -Note $note -NoteIsAlert $false -Columns $cols -Rows $gcSeriesRows -Note2 $note2
 
         # --- GC停止分析: JVM ごと・種別ごとの停止時間の統計 (P50 / P90 / P99・目標超過・分布) ---
@@ -16448,7 +16890,8 @@ function Write-LogWorkbook {
             @('指標', 'GC スループット', 'ログの期間 (または区間) のうち、GC で停止していない時間の割合 (%) です。100% - 停止時間の合計 ÷ 経過時間。', '全体で 95% 未満で「警告」、90% 未満で「重大」。10 分間の値が 90% 未満で「注意」、80% 未満で「警告」。'),
             @('指標', 'GC 前 / GC 後のヒープ', 'GC の直前・直後のヒープ全体の使用量 (MB) です。GC 後の値は、GC で回収できなかったデータ (生存オブジェクト) の量の目安です。', ''),
             @('指標', '生存データ量の推定', ('最後に JVM が起動してからの、{0} 分ごとの GC 後ヒープの最小値のうち最大の値です。その時点でアプリケーションが保持しているデータ量の目安です。' -f $GcBaselineMinutes), '最大ヒープの 70% 以上で「警告」、85% 以上で「重大」 (空きが少なく、GC の頻発・Full GC・OutOfMemoryError につながる)。'),
-            @('指標', '増加傾向', ('最後に JVM が起動してからの {0} 分ごとの GC 後ヒープの最小値の回帰直線の傾き (MB/時) と決定係数 (R²) です。生存データが時間とともに増え続けている場合は、メモリリークの可能性があります。' -f $GcBaselineMinutes), '2 時間以上・8 点以上で算出。R² が 0.6 以上で増加量が最大ヒープの 5% (最低 20 MB) 以上の場合に「警告」、24 時間以内に最大ヒープの 90% に達するペースの場合は「重大」。'),
+            @('指標', '増加傾向', ('最後に JVM が起動してからの {0} 分ごとの GC 後ヒープの最小値の回帰直線の傾き (MB/時) と決定係数 (R²) です。生存データが時間とともに増え続けている場合は、メモリリークの可能性があります。GC分析の「増加傾向」には、判定に使える (8 区間以上・2 時間以上) 回帰直線で R² が 0.6 以上の場合だけ傾きを表示します。' -f $GcBaselineMinutes), '2 時間以上・8 点以上で算出。R² が 0.6 以上で増加量が最大ヒープの 5% (最低 20 MB) 以上の場合に「警告」、24 時間以内に最大ヒープの 90% に達するペースの場合は「重大」。'),
+            @('指標', 'メモリリークの判定', '増加傾向による判定の結果です (GC分析・GC所見・GCグラフ・GC考察で同じ結果)。「警告 / 重大 (増加傾向あり)」「注意 (増加の兆候あり・情報不足で判定不可)」「判定不可 (情報不足)」「判定不可 (記録なし)」「増加傾向なし」のいずれかです。判定できない場合も、GC所見に「メモリリークの判定 (判定不可)」として理由と必要なログを書きます (総合評価が良好でも、メモリリークがないとは言えません)。', ('判定に必要な情報: 最後の JVM の起動以降に {0} 分の区間 8 区間以上・2 時間以上。足りない場合でも、4 区間以上の暫定の回帰直線で傾きが正・R² 0.6 以上・増加量 5 MB (しきい値の 10%) 以上、かつこのペースで 24 時間以内の記録で増加量がしきい値に達するときは「注意」(増加の兆候。判定に必要な情報が不足)。判定できる期間でも増加量がしきい値未満で、同じ条件を満たす場合も「注意」(判定に必要な期間が不足)。Old 領域を回収する GC (Full GC・Mixed GC・並行サイクル) がない期間の増加は、回収前の不要なオブジェクトの可能性もある旨を添えます。' -f $GcBaselineMinutes)),
             @('指標', 'ヒープ容量 / 最大ヒープ', 'ヒープ容量は JVM が OS から確保しているヒープの大きさ (コミット済み)、最大ヒープは -Xmx などで設定した上限です。ヒープ容量は最大ヒープまで自動で拡張します。', '最大ヒープは GC ログの Heap Max Capacity・CommandLine flags (-XX:MaxHeapSize) から取得。確認できない場合は、確保済みのヒープ容量の最大値で代用 (推定)。'),
             @('指標', '割り当て速度', '連続する停止で、前回の GC 後から今回の GC 前までのヒープ使用量の増分を実測間隔の秒数で割った推定値 (MB/秒) です。再起動・欠測・同時刻の対は使いません。', '平均 1,000 MB/秒以上で「注意」。並行回収がある場合は、実際の割り当て量より小さくなることがあります。'),
             @('指標', '昇格速度', 'Young GC で Old 領域へ昇格した量の推定値を、昇格量と割り当て量が両方分かる間隔の秒数で割った値 (MB/秒) です。', '同じ間隔の割り当て量に占める昇格量が 20% 以上 (昇格量 100 MB 以上・割り当て速度 1 MB/秒以上) で「注意」。'),
