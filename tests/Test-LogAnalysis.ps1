@@ -2694,6 +2694,40 @@ continuation NEEDLE
     Assert-Equal '1,2' ((@($s1Gc | Where-Object { $_ }) ) -join ',') 'S1: GC一覧の同時刻の GC は記録順'
     Invoke-BothModes $s1Zip 'S1 C#/PS 一致 (同時刻・時刻不明の行の並び順)' @{ Section = 'all' }
 
+    # S2: 1 行マージ後の MW_エラー一覧は、同時刻のまとまりを先頭の行番号順 (並べ替え用の番号) に並べる。
+    # まとまりは登録 (確定) の順が先頭の行番号順と異なることがある: t1 のまとまり (1 行目) は開いたまま、t2 の 1 つ目のまとまり (3 行目) は
+    # 同じスレッドの次の例外 (5 行目) で確定するため、登録順は B (3 行目) → A (1 行目) → C (5 行目) になる。
+    # S1 は登録順と番号順が同じため、C# の番号順の並べ替え (Rows.TimeSorted の tieIndex) を検証できない。この入力で、C# 経路と PowerShell 経路の両方で確認する
+    $s2Zip = Join-Path $caseDir 's2-merge-ties.zip'
+    New-LogZip $s2Zip ([ordered]@{
+        'front/logs/api/mid/task1/server.log' = (@(
+            '2026-12-03 10:00:00,000 ERROR [stderr] (t1) java.lang.IllegalStateException: A-start',
+            '2026-12-03 10:00:00,000 ERROR [stderr] (t1)     at a.A.m(A.java:1)',
+            '2026-12-03 10:00:00,000 ERROR [stderr] (t2) java.lang.IllegalArgumentException: B-start',
+            '2026-12-03 10:00:00,000 ERROR [stderr] (t2)     at b.B.m(B.java:2)',
+            '2026-12-03 10:00:00,000 ERROR [stderr] (t2) java.lang.NullPointerException: C-start',
+            '2026-12-03 10:00:00,000 ERROR [stderr] (t2)     at c.C.m(C.java:3)'
+        ) -join "`n") + "`n"
+    })
+    $s2HadFastEnv = Test-Path Env:\LOGANALYSIS_DISABLE_FAST
+    $s2PrevFastEnv = if ($s2HadFastEnv) { $env:LOGANALYSIS_DISABLE_FAST } else { $null }
+    try {
+        foreach ($s2Mode in 'cs', 'ps') {
+            if ($s2Mode -eq 'ps') { $env:LOGANALYSIS_DISABLE_FAST = '1' } else { Remove-Item Env:\LOGANALYSIS_DISABLE_FAST -ErrorAction SilentlyContinue }
+            $s2Out = Join-Path $caseDir ('s2-merge-ties-' + $s2Mode + '.xlsx')
+            $s2Log = (& $analyzer -ZipPath $s2Zip -OutputPath $s2Out -Section core -Verbose 4>&1 6>&1 | Out-String)
+            if ($s2Mode -eq 'ps') { Assert-Equal $true $s2Log.Contains('FastPath: disabled (') 'S2 (PS): PowerShell 経路で解析' }
+            else { Assert-Equal $true $s2Log.Contains('FastPath: enabled (') 'S2 (C#): 高速化の処理 (C#) で解析' }
+            $s2Rows = @((Get-TableRows (Read-Report $s2Out)['MW_エラー一覧(マージ後)']) | ForEach-Object { $_ })
+            Assert-Equal '1,3,5' ((@($s2Rows | ForEach-Object { $_['行番号(開始)'] })) -join ',') ('S2 ({0}): MW_エラー一覧(マージ後) の同時刻のまとまりは先頭の行番号順' -f $s2Mode)
+            Assert-Equal 'A-start,B-start,C-start' ((@($s2Rows | ForEach-Object { ([string]$_['エラーの内容 (先頭行)']) -replace '^.*: ', '' })) -join ',') ('S2 ({0}): MW_エラー一覧(マージ後) の同時刻のまとまりの並び (A → B → C)' -f $s2Mode)
+        }
+    }
+    finally {
+        if ($s2HadFastEnv) { $env:LOGANALYSIS_DISABLE_FAST = $s2PrevFastEnv }
+        else { Remove-Item Env:\LOGANALYSIS_DISABLE_FAST -ErrorAction SilentlyContinue }
+    }
+
     # G1: 画面の GC の詳細分析の設定 (停止時間の目標・GC停止上位の件数・判定ルールファイル) と、判定ルールファイルの読み取り (LogArchive.ps1 の Read-GcRuleFile)
     $g1Dir = Join-Path $caseDir 'g1'
     [void][IO.Directory]::CreateDirectory($g1Dir)

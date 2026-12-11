@@ -562,7 +562,7 @@ GC考察シートは、観点ごとに根拠の数値と判定のしきい値を
 
 | 項目名 | 既定値 | 内容 |
 |---|---|---|
-| `PauseTargetMs` | 200 | 停止時間の目標 (ms)。0 より大きい値 (0 はエラー。自動にする場合は項目を削除)。`-GcPauseTargetMs` が優先 |
+| `PauseTargetMs` | 200 | 停止時間の目標 (ms)。0 より大きい値 (0 はエラー。自動にする場合は項目を削除)。判定ルールファイルの `PauseTargetMs` が 0 以下の場合のエラーは、`-GcPauseTargetMs` や画面の停止時間の目標に正の値を指定していても優先され、実行しません。値としては `-GcPauseTargetMs` が優先 |
 | `TargetExceedNotePct` / `TargetExceedWarnPct` | 5 / 10 | 目標超過の停止の割合 (%): 注意 / 警告 |
 | `P99WarnMs` | 500 | P99 がこの値以上: 警告 (P99 が目標超過: 注意) |
 | `TypeMixedRatio` | 2 | Mixed GC の平均停止が Young GC の平均のこの倍数以上: 注意 |
