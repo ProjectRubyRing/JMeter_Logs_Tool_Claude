@@ -342,6 +342,10 @@ continuation NEEDLE
     $lock = [IO.File]::Open($lockPath, 'CreateNew', 'Write', 'None')
     try { Assert-Fails { & $analyzer @params } '作業フォルダーを確保できません' }
     finally { $lock.Dispose(); [IO.File]::Delete($lockPath) }
+    # 異常終了 (PC の再起動・電源断など) で残った、どのプロセスも開いていないロックファイルは引き継いで実行できる
+    [IO.File]::WriteAllText($lockPath, '')
+    [void](& $analyzer @params)
+    Assert-Equal $false ([IO.File]::Exists($lockPath)) '残ったロックファイルを引き継いで実行し、終了時に削除'
     $reportHash = (Get-FileHash -LiteralPath $report).Hash
     $lockedReport = [IO.File]::Open($report, 'Open', 'Read', 'Read')
     $params.KeepWork = $false
@@ -1398,13 +1402,20 @@ continuation NEEDLE
     $httpNoMw = Get-OverviewText (Read-Report $report)['サマリー'] 'HTTP 応答'
     Assert-Equal $true $httpNoMw.StartsWith('出力対象にミドルウェアの access_log (mid/<ECSタスクID>/access_log*) がないため') "access_log がない場合の HTTP 応答 (実際: $httpNoMw)"
 
+    # 末尾が区切り文字の -OutputPath は、まだないフォルダーでもフォルダーの指定とみなす (".xlsx" という名前のファイルにしない)
+    $slashDir = Join-Path $caseDir 'new-out'
+    $slashReport = @(& $analyzer -ZipPath $emptyCatZip -OutputPath ($slashDir + [IO.Path]::DirectorySeparatorChar) -Section core -PassThru) | Select-Object -Last 1
+    Assert-Equal $slashDir $slashReport.DirectoryName '末尾が区切り文字の -OutputPath は出力先フォルダー'
+    Assert-Equal $true ($slashReport.Name -like 'LogReport_api_front_*.xlsx') '末尾が区切り文字の -OutputPath は自動のファイル名'
+
     # 7) 異常系: 不正な -Section 値・空指定・0 カテゴリになる組み合わせはエラー
     Assert-Fails { & $analyzer -ZipPath $secZip -OutputPath $report -Section unknown } '-Section には'
     Assert-Fails { & $analyzer -ZipPath $secZip -OutputPath $report -Section '' } '-Section には'
     Assert-Fails { & $analyzer -ZipPath $secZip -OutputPath $report -Section gc -GcLog:$false } '出力するカテゴリが 1 つも選択されていません'
 
-    # 8) GUI のカテゴリ選択・説明表示・XML 形式連動・Get-RunRequest の動作検証
-    Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+    # 8) GUI のカテゴリ選択・説明表示・XML 形式連動・Get-RunRequest の動作検証 (Windows Forms がある Windows のみ)
+    $canTestGui = ($PSVersionTable.PSEdition -eq 'Desktop') -or $IsWindows
+    if ($canTestGui) { Add-Type -AssemblyName System.Windows.Forms, System.Drawing }
     $guiSrc = [IO.File]::ReadAllText((Join-Path $toolRoot 'Invoke-LogAnalysisGui.ps1'), [Text.Encoding]::UTF8)
     $guiBootIdx = $guiSrc.IndexOf('#region ---------- 起動 ----------')
     $guiDefs = [regex]::Replace($guiSrc.Substring(0, $guiBootIdx), '(?s)^.*?Add-Type -AssemblyName System\.IO\.Compression\.FileSystem', '')
@@ -1472,7 +1483,8 @@ continuation NEEDLE
             }
         }
     }
-    & $guiTestScript $guiDefs $toolRoot $secZip $caseDir
+    if ($canTestGui) { & $guiTestScript $guiDefs $toolRoot $secZip $caseDir }
+    else { Write-Host 'GUI の検証は Windows 以外のため省略しました (Windows Forms がありません)。' }
 
     # ------------------------------------------------------------------
     # 不具合の修正の確認
