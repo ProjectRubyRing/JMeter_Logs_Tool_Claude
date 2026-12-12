@@ -1675,6 +1675,36 @@ continuation NEEDLE
     # 正規表現にできない複数の検索語 (大文字・小文字を区別せず、大文字・小文字のある全角文字を含む): C# は一致しない行を先に除き、PowerShell は全行で Write-HitRecord を呼ぶ
     Invoke-BothModes $equivZip 'C# と PowerShell の一致 (全角英字を含む複数の検索語)' @{ SearchText = @('ＨＥＡＬＴＨＣＨＥＣＫ', 'ca_errorflg', 'ｖ６') }
 
+    # MW アクセスは 1 時間でまとめた件数を、開始時刻より前の分まで含めない。
+    # 14:10 と 14:20 は同じ 14 時台。開始 14:18 なら 14:20 と 14:25 だけが残る。
+    $mwCutZip = Join-Path $caseDir 'mw-minute-window.zip'
+    New-LogZip $mwCutZip @{
+        'front/logs/api/mid/taskmw/access_log.log' = @'
+10.1.1.1 - - [03/Dec/2026:14:10:00 +0900] "GET /a HTTP/1.1" 200 10
+10.1.1.1 - - [03/Dec/2026:14:17:40 +0900] "GET /a HTTP/1.1" 200 10
+10.1.1.1 - - [03/Dec/2026:14:18:40 +0900] "GET /a HTTP/1.1" 200 10
+10.1.1.1 - - [03/Dec/2026:14:20:00 +0900] "GET /a HTTP/1.1" 200 10
+10.1.1.2 - - [03/Dec/2026:14:10:30 +0900] "GET /health HTTP/1.1" 200 2 "-" "ELB-HealthChecker/2.0"
+10.1.1.2 - - [03/Dec/2026:14:25:00 +0900] "GET /health HTTP/1.1" 200 2 "-" "ELB-HealthChecker/2.0"
+'@
+    }
+    [void](& $analyzer -ZipPath $mwCutZip -OutputPath $report -Section core, mwaccess -AnalysisStart '2026-12-03 14:18')
+    $mwCut = Read-Report $report
+    $mwCutOut = ($mwCut['サマリー'].row | Where-Object { $_.FirstChild.InnerText -eq '対象期間外 (集計から除外)' }).c[1].InnerText
+    Assert-Equal 'MW アクセス (リクエスト) 3 件' $mwCutOut 'MWアクセス: 同じ時間帯でも開始時刻より前の分は除外 (30 秒以降もその分のまま)'
+    $mwCutRows = @((Get-SheetRows $mwCut['MWアクセス集計']).ToArray())
+    $mwCutNormal = @($mwCutRows | Where-Object { $_['A'] -eq '通常リクエスト' })[0]
+    $mwCutHealth = @($mwCutRows | Where-Object { $_['A'] -eq 'ヘルスチェック' })[0]
+    $mwCutTotal = @($mwCutRows | Where-Object { $_['A'] -eq '合計' })[0]
+    Assert-Equal '2' $mwCutNormal['B'] 'MWアクセス: 14:18:40 と 14:20 の通常リクエストを数える (14:17:40 は前の分)'
+    Assert-Equal '1' $mwCutHealth['B'] 'MWアクセス: 14:25 のヘルスチェックだけを数える'
+    Assert-Equal '3' $mwCutTotal['B'] 'MWアクセス: 時間帯をまたがない除外後の合計'
+    $mwCutFirst = [datetime]::FromOADate([double]$mwCutNormal['L']).ToString('yyyy/MM/dd HH:mm:ss')
+    Assert-Equal '2026/12/03 14:18:40' $mwCutFirst 'MWアクセス: 残した分の初回時刻は 14:18:40 (14:17:40 は含めない)'
+    $mwCutHealthFirst = [datetime]::FromOADate([double]$mwCutHealth['L']).ToString('yyyy/MM/dd HH:mm:ss')
+    Assert-Equal '2026/12/03 14:25:00' $mwCutHealthFirst 'MWアクセス: ヘルスチェックの初回時刻は 14:25'
+    Invoke-BothModes $mwCutZip 'C# と PowerShell の一致 (MW アクセスの分単位の対象期間)' @{ Section = @('core', 'mwaccess'); AnalysisStart = [datetime]'2026-12-03 14:18' }
+
     # ------------------------------------------------------------------
     # レビュー指摘の修正の確認
     # ------------------------------------------------------------------

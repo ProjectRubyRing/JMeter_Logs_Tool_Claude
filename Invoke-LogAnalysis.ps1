@@ -397,7 +397,7 @@ $MaxContLinesSql = 200       # 複数行 SQL の最大行数
 $MaxCellChars = 32000
 $MaxSheetRows = 1048576       # Excel ワークシートの行数 (タイトル・ヘッダーも含む)
 $FormatSampleLines = 300     # ログ形式の判定に使う先頭行数
-$CkptMagic = 'LGCK13'        # 再開用ファイルの形式識別子 (保存内容を変更した場合は値を変えること)
+$CkptMagic = 'LGCK14'        # 再開用ファイルの形式識別子 (保存内容を変更した場合は値を変えること)
 
 # SQL のパラメーター (?) の置換の状態 (0: ? なし / 1: 実値に置換済 / 2: 実値を特定できないため未置換) の表示名
 $SqlBindLabels = @('-', '置換済', '未置換')
@@ -3069,8 +3069,57 @@ function Write-TraceXmlRecord {
     $script:CkTraceXml++
 }
 
+function Update-MwAccessFileAgg {
+    # 1 行を (区分 × 1 時間 × 送信元IP × ステータス) に足す。同じ時間帯の分ごとの件数も残す。
+    # 対象期間はファイルを読み終えたあとで決まるため、時間帯の合計だけだと開始時刻より前の分を外せない。
+    # 配列: [0]件数 [1]初回 [2]最終 [3]ELB件数 [4]分数、以降 5 個ずつ [分番号, 件数, ELB件数, 初回, 最終]
+    param($Agg, [string]$Key, [string]$OtherKey, [int]$MaxKeys, [long]$Ticks, [int]$MinIdx, [long]$ElbAdd)
+    $arr = $null
+    if (-not $Agg.TryGetValue($Key, [ref]$arr)) {
+        if ($Agg.Count -ge $MaxKeys) {
+            $Key = $OtherKey
+            [void]$Agg.TryGetValue($Key, [ref]$arr)
+        }
+    }
+    if ($null -eq $arr) {
+        $arr = [long[]]::new(10)
+        $arr[0] = 1; $arr[1] = $Ticks; $arr[2] = $Ticks; $arr[3] = $ElbAdd; $arr[4] = 1
+        $arr[5] = $MinIdx; $arr[6] = 1; $arr[7] = $ElbAdd; $arr[8] = $Ticks; $arr[9] = $Ticks
+        $Agg.Add($Key, $arr)
+        return
+    }
+    $arr[0]++
+    if ($Ticks -lt $arr[1]) { $arr[1] = $Ticks }
+    if ($Ticks -gt $arr[2]) { $arr[2] = $Ticks }
+    $arr[3] += $ElbAdd
+    $nMin = [int]$arr[4]
+    for ($si = 0; $si -lt $nMin; $si++) {
+        $b = 5 + $si * 5
+        if ($arr[$b] -ne $MinIdx) { continue }
+        $arr[$b + 1]++
+        $arr[$b + 2] += $ElbAdd
+        if ($Ticks -lt $arr[$b + 3]) { $arr[$b + 3] = $Ticks }
+        if ($Ticks -gt $arr[$b + 4]) { $arr[$b + 4] = $Ticks }
+        return
+    }
+    $b = 5 + $nMin * 5
+    if ($arr.Length -lt ($b + 5)) {
+        $grown = [long[]]::new($b + 5)
+        [Array]::Copy($arr, $grown, $arr.Length)
+        $arr = $grown
+        $Agg[$Key] = $arr
+    }
+    $arr[$b] = $MinIdx
+    $arr[$b + 1] = 1
+    $arr[$b + 2] = $ElbAdd
+    $arr[$b + 3] = $Ticks
+    $arr[$b + 4] = $Ticks
+    $arr[4] = $nMin + 1
+}
+
 function Write-MwAccessRecord {
-    # MW アクセスログ (access_log): 1 ファイル分の (区分 × 時間帯 × 送信元IP × ステータス) 集約を記録する
+    # MW アクセスログ (access_log): 1 ファイル分の (区分 × 時間帯 × 送信元IP × ステータス) 集約を記録する。
+    # 時間帯の合計に加え、その時間帯の分ごとの件数を書く (対象期間の開始時刻より前の分を集計時に外すため)
     param($Agg)
     if ($null -eq $Agg -or $Agg.Count -eq 0) { return }
     $w = $script:Ckpt
@@ -3088,6 +3137,16 @@ function Write-MwAccessRecord {
         $w.Write([long]$v[1])
         $w.Write([long]$v[2])
         if ($cat -eq 1) { $w.Write([int]$v[3]) }
+        $nMin = [int]$v[4]
+        $w.Write([byte]$nMin)
+        for ($si = 0; $si -lt $nMin; $si++) {
+            $b = 5 + $si * 5
+            $w.Write([byte]$v[$b])
+            $w.Write([int]$v[$b + 1])
+            if ($cat -eq 1) { $w.Write([int]$v[$b + 2]) }
+            $w.Write([long]$v[$b + 3])
+            $w.Write([long]$v[$b + 4])
+        }
     }
 }
 
@@ -3402,9 +3461,35 @@ function Read-Checkpoint {
                     $mLast = $br.ReadInt64()
                     $mElb = 0
                     if ($mCat -eq 1) { $mElb = $br.ReadInt32() }
-                    # 1 時間の区間の開始が終了時刻より後、または区間の最後の時刻が対象期間の開始より前のものは期間外
-                    if ($wOn -and $mHour -gt 0 -and ($mHour -gt $wE -or ($mLast -gt 0 -and $mLast -lt $wS) -or ($mLast -le 0 -and $mHour -lt $wS))) { Add-WinOut $File 'MWACCESS' $mCnt; continue }
-                    Add-MwAccessAgg $File $mCat $mHour $mIp $mSt $mCnt $mFirst $mLast $mElb
+                    # 分ごとの件数。開始時刻は分単位なので、同じ 1 時間の中でも開始より前の分だけを外す
+                    $nMin = [int]$br.ReadByte()
+                    $kept = 0
+                    $keptElb = 0
+                    $keptFirst = [long]::MaxValue
+                    $keptLast = [long]0
+                    $excluded = 0
+                    for ($mi = 0; $mi -lt $nMin; $mi++) {
+                        $minIdx = [int]$br.ReadByte()
+                        $minCnt = $br.ReadInt32()
+                        $minElb = 0
+                        if ($mCat -eq 1) { $minElb = $br.ReadInt32() }
+                        $minFirst = $br.ReadInt64()
+                        $minLast = $br.ReadInt64()
+                        $minTicks = $mHour + ([long]$minIdx * $script:MinuteTicks)
+                        if ($wOn -and $minTicks -gt 0 -and ($minTicks -lt $wS -or $minTicks -gt $wE)) { $excluded += $minCnt; continue }
+                        $kept += $minCnt
+                        $keptElb += $minElb
+                        if ($minFirst -gt 0 -and $minFirst -lt $keptFirst) { $keptFirst = $minFirst }
+                        if ($minLast -gt $keptLast) { $keptLast = $minLast }
+                    }
+                    if ($nMin -le 0) {
+                        # 分の内訳がない記録は、時間帯全体を従来の境界で判定する
+                        if ($wOn -and $mHour -gt 0 -and ($mHour -gt $wE -or ($mLast -gt 0 -and $mLast -lt $wS) -or ($mLast -le 0 -and $mHour -lt $wS))) { $excluded = $mCnt; $kept = 0 }
+                        else { $kept = $mCnt; $keptElb = $mElb; $keptFirst = $mFirst; $keptLast = $mLast }
+                    }
+                    if ($excluded -gt 0) { Add-WinOut $File 'MWACCESS' $excluded }
+                    if ($kept -le 0) { continue }
+                    Add-MwAccessAgg $File $mCat $mHour $mIp $mSt $kept $keptFirst $keptLast $keptElb
                 }
             }
             elseif ($tag -eq 9) {
@@ -9502,6 +9587,8 @@ function Get-TaskBuckets {
             $v = $p.Value[$b]
             if ($v -le 0) { continue }
             $off = $p.Key - $first
+            # 開始より前の分は、負の剰余だと区間 0 に入る。表示開始より前は数えない
+            if ($off -lt 0) { continue }
             $idx = [int](($off - ($off % $Unit)) / $Unit)
             if ($idx -ge 0 -and $idx -lt $count) { $own[$idx] += $v }
         }
@@ -11984,6 +12071,58 @@ namespace LogAnalysisFast
             return tok.Length > 0 && tok != "-" && (tok.IndexOf('.') >= 0 || tok.IndexOf(':') >= 0);
         }
 
+        // 1 行を時間帯の集計へ足す。同じ 1 時間の分ごとの件数も残す (PowerShell の Update-MwAccessFileAgg と同じ並び)
+        private void AddMw(int cat, long ticks, string ip, string status, long elbAdd)
+        {
+            long hour = ticks - (ticks % HourTicks);
+            int minIdx = (int)((ticks - hour) / MinuteTicks);
+            string hourText = hour.ToString(Inv);
+            string key = cat.ToString(Inv) + "\n" + hourText + "\n" + ip + "\n" + status;
+            long[] arr;
+            if (!MwAgg.TryGetValue(key, out arr) && MwAgg.Count >= MaxMwKeys)
+            {
+                key = cat.ToString(Inv) + "\n" + hourText + "\n" + T.OtherIp + "\n" + status;
+                MwAgg.TryGetValue(key, out arr);
+            }
+            if (arr == null)
+            {
+                arr = new long[10];
+                arr[0] = 1; arr[1] = ticks; arr[2] = ticks; arr[3] = elbAdd; arr[4] = 1;
+                arr[5] = minIdx; arr[6] = 1; arr[7] = elbAdd; arr[8] = ticks; arr[9] = ticks;
+                MwAgg.Add(key, arr);
+                return;
+            }
+            arr[0]++;
+            if (ticks < arr[1]) { arr[1] = ticks; }
+            if (ticks > arr[2]) { arr[2] = ticks; }
+            arr[3] += elbAdd;
+            int nMin = (int)arr[4];
+            for (int si = 0; si < nMin; si++)
+            {
+                int b = 5 + si * 5;
+                if (arr[b] != minIdx) { continue; }
+                arr[b + 1]++;
+                arr[b + 2] += elbAdd;
+                if (ticks < arr[b + 3]) { arr[b + 3] = ticks; }
+                if (ticks > arr[b + 4]) { arr[b + 4] = ticks; }
+                return;
+            }
+            int nb = 5 + nMin * 5;
+            if (arr.Length < nb + 5)
+            {
+                long[] grown = new long[nb + 5];
+                Array.Copy(arr, grown, arr.Length);
+                arr = grown;
+                MwAgg[key] = arr;
+            }
+            arr[nb] = minIdx;
+            arr[nb + 1] = 1;
+            arr[nb + 2] = elbAdd;
+            arr[nb + 3] = ticks;
+            arr[nb + 4] = ticks;
+            arr[4] = nMin + 1;
+        }
+
         public void Process(string line)
         {
             int len = line.Length;
@@ -12122,31 +12261,7 @@ namespace LogAnalysisFast
                 MwReq++;
                 int cat;
                 if (isHealth) { cat = 1; } else if (isJmeter) { cat = 0; } else { cat = 2; }
-                long elbAdd = isElbHealth ? 1L : 0L;
-                long hour = ticks - (ticks % HourTicks);
-                string hourText = hour.ToString(Inv);
-                string key = cat.ToString(Inv) + "\n" + hourText + "\n" + ip + "\n" + status;
-                long[] arr;
-                if (MwAgg.TryGetValue(key, out arr))
-                {
-                    arr[0]++;
-                    if (ticks < arr[1]) { arr[1] = ticks; }
-                    if (ticks > arr[2]) { arr[2] = ticks; }
-                    arr[3] += elbAdd;
-                }
-                else if (MwAgg.Count >= MaxMwKeys)
-                {
-                    key = cat.ToString(Inv) + "\n" + hourText + "\n" + T.OtherIp + "\n" + status;
-                    if (MwAgg.TryGetValue(key, out arr))
-                    {
-                        arr[0]++;
-                        if (ticks < arr[1]) { arr[1] = ticks; }
-                        if (ticks > arr[2]) { arr[2] = ticks; }
-                        arr[3] += elbAdd;
-                    }
-                    else { MwAgg.Add(key, new long[] { 1, ticks, ticks, elbAdd }); }
-                }
-                else { MwAgg.Add(key, new long[] { 1, ticks, ticks, elbAdd }); }
+                AddMw(cat, ticks, ip, status, isElbHealth ? 1L : 0L);
             }
             if (IsTaskAccess && Sampled < IpSampleLines)
             {
@@ -14050,31 +14165,12 @@ try {
                                     else { $mwCat = 2 }
                                     $elbAdd = if ($isElbHealth) { 1L } else { 0L }
                                     $mwHour = $lastTicks - ($lastTicks % $HourTicks)
+                                    # [int] への変換は四捨五入する。余りを引いてから割ると、30 秒以降が次の分にならない
+                                    $mwDelta = $lastTicks - $mwHour
+                                    $mwMinIdx = [int](($mwDelta - ($mwDelta % $MinuteTicks)) / $MinuteTicks)
                                     $mwKey = ([string]$mwCat) + "`n" + $mwHour + "`n" + $mwIp + "`n" + $mwStatus
-                                    $mwArr = $null
-                                    if ($mwAgg.TryGetValue($mwKey, [ref]$mwArr)) {
-                                        $mwArr[0]++
-                                        if ($lastTicks -lt $mwArr[1]) { $mwArr[1] = $lastTicks }
-                                        if ($lastTicks -gt $mwArr[2]) { $mwArr[2] = $lastTicks }
-                                        $mwArr[3] += $elbAdd
-                                    }
-                                    else {
-                                        if ($mwAgg.Count -ge $MaxMwAccessFileKeys) {
-                                            $mwKey = ([string]$mwCat) + "`n" + $mwHour + "`n" + $MwOtherIpText + "`n" + $mwStatus
-                                            if ($mwAgg.TryGetValue($mwKey, [ref]$mwArr)) {
-                                                $mwArr[0]++
-                                                if ($lastTicks -lt $mwArr[1]) { $mwArr[1] = $lastTicks }
-                                                if ($lastTicks -gt $mwArr[2]) { $mwArr[2] = $lastTicks }
-                                                $mwArr[3] += $elbAdd
-                                            }
-                                            else {
-                                                $mwAgg.Add($mwKey, [long[]]@(1L, $lastTicks, $lastTicks, $elbAdd))
-                                            }
-                                        }
-                                        else {
-                                            $mwAgg.Add($mwKey, [long[]]@(1L, $lastTicks, $lastTicks, $elbAdd))
-                                        }
-                                    }
+                                    $mwOther = ([string]$mwCat) + "`n" + $mwHour + "`n" + $MwOtherIpText + "`n" + $mwStatus
+                                    Update-MwAccessFileAgg $mwAgg $mwKey $mwOther $MaxMwAccessFileKeys $lastTicks $mwMinIdx $elbAdd
                                 }
                                 if ($isTaskAccess -and $tpSampled -lt $TaskIpSampleLines) {
                                     # 行に出現する IP アドレス (書式に %A (ローカル IP) を含む場合は、タスクの IP アドレスがすべての行に出現する)
