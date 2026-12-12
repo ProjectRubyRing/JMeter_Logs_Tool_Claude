@@ -784,9 +784,12 @@ $ReGcYoungName = New-Object regex('^(?:PSYoungGen|ParNew|DefNew|ASParNew)\b', $r
 $ReGcOldName  = New-Object regex('^(?:ParOldGen|PSOldGen|Tenured|CMS|ASCMS)$', $roC)
 $ReGcMetaName = New-Object regex('^(?:Metaspace|PSPermGen|Perm|CMS Perm)$', $roC)
 #   JVM の設定 (CommandLine flags / Heap address の行) から取り出す値
-$gcFlagSize = '(?<v>\d+)(?<u>[bBkKmMgGtT]?)(?=\s|$)'
+# HotSpot は 2g / 2gb / 2GB を受け付ける。単位なしと b だけはバイト。
+$gcFlagSize = '(?<v>\d+)(?:(?<u>[kKmMgGtT])[bB]?|(?<u>[bB]))?(?=\s|$)'
 $ReGcFlagMax  = New-Object regex(('-XX:MaxHeapSize=' + $gcFlagSize), $roC)
 $ReGcFlagInit = New-Object regex(('-XX:InitialHeapSize=' + $gcFlagSize), $roC)
+$ReGcFlagXmx  = New-Object regex(('-Xmx' + $gcFlagSize), $roC)
+$ReGcFlagXms  = New-Object regex(('-Xms' + $gcFlagSize), $roC)
 $ReGcFlagGc   = New-Object regex('-XX:\+(?<g>UseG1GC|UseParallelGC|UseParallelOldGC|UseConcMarkSweepGC|UseSerialGC|UseZGC|UseShenandoahGC)\b', $roC)
 $ReGcFlagRegion = New-Object regex(('-XX:G1HeapRegionSize=' + $gcFlagSize), $roC)
 $ReGcFlagMeta = New-Object regex('-XX:MaxMetaspaceSize=(?<v>\d+)', $roC)
@@ -3657,13 +3660,23 @@ function Get-GcSizeMb {
 }
 
 function Get-GcFlagSizeMb {
-    # CommandLine flags の単位なしの整数はバイト。単位付きの値はログの容量と同じ倍率で換算する。
+    # CommandLine flags の単位なしの整数と b だけはバイト。k/m/g/t とその後ろの b (2gb など) はログの容量と同じ倍率で換算する。
     param([string]$Flags, [regex]$Pattern)
+    if ([string]::IsNullOrEmpty($Flags) -or $null -eq $Pattern) { return [double]::NaN }
     $m = $Pattern.Match($Flags)
     if (-not $m.Success) { return [double]::NaN }
     $unit = $m.Groups['u'].Value.ToUpperInvariant()
     if ($unit.Length -eq 0) { $unit = 'B' }
     return ([double]::Parse($m.Groups['v'].Value, $script:Inv) * $script:GcUnitMb[$unit])
+}
+
+function Set-GcRegionFromFlags {
+    # 同じファイルの CommandLine flags に -XX:G1HeapRegionSize があるとき、リージョン数を MB に換算する大きさにする。
+    # Heap Region Size の行が先に出ていれば、そちらを優先する (実行時の値)。
+    param([string]$Flags)
+    if ($script:GcRegionMb -gt 0) { return }
+    $rs = Get-GcFlagSizeMb $Flags $script:ReGcFlagRegion
+    if (-not [double]::IsNaN($rs) -and $rs -gt 0) { $script:GcRegionMb = $rs }
 }
 
 function Convert-GcRegions {
@@ -4239,6 +4252,12 @@ function Read-GcUnifiedInfo {
         Write-GcRecord $e
         return
     }
+    $x = $script:ReGcLegFlags.Match($Msg)
+    if ($x.Success) {
+        Write-GcInfoRecord $Ticks 'CommandLine flags' $x.Groups['v'].Value
+        Set-GcRegionFromFlags $x.Groups['v'].Value
+        return
+    }
     $x = $script:ReGcInfo.Match($Msg)
     if ($x.Success) {
         $k = $x.Groups['k'].Value
@@ -4432,7 +4451,11 @@ function Read-GcLegacyLine {
     $x = $script:ReGcLegMem.Match($t)
     if ($x.Success) { Write-GcInfoRecord $script:GcLastTicks 'Memory (OS)' $x.Groups['v'].Value; return }
     $x = $script:ReGcLegFlags.Match($t)
-    if ($x.Success) { Write-GcInfoRecord $script:GcLastTicks 'CommandLine flags' $x.Groups['v'].Value; return }
+    if ($x.Success) {
+        Write-GcInfoRecord $script:GcLastTicks 'CommandLine flags' $x.Groups['v'].Value
+        Set-GcRegionFromFlags $x.Groups['v'].Value
+        return
+    }
     if ($t -ceq 'Heap' -and ($script:GcLastTicks -gt 0 -or $script:GcLastUptime -ge 0)) {
         $e = New-GcRecord $script:GcLastTicks $script:GcLastUptime $LineNo -1
         $e.Cat = $script:GcCatExit
@@ -4849,6 +4872,7 @@ function Resolve-GcJvmInfo {
     }
     if ([double]::IsNaN($max) -and $flags.Length -gt 0) {
         $max = Get-GcFlagSizeMb $flags $script:ReGcFlagMax
+        if ([double]::IsNaN($max)) { $max = Get-GcFlagSizeMb $flags $script:ReGcFlagXmx }
     }
     $Jvm.HeapMax = $max
     $Jvm.HeapMaxEstimated = $false
@@ -4867,7 +4891,7 @@ function Resolve-GcJvmInfo {
     elseif ($info.Contains('Heap region size')) { $region = [string]$info['Heap region size'] }
     elseif ($flags.Length -gt 0) {
         $regionMb = Get-GcFlagSizeMb $flags $script:ReGcFlagRegion
-        if (-not [double]::IsNaN($regionMb)) { $region = ('{0}M' -f $regionMb) }
+        if (-not [double]::IsNaN($regionMb)) { $region = ($regionMb.ToString('0.###', $script:Inv) + 'M') }
     }
     $Jvm.Region = $region
     # 設定の一覧 (GC分析シートに表示する)
@@ -5343,6 +5367,7 @@ function Complete-GcDeep {
     elseif ($info.Contains('Initial Capacity')) { $D.HeapInit = Get-GcSizeMb ([string]$info['Initial Capacity']) }
     elseif ($flags.Length -gt 0) {
         $D.HeapInit = Get-GcFlagSizeMb $flags $script:ReGcFlagInit
+        if ([double]::IsNaN($D.HeapInit)) { $D.HeapInit = Get-GcFlagSizeMb $flags $script:ReGcFlagXms }
     }
     if ($info.Contains('Heap Min Capacity')) { $D.HeapMin = Get-GcSizeMb ([string]$info['Heap Min Capacity']) }
     $D.Workers = 0
@@ -12490,6 +12515,7 @@ namespace LogAnalysisFast
 
         public Regex ReDeco, RePauseSum, ReKind, ReParen, ReSubKind, ReConcPauseKind, ReRegion, ReGen, ReMeta, ReCpu, RePhase, ReWorkers;
         public Regex ReConc, ReConcStart, ReConcPhase, ReFullPhase, ReZgc, ReUsing, ReInfo, ReSafepoint, ReStopped, ReSize, ReYoungName;
+        public Regex ReLegFlags, ReFlagRegion;
         public string TypeJvmStart = "", TypeJvmStop = "", RawHeapExit = "", RegionNoteFormat = "{0}", TruncSuffix = "";
         public string GenInfoKey = "";    // ヒープの世代の名前から推定した GC 方式を記録する JVM の設定の項目名 (スクリプトの $GcGenInfoKey)
 
@@ -12529,6 +12555,7 @@ namespace LogAnalysisFast
             p.ReRegion = ReRegion; p.ReGen = ReGen; p.ReMeta = ReMeta; p.ReCpu = ReCpu; p.RePhase = RePhase; p.ReWorkers = ReWorkers;
             p.ReConc = ReConc; p.ReConcStart = ReConcStart; p.ReConcPhase = ReConcPhase; p.ReFullPhase = ReFullPhase; p.ReZgc = ReZgc; p.ReUsing = ReUsing;
             p.ReInfo = ReInfo; p.ReSafepoint = ReSafepoint; p.ReStopped = ReStopped; p.ReSize = ReSize; p.ReYoungName = ReYoungName;
+            p.ReLegFlags = ReLegFlags; p.ReFlagRegion = ReFlagRegion;
             p.TypeJvmStart = TypeJvmStart; p.TypeJvmStop = TypeJvmStop; p.RawHeapExit = RawHeapExit; p.RegionNoteFormat = RegionNoteFormat; p.TruncSuffix = TruncSuffix;
             p.GenInfoKey = GenInfoKey;
             return p;
@@ -12580,6 +12607,17 @@ namespace LogAnalysisFast
             Match m = ReSize.Match(text);
             if (!m.Success) return double.NaN;
             return P(m.Groups["v"].Value) * UnitMb(m.Groups["u"].Value);
+        }
+
+        // Get-GcFlagSizeMb と同じ。単位なしと b だけはバイト。k/m/g/t と、その後ろの b (2gb など) はログの容量と同じ倍率。
+        private static double FlagSizeMb(string flags, Regex pattern)
+        {
+            if (string.IsNullOrEmpty(flags) || pattern == null) return double.NaN;
+            Match m = pattern.Match(flags);
+            if (!m.Success) return double.NaN;
+            string unit = m.Groups["u"].Value.ToUpperInvariant();
+            if (unit.Length == 0) unit = "B";
+            return P(m.Groups["v"].Value) * UnitMb(unit);
         }
 
         private Rec NewRec(long ticks, double up, int line, int id)
@@ -12764,6 +12802,21 @@ namespace LogAnalysisFast
                 e.Cat = CatStart; e.Type = TypeJvmStart; e.Raw = msg;
                 WriteRecord(e);
                 return;
+            }
+            if (ReLegFlags != null)
+            {
+                x = ReLegFlags.Match(msg);
+                if (x.Success)
+                {
+                    string flags = x.Groups["v"].Value;
+                    WriteInfo(ticks, "CommandLine flags", flags);
+                    if (regionMb <= 0)
+                    {
+                        double rsFlag = FlagSizeMb(flags, ReFlagRegion);
+                        if (!double.IsNaN(rsFlag) && rsFlag > 0) regionMb = rsFlag;
+                    }
+                    return;
+                }
             }
             x = ReInfo.Match(msg);
             if (x.Success)
@@ -13338,6 +13391,7 @@ function Initialize-FastPath {
         $gcp.ReConc = $script:ReGcConc; $gcp.ReConcStart = $script:ReGcConcStart; $gcp.ReConcPhase = $script:ReGcConcPhase; $gcp.ReFullPhase = $script:ReGcFullPhase
         $gcp.ReZgc = $script:ReGcZgc; $gcp.ReUsing = $script:ReGcUsing; $gcp.ReInfo = $script:ReGcInfo; $gcp.ReSafepoint = $script:ReGcSafepoint
         $gcp.ReStopped = $script:ReGcStopped; $gcp.ReSize = $script:ReGcSize; $gcp.ReYoungName = $script:ReGcYoungName
+        $gcp.ReLegFlags = $script:ReGcLegFlags; $gcp.ReFlagRegion = $script:ReGcFlagRegion
         $gcp.TypeJvmStart = 'JVM 起動'
         $gcp.TypeJvmStop = 'JVM 停止'
         $gcp.RawHeapExit = 'Heap (JVM の終了時のヒープの状態)'

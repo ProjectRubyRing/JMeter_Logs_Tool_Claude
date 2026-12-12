@@ -2973,6 +2973,15 @@ CommandLine flags: -XX:+UseParallelGC -XX:MaxHeapSize=2g -XX:InitialHeapSize=512
 2026-12-03T03:00:00.000+0900: 1.000: [GC (Allocation Failure) 102400K->51200K(524288K), 0.0100000 secs]
 2026-12-03T03:00:02.000+0900: 3.000: [GC (Allocation Failure) 102400K->51200K(1048576K), 0.0100000 secs]
 '@
+        # 単位の b 付き (-Xmx3gb / -Xms512mb / G1HeapRegionSize=4mb) と、同じファイルのリージョン数。
+        # 使用後ヒープ 40 MB ÷ 使用リージョン 16 = 2.5 MB なので、推定は 2 MB になる。フラグの 4 MB を使うと Old 後は 12*4=48 MB、昇格は 8 MB。
+        'front/logs/api/mid/flag/gc.log' = @'
+[2026-12-03T05:00:00.000+0900][info][gc,init] CommandLine flags: -XX:+UseG1GC -Xmx3gb -Xms512mb -XX:G1HeapRegionSize=4mb
+[2026-12-03T05:00:01.000+0900][info][gc] GC(1) Eden regions: 20->0
+[2026-12-03T05:00:01.000+0900][info][gc] GC(1) Survivor regions: 0->4
+[2026-12-03T05:00:01.000+0900][info][gc] GC(1) Old regions: 10->12
+[2026-12-03T05:00:01.000+0900][info][gc] GC(1) Pause Young (Normal) (G1 Evacuation Pause) 80M->40M(512M) 10.000ms
+'@
         'front/logs/api/mid/rewind/gc.log' = @'
 [2026-12-03T04:00:01.000+0900][15.000s][info][gc] GC(0) Pause Young (Normal) 200M->100M(512M) 5ms
 [2026-12-03T04:00:10.000+0900][10.000s][info][gc] GC(1) Pause Young (Normal) 300M->80M(512M) 5ms
@@ -3004,6 +3013,13 @@ CommandLine flags: -XX:+UseParallelGC -XX:MaxHeapSize=2g -XX:InitialHeapSize=512
     Assert-Equal '重大 (増加傾向あり)' $numAn['day']['メモリリークの判定'] '最大ヒープの 90% にちょうど 24 時間で到達'
     Assert-Equal '2048' $numAn['units']['最大ヒープ(MB)'] 'MaxHeapSize の小文字 g を MB へ換算'
     Assert-Equal $true $numIns['units/ヒープの構成とサイジング']['根拠 (GC ログの数値)'].Contains('初期 512 MB') 'InitialHeapSize の単位 M'
+    Assert-Equal '3072' $numAn['flag']['最大ヒープ(MB)'] '-Xmx3gb をバイトではなく 3 GiB として最大ヒープにする'
+    Assert-Equal $true $numIns['flag/ヒープの構成とサイジング']['根拠 (GC ログの数値)'].Contains('初期 512 MB') '-Xms512mb を初期ヒープ 512 MB にする'
+    $numFlagGc = @((Get-TableRows $numRep['GC一覧']) | Where-Object { $_['ECS タスクID'] -eq 'flag' -and $_['種別'] -eq 'Pause Young (Normal)' })
+    Assert-Equal 1 $numFlagGc.Count 'フラグのリージョンサイズを使う GC が 1 件'
+    Assert-Equal 48 ([double]$numFlagGc[0]['OldGC 後 (MB)']) 'G1HeapRegionSize=4mb で Old 12 リージョンは 48 MB (使用量からの推定 2 MB ではない)'
+    Assert-Equal 8 ([double]$numFlagGc[0]['昇格量(MB)']) '昇格量は Old の増加 2 リージョン × 4 MB'
+    Assert-Equal $true ([string]$numFlagGc[0]['備考']).Contains('リージョンサイズ 4') '備考のリージョンサイズはフラグの 4 MB'
     Assert-Equal '良好' $numIns['units/ヒープの構成とサイジング']['判定'] 'ヒープ変化 1 回はしきい値 1.2 回未満'
     Assert-Equal '警告' $numIns['pct/停止時間の分布と目標']['判定'] '目標超過 29/100 は 29% 以上'
     $numCpuRow = $numIns['cpu/GC の CPU 時間と並列度']
