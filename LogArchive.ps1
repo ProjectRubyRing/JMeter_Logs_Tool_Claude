@@ -367,10 +367,16 @@ function Measure-ListRows {
             if ($isGz) { $totalSize += [double]$s.ReadBytes } else { $totalSize += [double]$s.Size }
             continue
         }
-        $totalSize += [double]$s.Size
-        $allExact = $false
-        if ($isGz) { $hasGzEst = $true }
         $rb = [long]$s.ReadBytes
+        $size = [double]$s.Size
+        if ($isGz) {
+            # 高圧縮のログでは仮定倍率によるサイズが、既に展開したサンプルより小さいことがある。
+            $hasGzEst = $true
+            $size = [Math]::Max($size, [double]$rb)
+            if ($null -ne $s.PSObject.Properties['StreamBytes']) { $size = [Math]::Max($size, [double]$s.StreamBytes) }
+        }
+        $totalSize += $size
+        $allExact = $false
         if ($rb -gt 0) {
             $partialBytes += $rb
             $partialRows += [long]$s.Rows
@@ -379,7 +385,7 @@ function Measure-ListRows {
         else {
             $unreadFiles++
         }
-        $restSize += [double]$s.Size
+        $restSize += $size
     }
     $density = 0.0
     $flagDensity = 0.0
@@ -430,7 +436,7 @@ function Format-ListRowBasis {
     }
     if ($Stats.HasDensity) {
         $gzNote = ''
-        if ($Stats.HasGzEstimate) { $gzNote = ('。.gz の未読・途中ファイルは圧縮後サイズ × {0:0.#} 倍を展開後サイズと仮定' -f $ListGzRatio) }
+        if ($Stats.HasGzEstimate) { $gzNote = ('。.gz の未読・途中ファイルは圧縮後サイズ × {0:0.#} 倍を展開後サイズと仮定 (展開済みのバイト数を下限とする)' -f $ListGzRatio) }
         return [pscustomobject]@{
             Label  = '推定候補行数'
             Detail = ('読めた範囲の展開後バイト密度 × ファイルサイズから推定{0} ({1})' -f $gzNote, $scopeCaveat)
@@ -779,10 +785,13 @@ function Read-GcRuleFile {
     $res.Path = $full
     if ([IO.Directory]::Exists($full)) { $res.Error = ('ファイルではなくフォルダーが指定されています: {0}' -f $Path); return $res }
     if (-not [IO.File]::Exists($full)) { $res.Error = ('ファイルが見つかりません: {0}' -f $Path); return $res }
-    try { $json = [IO.File]::ReadAllText($full, [Text.Encoding]::UTF8) | ConvertFrom-Json }
+    try {
+        $jsonText = [IO.File]::ReadAllText($full, [Text.Encoding]::UTF8)
+        $json = $jsonText | ConvertFrom-Json
+    }
     catch { $res.Error = ('JSON を読み取れません ({0}): {1}' -f $Path, $_.Exception.Message); return $res }
-    # (PowerShell では [string] や数値も -is [pscustomobject] が真になるため、型の名前で判定する)
-    if ($null -eq $json -or $json.GetType().FullName -ne 'System.Management.Automation.PSCustomObject') { $res.Error = ('{{ "項目名": 数値, ... }} の形式の JSON で指定してください: {0}' -f $Path); return $res }
+    # ConvertFrom-Json は 1 要素の配列を展開するため、元の JSON の先頭も確認する。
+    if ($jsonText.TrimStart().StartsWith('[') -or $null -eq $json -or $json.GetType().FullName -ne 'System.Management.Automation.PSCustomObject') { $res.Error = ('{{ "項目名": 数値, ... }} の形式の JSON で指定してください: {0}' -f $Path); return $res }
     $unknown = New-Object System.Collections.Generic.List[string]
     foreach ($prop in $json.PSObject.Properties) {
         if (-not $res.Rules.Contains($prop.Name)) { $unknown.Add([string]$prop.Name); continue }

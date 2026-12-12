@@ -2205,6 +2205,9 @@ continuation NEEDLE
     Assert-Equal '根拠不足 (未読あり)' (Format-ListRowBasis $i2NoData).Label 'R4: 根拠不足ラベル'
     $i2GzEof = Measure-ListRows @([pscustomobject]@{ Size = 800.0; ReadBytes = 123; Rows = 3; Eof = $true; IsGz = $true })
     Assert-Equal ([long]123) $i2GzEof.Bytes 'I2: gzip 全読時は仮定倍率ではなく実際の展開後サイズ'
+    # 圧縮率が高く、既に展開したバイト数が .gz の仮定サイズを上回る場合。
+    $i2GzPartial = Measure-ListRows @([pscustomobject]@{ Size = 80.0; ReadBytes = 800; StreamBytes = 805; Rows = 20; FlagRows = 9; Eof = $false; IsGz = $true })
+    Assert-Equal '805,20,9' (($i2GzPartial.Bytes, $i2GzPartial.Rows, $i2GzPartial.FlagRows) -join ',') 'gzip の途中読取で実際に読んだバイト数・候補行数・異常行数を下回らない'
     $p3Zip = Join-Path $caseDir 'p3-budget.zip'
     New-LogZip $p3Zip ([ordered]@{
         'front/logs/api/accesslog-1'    = ("2026-12-03 10:00:00.000,<a/>`n" + ('x' * 400) + "`n")
@@ -2930,6 +2933,94 @@ continuation NEEDLE
     [void](& $analyzer -ZipPath $lkWinZip -OutputPath $lkWinOut -Section gc -AnalysisStart '2026-12-02 21:00')
     Assert-Equal '増加傾向なし' (Get-TableRows (Read-Report $lkWinOut)['GC分析'])[0]['メモリリークの判定'] 'LK: 開始時刻を前にすると判定できる (3 時間・平坦は増加傾向なし)'
 
+    # 数値境界: 同じログから GC時系列・GC考察・ECS突合せの値を照合する。
+    $numZip = Join-Path $caseDir 'numeric.zip'
+    $numOut = Join-Path $caseDir 'numeric.xlsx'
+    $numRules = Join-Path $caseDir 'numeric.json'
+    [IO.File]::WriteAllText($numRules, '{"TargetExceedWarnPct":29,"PauseTargetMs":0.5,"MixedLiveMinPoints":1,"HeapResizeNoteCount":1.2}', [Text.Encoding]::UTF8)
+    $numAccess = foreach ($minute in 0, 0, 0, 0, 6, 7, 30, 30, 30, 31, 31) {
+        '10.0.0.1 - - [03/Dec/2026:00:{0:00}:10 +0900] "GET /x HTTP/1.1" {1} 10' -f $minute, $(if ($minute -eq 6) { 503 } else { 200 })
+    }
+    $numCpu = for ($i = 0; $i -lt 7; $i++) {
+        # Real は秒単位に丸められる。49 ms は対象外、100 ms の 90% ちょうどは CPU 待ちに含めない。
+        $prefix = '[2026-12-03T01:00:{0:00}.000+0900][info][gc] GC({0}) ' -f $i
+        $prefix + 'Using 1 workers of 2 for evacuation'
+        $prefix + 'Pause Young (Normal) (G1 Evacuation Pause) ' + $(if ($i -lt 3) { '49ms' } elseif ($i -lt 6) { '100ms' } else { '50ms' })
+        $prefix + $(if ($i -ge 3 -and $i -lt 6) { 'User=0.09s Sys=0.00s Real=0.10s' } else { 'User=0.02s Sys=0.00s Real=0.05s' })
+    }
+    $numPct = for ($i = 0; $i -lt 100; $i++) {
+        '[2026-12-03T02:{0:00}:{1:00}.000+0900][info][gc] GC({2}) Pause Young (Normal) {3}ms' -f [Math]::Floor($i / 60), ($i % 60), $i, $(if ($i -lt 29) { '0.501' } else { '0.500' })
+    }
+    # 1000 MB の 90% まで残り 720 MB、傾き 30 MB/時でちょうど 24 時間。
+    $numTrend = 0..12 | ForEach-Object { 120 + 5 * $_ }
+    New-LogZip $numZip ([ordered]@{
+        'front/logs/api/mid/edge/access_log.log' = $numAccess -join "`n"
+        'front/logs/swap/mid/old/access_log.log' = '10.0.0.1 - - [03/Dec/2026:03:01:00 +0900] "GET /x HTTP/1.1" 200 10'
+        'front/logs/swap/mid/new/access_log.log' = '10.0.0.1 - - [03/Dec/2026:03:05:00 +0900] "GET /x HTTP/1.1" 200 10'
+        'front/logs/api/mid/edge/gc.log' = @'
+[2026-12-03T00:00:01.000+0900][info][gc] GC(0) Pause Young (Normal) 200M->100M(512M) 10ms
+[2026-12-03T00:06:10.000+0900][info][gc] GC(1) Pause Young (Normal) 150M->90M(256M) 30ms
+[2026-12-03T00:14:01.000+0900][info][gc] GC(2) Pause Young (Normal) 150M->80M(256M) 20ms
+[2026-12-03T00:14:30.000+0900][info][gc] Using G1
+[2026-12-03T00:28:30.000+0900][info][gc] GC(0) Pause Young (Normal) 80M->40M(128M) 5ms
+'@
+        'front/logs/api/mid/cpu/gc.log' = $numCpu -join "`n"
+        'front/logs/api/mid/pct/gc.log' = $numPct -join "`n"
+        'front/logs/api/mid/two/gc.log' = (& $lkLog $lkT0.AddSeconds(7) 10 $numTrend) -join "`n"
+        'front/logs/api/mid/day/gc.log' = ((& $lkLog $lkT0 10 $numTrend) -join "`n").Replace('1024M', '1000M')
+        'front/logs/api/mid/units/gc.log' = @'
+CommandLine flags: -XX:+UseParallelGC -XX:MaxHeapSize=2g -XX:InitialHeapSize=512M
+2026-12-03T03:00:00.000+0900: 1.000: [GC (Allocation Failure) 102400K->51200K(524288K), 0.0100000 secs]
+2026-12-03T03:00:02.000+0900: 3.000: [GC (Allocation Failure) 102400K->51200K(1048576K), 0.0100000 secs]
+'@
+        'front/logs/api/mid/rewind/gc.log' = @'
+[2026-12-03T04:00:01.000+0900][15.000s][info][gc] GC(0) Pause Young (Normal) 200M->100M(512M) 5ms
+[2026-12-03T04:00:10.000+0900][10.000s][info][gc] GC(1) Pause Young (Normal) 300M->80M(512M) 5ms
+[2026-12-03T04:00:11.000+0900][info][gc] Using G1
+[2026-12-03T04:00:12.000+0900][1.000s][info][gc] GC(2) Pause Young (Normal) 150M->80M(512M) 5ms
+'@
+        'front/logs/api/mid/zero/gc.log' = @'
+[2026-12-03T04:00:00.000+0900][info][gc] Using G1
+[2026-12-03T04:00:01.000+0900][info][gc,phases] GC(0) Evacuate Collection Set: 0.0ms
+[2026-12-03T04:00:01.000+0900][info][gc] GC(0) Pause Young (Normal) 0.000ms
+[2026-12-03T04:00:02.000+0900][info][gc] GC(1) Pause Young (Mixed) 50M->20M(128M) 5.000ms
+[2026-12-03T04:00:03.000+0900][info][gc] GC(2) Pause Young (Normal) 0.000ms
+'@
+    })
+    $numParams = @{ Section = @('gc', 'task'); GcBucketMinutes = 7; TaskBucketMinutes = 7; GcRuleFile = $numRules }
+    [void](& $analyzer -ZipPath $numZip -OutputPath $numOut @numParams)
+    $numRep = Read-Report $numOut
+    $numAn = @{}; $numIns = @{}
+    foreach ($r in (Get-TableRows $numRep['GC分析'])) { $numAn[$r['ECS タスクID']] = $r }
+    foreach ($r in (Get-TableRows $numRep['GC考察'])) { $numIns[$r['ECS タスクID'] + '/' + $r['観点']] = $r }
+    $numSeries = @((Get-TableRows $numRep['GC時系列']) | Where-Object { $_['ECS タスクID'] -eq 'edge' })
+    $numPeaks = @((Get-SheetRows $numRep['ECS突合せ']).ToArray() | Where-Object { $_['D'] -eq 'api' -and $_['E'] -like 'access_log*' -and $_['B'] -match '^[1-3]$' })
+    Assert-Equal '00:00,00:07,00:14,00:21,00:28' (($numSeries | ForEach-Object { [datetime]::FromOADate([double]$_['開始時刻(7 分ごと)']).ToString('HH:mm') }) -join ',') 'GC時系列の 7 分区間は対象開始日の 0 時起点'
+    Assert-Equal '2,30,5,1' (($numSeries[0]['GC 回数(停止)'], $numSeries[0]['停止時間P99 (ms)'], $numSeries[0]['access_logリクエスト数'], $numSeries[0]['access_log5xx']) -join ',') 'GC・パーセンタイル・5xx は同じ区間で集計'
+    Assert-Equal '256' $numSeries[1]['ヒープ容量(MB)'] 'GC のない区間には縮小後の最終容量を引き継ぐ'
+    Assert-Equal '' ([string]$numSeries[3]['ヒープ容量(MB)']) '同一区間内で再起動した JVM の以前の容量は引き継がない'
+    Assert-Equal '4,2' (($numPeaks | ForEach-Object { $_['F'] }) -join ',') 'ピークの 30 分後は除き、31 分後は残す'
+    Assert-Equal $true ([Math]::Abs([double]$numAn['two']['増加傾向(MB/時)'] - 30) -lt 1e-9) '最初と最後の区間の時刻差がちょうど 2 時間なら回帰を採用'
+    Assert-Equal '重大 (増加傾向あり)' $numAn['day']['メモリリークの判定'] '最大ヒープの 90% にちょうど 24 時間で到達'
+    Assert-Equal '2048' $numAn['units']['最大ヒープ(MB)'] 'MaxHeapSize の小文字 g を MB へ換算'
+    Assert-Equal $true $numIns['units/ヒープの構成とサイジング']['根拠 (GC ログの数値)'].Contains('初期 512 MB') 'InitialHeapSize の単位 M'
+    Assert-Equal '良好' $numIns['units/ヒープの構成とサイジング']['判定'] 'ヒープ変化 1 回はしきい値 1.2 回未満'
+    Assert-Equal '警告' $numIns['pct/停止時間の分布と目標']['判定'] '目標超過 29/100 は 29% 以上'
+    $numCpuRow = $numIns['cpu/GC の CPU 時間と並列度']
+    Assert-Equal '良好' $numCpuRow['判定'] '50 ms 未満や CPU 時間が Real の 90% ちょうどの停止で誤警告しない'
+    Assert-Equal $true $numCpuRow['根拠 (GC ログの数値)'].Contains('50 ms 以上の停止 4 回 (CPU 待ちの疑い 1 回)') '停止時間の境界と CPU 待ちの判定'
+    Assert-Equal $true $numCpuRow['根拠 (GC ログの数値)'].Contains('平均 77.5% (記録あり 4/4 回)') '実ワーカー数で割った並列度の母集団'
+    Assert-Equal $true $numIns['zero/種別ごとの停止時間']['考察'].Contains('倍率を算出できません') '平均 0 ms を分母にした架空の倍率を表示しない'
+    Assert-Equal '評価不可' $numIns['zero/G1 のフェーズの内訳 (Young / Mixed GC)']['判定'] '停止時間の合計 0 ms でフェーズの割合は評価不可'
+    Assert-Equal $true $numIns['pct/停止時間の分布と目標']['考察'].Contains('P99 は 0.501 ms で、目標 0.5 ms を超えています') '停止時間と目標の差を丸めで隠さない'
+    Assert-Equal $true $numIns['pct/停止時間の分布と目標']['根拠 (GC ログの数値)'].Contains('目標 0.5 ms 超過 29 回') '小数のしきい値を整数に丸めず表示する'
+    Assert-Equal '評価不可' $numIns['zero/Mixed GC 後のヒープの推移 (リークの指標)']['判定'] '最小点数の設定にかかわらず回帰不能なデータは評価不可'
+    Assert-Equal '' ([string]$numAn['rewind']['割り当て速度平均 (MB/秒)']) '稼働時間が 5 秒巻き戻った場合は再起動をまたいで割り当て速度を求めない'
+    Assert-Equal $true $numAn['rewind']['JVM の起動・再起動・停止'].Contains('再起動 2 回') '起動行に稼働時間がなくても次の GC を再度の巻き戻りにしない'
+    $numSwap = @((Get-SheetRows $numRep['タスク負荷分散']).ToArray() | Where-Object { $_['D'] -eq 'swap' -and $_['E'] -like 'access_log*' })[0]
+    Assert-Equal $true ($numSwap['B'] -like '判定不可*') '入れ替わりで同時に負荷を分けていないタスクは均等と判定しない'
+    Invoke-BothModes $numZip '数値境界の C# と PowerShell の一致' $numParams
+
     # T09: 均等配分との比がちょうど 0.90 のタスクは「0.90 以下」でやや偏り (2 - 1.10 = 0.8999999999999999 の浮動小数点の誤差で外さない)
     $t09 = [ordered]@{}
     foreach ($t09Spec in @(@('taskA', 105), @('taskB', 105), @('taskC', 90))) {
@@ -3029,6 +3120,8 @@ continuation NEEDLE
     Assert-Equal $true (Read-GcRuleFile $g1Bad).Error.StartsWith('JSON を読み取れません') 'G1: JSON の形式の誤りはエラー'
     [IO.File]::WriteAllText($g1Bad, '[1]', [Text.Encoding]::UTF8)
     Assert-Equal $true (Read-GcRuleFile $g1Bad).Error.Contains('形式の JSON で指定してください') 'G1: 配列はエラー'
+    [IO.File]::WriteAllText($g1Bad, '[{"PauseTargetMs":50}]', [Text.Encoding]::UTF8)
+    Assert-Equal $true (Read-GcRuleFile $g1Bad).Error.Contains('形式の JSON で指定してください') 'G1: オブジェクト 1 件だけの配列もエラー'
     Assert-Equal $true (Read-GcRuleFile (Join-Path $g1Dir 'none.json')).Error.StartsWith('ファイルが見つかりません') 'G1: ないファイルはエラー'
     Assert-Equal $true (Read-GcRuleFile $g1Dir).Error.StartsWith('ファイルではなくフォルダーが指定されています') 'G1: フォルダーはエラー'
     $g1Unk = Join-Path $g1Dir 'unknown.json'
