@@ -394,10 +394,11 @@ $GraphUnitMinutes = @(60, 30, 10)    # グラフ (時間帯別の推移) で切�
 $MaxGraphBuckets = 5000      # グラフ 1 つあたりの最大区間数 (超える集計単位は選択肢から除外する)
 $MaxContLinesEvent = 20      # エラー/警告 1 件あたり保持する継続行(スタックトレース)数
 $MaxContLinesSql = 200       # 複数行 SQL の最大行数
-$MaxCellChars = 32000
+$MaxCellChars = 32000        # トレース行・XML の生テキストなどを切り詰めるときの目安
+$ExcelMaxCellChars = 32767   # Excel のセルに入れられる最大文字数。警告メッセージはここまで全文を出す
 $MaxSheetRows = 1048576       # Excel ワークシートの行数 (タイトル・ヘッダーも含む)
 $FormatSampleLines = 300     # ログ形式の判定に使う先頭行数
-$CkptMagic = 'LGCK14'        # 再開用ファイルの形式識別子 (保存内容を変更した場合は値を変えること)
+$CkptMagic = 'LGCK15'        # 再開用ファイルの形式識別子 (保存内容を変更した場合は値を変えること)
 
 # SQL のパラメーター (?) の置換の状態 (0: ? なし / 1: 実値に置換済 / 2: 実値を特定できないため未置換) の表示名
 $SqlBindLabels = @('-', '置換済', '未置換')
@@ -1208,6 +1209,17 @@ function Get-Truncated {
     return $Text.Substring(0, $Max) + ' …(省略)'
 }
 
+function Get-ExcelCellText {
+    # 警告メッセージを、Excel のセルに入る範囲で省略せずに返す。
+    # 32,767 文字を超える分だけ、セルに収まるように切り詰めて「…(省略)」を付ける。
+    param([string]$Text)
+    if ([string]::IsNullOrEmpty($Text)) { return '' }
+    if ($Text.Length -le $script:ExcelMaxCellChars) { return $Text }
+    $keep = $script:ExcelMaxCellChars - $script:TruncSuffix.Length
+    if ($keep -lt 1) { return $Text.Substring(0, $script:ExcelMaxCellChars) }
+    return $Text.Substring(0, $keep) + $script:TruncSuffix
+}
+
 function ConvertFrom-JsonEscaped {
     # JSON の文字列エスケープ (\" \\ \/ \b \f \n \r \t \uXXXX) を安全に復元する (不正なエスケープでも例外を出さない)
     param([string]$Text)
@@ -1784,9 +1796,11 @@ function Get-EventGroup {
         else {
             $cat = $script:DefaultCause[0]; $cause = $script:DefaultCause[1]; $action = $script:DefaultCause[2]
         }
+        # 警告の代表メッセージは全文 (Excel のセル上限まで)。エラーは従来どおり 600 文字で切る
+        $shownMessage = if ($Class -eq 'WARN') { Get-ExcelCellText $Message } else { Get-Truncated $Message 600 }
         $grp = [pscustomobject]@{
             Kind = $File.Kind; Class = $Class; Container = $File.Container; Service = $File.Service
-            Level = $Level; Logger = $Logger; Message = (Get-Truncated $Message 600)
+            Level = $Level; Logger = $Logger; Message = $shownMessage
             Exception = $exClass; Root = $root
             Category = $cat; Cause = $cause; Action = $action
             Count = 0; First = $Time; Last = $Time
@@ -1859,7 +1873,8 @@ function Add-LogEvent {
     $list = $script:Details[$kc]
     if ($list.Count -lt $script:MaxDetailRows) {
         $msgCell = $Message
-        if ($msgCell.Length -gt 1000) { $msgCell = $msgCell.Substring(0, 1000) + ' …(省略)' }
+        if ($Class -eq 'WARN') { $msgCell = Get-ExcelCellText $Message }
+        elseif ($msgCell.Length -gt 1000) { $msgCell = $msgCell.Substring(0, 1000) + ' …(省略)' }
         $detailCell = $ContText
         if ($null -eq $Merge) {
             if ($detailCell.Length -gt 2500) { $detailCell = $detailCell.Substring(0, 2500) + ' …(省略)' }
@@ -2670,7 +2685,13 @@ function Read-CheckpointHeader {
 function Write-EventRecord {
     # EndLine: エントリの最終行の行番号 / Thread: スレッド名 / Indent: メッセージの行頭の字下げ (いずれも MW エラーの 1 行マージに使う)
     param([datetime]$Time, [string]$Level, [string]$Class, [int]$LineNo, [string]$Logger, [string]$Message, [string]$ContText, [int]$EndLine, [string]$Thread, [string]$Indent)
-    if ($Message.Length -gt 8000) { $Message = $Message.Substring(0, 8000) + ' …(省略)' }
+    if ($Class -eq 'ERROR') {
+        if ($Message.Length -gt 8000) { $Message = $Message.Substring(0, 8000) + ' …(省略)' }
+    }
+    else {
+        # 警告の内容は、分析・一覧シートへ全文を渡す (Excel のセル上限まで)
+        $Message = Get-ExcelCellText $Message
+    }
     if ($ContText.Length -gt 16000) { $ContText = $ContText.Substring(0, 16000) + "`n" + '…(省略)' }
     if ($Thread.Length -gt 200) { $Thread = $Thread.Substring(0, 200) }
     $w = $script:Ckpt
@@ -8076,7 +8097,11 @@ $GrayStyleMap = @{
 
 function ConvertTo-XmlText {
     param([string]$Text)
-    if ($Text.Length -gt $script:MaxCellChars) { $Text = $Text.Substring(0, $script:MaxCellChars) + ' …(省略)' }
+    if ($Text.Length -gt $script:ExcelMaxCellChars) {
+        $keep = $script:ExcelMaxCellChars - $script:TruncSuffix.Length
+        if ($keep -lt 1) { $keep = $script:ExcelMaxCellChars }
+        $Text = $Text.Substring(0, $keep) + $script:TruncSuffix
+    }
     if ($Text.IndexOfAny($script:XmlInvalidChars) -ge 0) { $Text = $script:ReXmlInvalid.Replace($Text, '') }
     return $Text.Replace('&', '&amp;').Replace('<', '&lt;').Replace('>', '&gt;')
 }
@@ -8136,7 +8161,7 @@ function Write-XlsxRow {
 
     $sb = $script:RowSb
     $colNames = $script:ColNames
-    $maxChars = $script:MaxCellChars
+    $maxChars = $script:ExcelMaxCellChars
     $xmlSpec = $script:XmlSpecialChars
     $inv = $script:Inv
     [void]$sb.Clear()
@@ -8267,7 +8292,7 @@ function Write-TableSheet {
     $writer = $sheet.Writer
     $sb = $script:RowSb
     $colNames = $script:ColNames
-    $maxChars = $script:MaxCellChars
+    $maxChars = $script:ExcelMaxCellChars
     $xmlSpec = $script:XmlSpecialChars
     $xmlInv = $script:XmlInvalidChars
     $reXmlInv = $script:ReXmlInvalid
@@ -8313,7 +8338,11 @@ function Write-TableSheet {
             elseif ($v -is [string]) {
                 if ($v.Length -eq 0) { [void]$sb.Append('/>') }
                 else {
-                    if ($v.Length -gt $maxChars) { $v = $v.Substring(0, $maxChars) + ' …(省略)' }
+                    if ($v.Length -gt $maxChars) {
+                        $keep = $maxChars - $script:TruncSuffix.Length
+                        if ($keep -lt 1) { $keep = $maxChars }
+                        $v = $v.Substring(0, $keep) + $script:TruncSuffix
+                    }
                     if ($v.IndexOfAny($xmlSpec) -ge 0) {
                         if ($v.IndexOfAny($xmlInv) -ge 0) { $v = $reXmlInv.Replace($v, '') }
                         $v = $v.Replace('&', '&amp;').Replace('<', '&lt;').Replace('>', '&gt;')
@@ -11202,9 +11231,20 @@ namespace LogAnalysisFast
             return Ps.Unwrap(row[idx]);
         }
 
+        private static string FitCell(string text, int maxChars, string truncSuffix)
+        {
+            if (text.Length <= maxChars) { return text; }
+            int keep = maxChars;
+            if (truncSuffix != null && truncSuffix.Length > 0 && truncSuffix.Length < maxChars)
+            {
+                keep = maxChars - truncSuffix.Length;
+            }
+            return text.Substring(0, keep) + truncSuffix;
+        }
+
         public static string XmlText(string text, int maxChars, char[] xmlInv, Regex reXmlInv, string truncSuffix)
         {
-            if (text.Length > maxChars) { text = text.Substring(0, maxChars) + truncSuffix; }
+            text = FitCell(text, maxChars, truncSuffix);
             if (text.IndexOfAny(xmlInv) >= 0) { text = reXmlInv.Replace(text, ""); }
             return text.Replace("&", "&amp;").Replace("<", "&lt;").Replace(">", "&gt;");
         }
@@ -11289,7 +11329,7 @@ namespace LogAnalysisFast
             if (str != null)
             {
                 if (str.Length == 0) { sb.Append("/>"); return; }
-                if (str.Length > maxChars) { str = str.Substring(0, maxChars) + truncSuffix; }
+                str = FitCell(str, maxChars, truncSuffix);
                 if (str.IndexOfAny(xmlSpec) >= 0)
                 {
                     if (str.IndexOfAny(xmlInv) >= 0) { str = reXmlInv.Replace(str, ""); }

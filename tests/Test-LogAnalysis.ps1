@@ -3178,6 +3178,40 @@ CommandLine flags: -XX:+UseParallelGC -XX:MaxHeapSize=2g -XX:InitialHeapSize=512
     }
     else { Write-Host 'G1: 画面の確認は Windows でのみ実行 (Linux)' }
 
+    # 警告の内容 (メッセージ) は分析・一覧に全文を出す。8,000 文字を超えても「…(省略)」を付けない。エラーは従来どおり切り詰める。
+    $warnFull = 'MWWARN-START-' + ('W' * 9000) + '-MWWARN-END'
+    $apWarnFull = 'APWARN-START-' + ('A' * 1500) + '-APWARN-END'
+    $errFull = 'ERR-START-' + ('E' * 1500) + '-ERR-END'
+    $msgZip = Join-Path $caseDir 'warn-full.zip'
+    New-LogZip $msgZip @{
+        'front/logs/api/app.log' = "2026-12-03 10:00:00,000 WARN [app] (t) $apWarnFull`n"
+        'front/logs/api/mid/task/server.log' = "2026-12-03 10:00:00,000 WARN [org.jboss] (t) $warnFull`n2026-12-03 10:00:01,000 ERROR [org.jboss] (t) $errFull`n"
+    }
+    $msgPrevFast = $env:LOGANALYSIS_DISABLE_FAST
+    $msgHadFast = Test-Path Env:\LOGANALYSIS_DISABLE_FAST
+    try {
+        foreach ($msgMode in @('fast', 'ps')) {
+            if ($msgMode -eq 'ps') { $env:LOGANALYSIS_DISABLE_FAST = '1' }
+            else { Remove-Item Env:\LOGANALYSIS_DISABLE_FAST -ErrorAction SilentlyContinue }
+            $msgOut = Join-Path $caseDir "warn-full-$msgMode.xlsx"
+            $msgWork = Join-Path $caseDir "warn-full-$msgMode-work"
+            [void](& $analyzer -ZipPath $msgZip -OutputPath $msgOut -WorkPath $msgWork -Section core -WarningAction SilentlyContinue)
+            $msgSheets = Read-Report $msgOut
+            Assert-Equal $warnFull (Get-TableRow $msgSheets['MW_警告分析'])['警告の内容 (代表メッセージ)'] "警告全文 ($msgMode): MW_警告分析"
+            Assert-Equal $warnFull (Get-TableRow $msgSheets['MW_警告一覧'])['警告の内容 (メッセージ)'] "警告全文 ($msgMode): MW_警告一覧"
+            Assert-Equal $apWarnFull (Get-TableRow $msgSheets['AP_警告分析'])['警告の内容 (代表メッセージ)'] "警告全文 ($msgMode): AP_警告分析"
+            Assert-Equal $apWarnFull (Get-TableRow $msgSheets['AP_警告一覧'])['警告の内容 (メッセージ)'] "警告全文 ($msgMode): AP_警告一覧"
+            $msgErrAn = (Get-TableRow $msgSheets['MW_エラー分析(マージ後)'])['エラーの内容 (代表メッセージ: スタックトレースの先頭行)']
+            $msgErrList = (Get-TableRow $msgSheets['MW_エラー一覧(マージ後)'])['エラーの内容 (先頭行)']
+            Assert-Equal $true ($msgErrAn.EndsWith('…(省略)') -and -not $msgErrAn.Contains('-ERR-END')) "エラーは分析で切り詰める ($msgMode)"
+            Assert-Equal $true ($msgErrList.EndsWith('…(省略)') -and -not $msgErrList.Contains('-ERR-END')) "エラーは一覧で切り詰める ($msgMode)"
+        }
+    }
+    finally {
+        if ($msgHadFast) { $env:LOGANALYSIS_DISABLE_FAST = $msgPrevFast }
+        else { Remove-Item Env:\LOGANALYSIS_DISABLE_FAST -ErrorAction SilentlyContinue }
+    }
+
     # 配置スクリプトの構文・PowerShell 5.1 互換性・文字コード (UTF-8 BOM / bat の ASCII+CRLF) を検証する
     $ps7AstTypes = @('TernaryExpressionAst', 'PipelineChainAst')
     foreach ($rel in 'Invoke-LogAnalysis.ps1', 'Invoke-LogAnalysisGui.ps1', 'LogArchive.ps1', 'tests/Test-LogAnalysis.ps1') {
