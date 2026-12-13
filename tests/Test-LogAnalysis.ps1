@@ -2844,7 +2844,7 @@ continuation NEEDLE
 
     # GC3: timemillis と uptimemillis を両方出力する統合ログ (JVM はデコレーターを timemillis → uptimemillis の順に出力する) の時刻は timemillis から求める
     #      (以前は同じグループの最後の値 (uptimemillis) だけを読み、時刻を ZIP の更新日時から推定していた)
-    $gc3T0 = [DateTimeOffset]::new(2026, 12, 3, 10, 0, 1, [TimeSpan]::Zero).ToUnixTimeMilliseconds()
+    $gc3T0 = [DateTimeOffset]::new([datetime]::SpecifyKind([datetime]'2026-12-03T10:00:01', [DateTimeKind]::Local)).ToUnixTimeMilliseconds()   # timemillis はローカル時刻に変換される
     $gc3Zip = Join-Path $caseDir 'gc3.zip'
     New-LogZip $gc3Zip @{
         'front/logs/api/mid/tmum/gc.log' = ("[{0}ms][1000ms][info][gc] GC(1) Pause Young (Normal) (G1 Evacuation Pause) 50M->20M(200M) 5.000ms`n[{1}ms][61000ms][info][gc] GC(2) Pause Young (Normal) (G1 Evacuation Pause) 60M->22M(200M) 6.000ms`n" -f $gc3T0, ($gc3T0 + 60000))
@@ -3573,8 +3573,8 @@ CommandLine flags: -XX:+UseParallelGC -XX:MaxHeapSize=2g -XX:InitialHeapSize=512
     $nanoRows = @((Get-TableRows $parSheets['GC一覧']) | Where-Object { $_['ECS タスクID'] -eq 'nano' -and $_['GC ID'] -in @('0', '1') })
     $nanoT0 = [datetime]::FromOADate([double]$nanoRows[0]['発生時刻'])
     $nanoT1 = [datetime]::FromOADate([double]$nanoRows[1]['発生時刻'])
-    $expT0 = [datetime]::new(621355968000000000L + 17962920010000001L)
-    $expT1 = [datetime]::new(621355968000000000L + 17962920020000003L)
+    $expT0 = [datetime]::new(621355968000000000L + 17962920010000001L, [System.DateTimeKind]::Utc).ToLocalTime()   # timenanos はローカル時刻に変換される
+    $expT1 = [datetime]::new(621355968000000000L + 17962920020000003L, [System.DateTimeKind]::Utc).ToLocalTime()   # timenanos はローカル時刻に変換される
     Assert-Equal $true ([Math]::Abs($nanoT0.Ticks - $expT0.Ticks) -le 10) 'Audit: timenanos (1796292001000000100ns) の時刻精度維持'
     Assert-Equal $true ([Math]::Abs($nanoT1.Ticks - $expT1.Ticks) -le 10) 'Audit: timenanos (1796292002000000300ns) の時刻精度維持'
 
@@ -3626,6 +3626,94 @@ CommandLine flags: -XX:+UseParallelGC -XX:MaxHeapSize=2g -XX:InitialHeapSize=512
     $peakCheckRow = @($ecsRows | Where-Object { $_['G'] -like 'サービス全体のピーク時*' })[0]
     Assert-Equal '高' $peakCheckRow['B'] 'Audit: ピーク時の比ちょうど 1.3 (40 / (400/13)) で ECS突合せの優先度が「高」'
     Assert-Equal $true $atSheets['サマリー'].InnerText.Contains('時刻を認識できない行は 0 行') 'Audit: 期間外 access_log の未解析行をサマリーに混ぜない'
+
+
+    # ------------------------------------------------------------------
+    # F-01: 時刻のみのログ (JBoss EAP コンソール形式) が日付をまたぐ場合の日付
+    #   基準日がファイル名の日付 (開始側): 時刻が 12 時間以上戻ったら、その後の行を +1 日
+    #   基準日が zip エントリの更新日 (終了側): ファイル全体のまたぎ回数を数え、またぐ前の行を前の日に戻す
+    # RR-01: 統合 GC ログの timemillis / timenanos (UTC の経過時間) はローカル時刻に変換する (time デコレーターと同じ時刻になる)
+    # ------------------------------------------------------------------
+    function Get-TsErrList([string]$Out) {
+        $sh = Read-Report $Out
+        $list = New-Object System.Collections.Generic.List[string]
+        foreach ($row in (Get-TableRows $sh['AP_エラー一覧'])) {
+            $list.Add(('{0:yyyy/MM/dd HH:mm:ss} {1}' -f [datetime]::FromOADate([double]$row['発生時刻']), $row['エラーの内容 (メッセージ)']))
+        }
+        return ($list -join ' | ')
+    }
+    function Get-TsSummaryLine([string]$Text, [string]$Label) {
+        $m = [regex]::Match($Text, '(?m)^' + [regex]::Escape($Label) + '\s*:\s*(.*)$')
+        return $m.Groups[1].Value.Trim()
+    }
+    $tsLines = @(
+        '23:58:00,000 ERROR [c.Foo] (t1) before-midnight'
+        '23:59:30,000 ERROR [c.Foo] (t1) before-midnight2'
+        '00:00:10,000 ERROR [c.Foo] (t1) after-midnight'
+        '00:01:00,000 ERROR [c.Foo] (t1) after-midnight2'
+    ) -join [string][char]10
+    # 終了側: ファイル名に日付なし。zip エントリの更新日 2026-11-11 (New-LogZip) が最後の行の日付
+    $tsEndZip = Join-Path $caseDir 'ts-end.zip'
+    New-LogZip $tsEndZip ([ordered]@{ 'front/logs/api/server.log' = $tsLines + [string][char]10 })
+    # 開始側: ファイル名の日付 2026-11-09 が最初の行の日付
+    $tsStartZip = Join-Path $caseDir 'ts-start.zip'
+    New-LogZip $tsStartZip ([ordered]@{ 'front/logs/api/server.log.2026-11-09' = $tsLines + [string][char]10 })
+    # 終了側で 2 回日付をまたぐ
+    $tsTwoZip = Join-Path $caseDir 'ts-two.zip'
+    New-LogZip $tsTwoZip ([ordered]@{ 'front/logs/api/server.log' = (@(
+        '23:00:00,000 ERROR [c.Foo] (t1) d1'
+        '01:00:00,000 ERROR [c.Foo] (t1) d2'
+        '23:30:00,000 ERROR [c.Foo] (t1) d2c'
+        '00:30:00,000 ERROR [c.Foo] (t1) d3'
+    ) -join [string][char]10) + [string][char]10 })
+    $tsEndExpect = '2026/11/10 23:58:00 before-midnight | 2026/11/10 23:59:30 before-midnight2 | 2026/11/11 00:00:10 after-midnight | 2026/11/11 00:01:00 after-midnight2'
+    $tsStartExpect = '2026/11/09 23:58:00 before-midnight | 2026/11/09 23:59:30 before-midnight2 | 2026/11/10 00:00:10 after-midnight | 2026/11/10 00:01:00 after-midnight2'
+    $tsTwoExpect = '2026/11/09 23:00:00 d1 | 2026/11/10 01:00:00 d2 | 2026/11/10 23:30:00 d2c | 2026/11/11 00:30:00 d3'
+    foreach ($tsCase in @(@('終了側', $tsEndZip, $tsEndExpect), @('開始側', $tsStartZip, $tsStartExpect), @('終了側 2 回', $tsTwoZip, $tsTwoExpect))) {
+        foreach ($tsMode in @('Fast', 'Ps')) {
+            if ($tsMode -eq 'Ps') { $env:LOGANALYSIS_DISABLE_FAST = '1' } else { Remove-Item Env:\LOGANALYSIS_DISABLE_FAST -ErrorAction SilentlyContinue }
+            $tsOut = Join-Path $caseDir ('ts-' + $tsMode + '.xlsx')
+            try { [void](& $analyzer -ZipPath $tsCase[1] -OutputPath $tsOut -AnalysisStart '2026-11-01 00:00' -WarningAction SilentlyContinue) }
+            finally { Remove-Item Env:\LOGANALYSIS_DISABLE_FAST -ErrorAction SilentlyContinue }
+            Assert-Equal $tsCase[2] (Get-TsErrList $tsOut) ('F-01 (' + $tsCase[0] + ', ' + $tsMode + '): 時刻のみのログの日付またぎ')
+        }
+        Invoke-BothModes $tsCase[1] ('F-01 C#/PS 一致 (' + $tsCase[0] + ')') @{ AnalysisStart = '2026-11-01 00:00' }
+    }
+    # 再開: 同じ WorkPath で再実行し、解析済みファイルを読み飛ばしても日付が変わらないこと (終了側・開始側)
+    foreach ($tsCase in @(@('終了側', $tsEndZip, $tsEndExpect), @('開始側', $tsStartZip, $tsStartExpect))) {
+        $tsWork = Join-Path $caseDir ('ts-resume-' + $tsCase[0])
+        $tsOut = Join-Path $caseDir 'ts-resume.xlsx'
+        [void](& $analyzer -ZipPath $tsCase[1] -OutputPath $tsOut -WorkPath $tsWork -KeepWork -AnalysisStart '2026-11-01 00:00' -WarningAction SilentlyContinue)
+        $tsResumeText = (& $analyzer -ZipPath $tsCase[1] -OutputPath $tsOut -WorkPath $tsWork -KeepWork -AnalysisStart '2026-11-01 00:00' -WarningAction SilentlyContinue *>&1 | Out-String -Width 4096)
+        Assert-Equal $true $tsResumeText.Contains('解析済み (読み飛ばし)') ('F-01 再開 (' + $tsCase[0] + '): 解析済みファイルを読み飛ばして再開する')
+        Assert-Equal $tsCase[2] (Get-TsErrList $tsOut) ('F-01 再開 (' + $tsCase[0] + '): 再開後も日付またぎの補正が保たれる')
+    }
+
+    # RR-01: 同じ GC の内容を time デコレーターと timemillis / timenanos デコレーターで出力し、結果が一致すること
+    $rrT0 = [datetime]'2026-12-02 08:00:00'
+    $rrTime = [Text.StringBuilder]::new(); $rrMs = [Text.StringBuilder]::new(); $rrNs = [Text.StringBuilder]::new()
+    for ($ri = 0; $ri -lt 40; $ri++) {
+        $rrLt = $rrT0.AddMinutes(5 * $ri)
+        $rrUtc = [DateTimeOffset]::new([datetime]::SpecifyKind($rrLt, [DateTimeKind]::Local)).ToUniversalTime()
+        $rrId = 'GC(' + $ri + ') Pause Young (Normal) (G1 Evacuation Pause) 50M->20M(100M) 5.000ms'
+        [void]$rrTime.AppendLine(('[' + $rrLt.ToString('yyyy-MM-ddTHH:mm:ss.fff') + '+0900][' + (1000 + 300000 * $ri) + 'ms][info][gc] ' + $rrId))
+        [void]$rrMs.AppendLine(('[' + $rrUtc.ToUnixTimeMilliseconds() + 'ms][' + (1000 + 300000 * $ri) + 'ms][info][gc] ' + $rrId))
+        [void]$rrNs.AppendLine(('[' + ($rrUtc.ToUnixTimeMilliseconds() * 1000000L) + 'ns][' + (1000 + 300000 * $ri) + 'ms][info][gc] ' + $rrId))
+    }
+    $rrOuts = @{}
+    foreach ($rrKind in @('time', 'ms', 'ns')) {
+        $rrZip = Join-Path $caseDir ('rr01-' + $rrKind + '.zip')
+        $rrBody = switch ($rrKind) { 'time' { $rrTime.ToString() } 'ms' { $rrMs.ToString() } 'ns' { $rrNs.ToString() } }
+        New-LogZip $rrZip ([ordered]@{ 'front/logs/api/mid/rrtask/gc.log' = $rrBody })
+        $rrOuts[$rrKind] = Join-Path $caseDir ('rr01-' + $rrKind + '.xlsx')
+        $rrText = (& $analyzer -ZipPath $rrZip -OutputPath $rrOuts[$rrKind] -Section gc -WarningAction SilentlyContinue *>&1 | Out-String -Width 4096)
+        $rrAn = (Get-TableRows (Read-Report $rrOuts[$rrKind])['GC分析'])[0]
+        Assert-Equal $rrT0 ([datetime]::FromOADate([double]$rrAn['ログ開始'])) ('RR-01 (' + $rrKind + '): GC ログの開始時刻はローカル時刻 2026/12/02 08:00:00')
+        Assert-Equal 'なし' (Get-TsSummaryLine $rrText '対象期間外') ('RR-01 (' + $rrKind + '): 対象期間外の GC がない')
+        Invoke-BothModes $rrZip ('RR-01 C#/PS 一致 (' + $rrKind + ')') @{ Section = @('gc') }
+    }
+    Assert-SameReport $rrOuts['time'] $rrOuts['ms'] 'RR-01: timemillis の結果は time デコレーターの結果と一致する'
+    Assert-SameReport $rrOuts['time'] $rrOuts['ns'] 'RR-01: timenanos の結果は time デコレーターの結果と一致する'
 
     # 配置スクリプトの構文・PowerShell 5.1 互換性・文字コード (UTF-8 BOM / bat の ASCII+CRLF) を検証する
     $ps7AstTypes = @('TernaryExpressionAst', 'PipelineChainAst')
