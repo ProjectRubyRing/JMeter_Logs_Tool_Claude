@@ -2,6 +2,97 @@
 $KnownContainers = @('front', 'back')
 $ContainerLabel = @{ front = 'フロントコンテナ (front)'; back = 'バックコンテナ (back)' }
 
+# 画面の列順と、ログ内のサービス名に対応する構成の既定値。実行ごとに独立した辞書を作る。
+$ReportServiceLabels = [ordered]@{
+    'intra-api' = 'イントラAPI'; 'sf-api' = 'Salesforce API'
+    'inter-api' = 'インターネットAPI'; 'intra-web' = 'イントラWEB'
+}
+$ReportFieldLabels = [ordered]@{
+    Placement = 'ECS タスク配置戦略'; Algorithm = 'ALB ターゲットグループ'
+    Java = 'Java'; HeapOptions = 'ヒープの指定方法'
+    Proxy = 'RDS Proxy'; Engine = 'DB エンジン'; GlobalDatabase = 'グローバルデータベース'
+    Primary = 'プライマリ (リージョン・構成)'; Secondary = 'セカンダリ (リージョン・構成)'
+}
+
+function New-ReportConfiguration {
+    $config = [ordered]@{
+        Placement = 'AZ タスクバランシング'; Algorithm = 'ラウンドロビン'
+        Java = 'Red Hat build of OpenJDK 21'; HeapOptions = '-Xms / -Xmx を指定、-XX:MaxRAMPercentage は使用しない'
+        Proxy = 'アプリDB・インフラDBで同じ Proxy エンドポイントを使用'
+        Engine = 'Aurora Serverless v2 (MySQL 8.4.7 互換)'; GlobalDatabase = '利用する'
+        Primary = 'ap-northeast-1  リーダー (AZ1)、ライター (AZ3)、リーダー (AZ4)'
+        Secondary = 'ap-northeast-3  リーダー'
+        Services = [ordered]@{}
+    }
+    foreach ($id in $ReportServiceLabels.Keys) {
+        if ($id -in 'intra-api', 'sf-api') {
+            $units = 8192; $mib = 20480; $cpu = 3.711; $gib = 8; $heap = 5460
+        }
+        else {
+            $units = 4096; $mib = 16384; $cpu = 0.996; $gib = 6; $heap = 4096
+        }
+        $svc = [ordered]@{ Name = $id; CpuUnits = $units; MemoryMiB = $mib }
+        foreach ($side in $KnownContainers) {
+            $svc[$side] = [ordered]@{ VCpu = $cpu; MemoryGiB = $gib; InitMiB = $heap; MaxMiB = $heap }
+        }
+        $config.Services[$id] = $svc
+    }
+    return $config
+}
+
+function ConvertTo-ReportNumber {
+    param($Value, [string]$Label, [switch]$Fraction)
+    $text = ([string]$Value).Trim()
+    if ($Fraction) {
+        $n = 0.0
+        if ([double]::TryParse($text, [Globalization.NumberStyles]::AllowDecimalPoint, [Globalization.CultureInfo]::InvariantCulture, [ref]$n) -and
+            $n -gt 0 -and $n -le [int]::MaxValue) { return $n }
+        throw "$Label は正の数値で入力してください (小数点は .)。"
+    }
+    $n = 0
+    if ([int]::TryParse($text, [ref]$n) -and $n -gt 0) { return $n }
+    throw "$Label は正の整数で入力してください。"
+}
+
+function Resolve-ReportConfiguration {
+    # GUI・CLI とも同じ検証を通す。呼び出し元の辞書は変更しない。
+    param([System.Collections.IDictionary]$Config)
+    $result = New-ReportConfiguration
+    if ($null -eq $Config) { return $result }
+    foreach ($key in $ReportFieldLabels.Keys) {
+        $text = ([string]$Config[$key]).Trim()
+        if (-not $text -or $text.Length -gt 256 -or $text -match '[\x00-\x1F]') {
+            throw "$($ReportFieldLabels[$key]) は 1 ～ 256 文字の 1 行で入力してください。"
+        }
+        $result[$key] = $text
+    }
+    $names = @{}
+    foreach ($id in $ReportServiceLabels.Keys) {
+        $inputSvc = $Config.Services[$id]
+        $svc = $result.Services[$id]
+        $name = ([string]$inputSvc.Name).Trim()
+        if (-not $name -or $name.Length -gt 255 -or $name -match '[/\\|\x00-\x1F]' -or $names.ContainsKey($name)) {
+            throw "$($ReportServiceLabels[$id]) のログ内サービス名を確認してください。空欄や重複は指定できません。"
+        }
+        $names[$name] = $true
+        $svc.Name = $name
+        $svc.CpuUnits = ConvertTo-ReportNumber $inputSvc.CpuUnits "$name のタスク CPU (ユニット)"
+        $svc.MemoryMiB = ConvertTo-ReportNumber $inputSvc.MemoryMiB "$name のタスクメモリ (MiB)"
+        foreach ($side in $KnownContainers) {
+            $label = "$name / $side"
+            $src = $inputSvc[$side]
+            $dst = $svc[$side]
+            $dst.VCpu = ConvertTo-ReportNumber $src.VCpu "$label の vCPU" -Fraction
+            $dst.MemoryGiB = ConvertTo-ReportNumber $src.MemoryGiB "$label のメモリ (GiB)" -Fraction
+            $dst.InitMiB = ConvertTo-ReportNumber $src.InitMiB "$label の INIT (MiB)"
+            $dst.MaxMiB = ConvertTo-ReportNumber $src.MaxMiB "$label の MAX (MiB)"
+            if ($dst.InitMiB -gt $dst.MaxMiB) { throw "$label の INIT は MAX 以下にしてください。" }
+            if ($dst.MaxMiB -gt $dst.MemoryGiB * 1024) { throw "$label の MAX がコンテナメモリを超えています。" }
+        }
+    }
+    return $result
+}
+
 # 1 つの Excel ブックに含める出力内容のカテゴリ定義 (CLI の -Section と GUI の選択画面で共用)
 $OutputSections = @(
     [pscustomobject]@{

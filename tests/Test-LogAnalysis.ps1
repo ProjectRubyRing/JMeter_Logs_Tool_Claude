@@ -3154,6 +3154,28 @@ CommandLine flags: -XX:+UseParallelGC -XX:MaxHeapSize=2g -XX:InitialHeapSize=512
         $g1Form = New-MainForm $secZip
         try {
             $g1Form.CreateControl()
+            $cfgDialog = New-ReportDialog $null
+            try {
+                $cfgDialog.CreateControl()
+                $cfgDialog.PerformLayout()
+                $cfgInputs = $cfgDialog.Tag.Inputs
+                $cpuBox = ($cfgInputs | Where-Object { $_.Key -eq 'CpuUnits' })[0].Box
+                Assert-Equal '8 vCPU' $cpuBox.Tag.Text 'GUI タスク CPU の換算'
+                $cpuBox.Text = '2048'
+                Assert-Equal '2 vCPU' $cpuBox.Tag.Text 'GUI タスク CPU の換算を再計算'
+                $cfgField = ($cfgInputs | Where-Object { $_.Box.AccessibleName -eq 'inter-api back  CPU (vCPU)' }).Box
+                Assert-Equal '0.996' $cfgField.Text 'GUI のバックコンテナの初期 vCPU'
+                $cfgField.Text = '1.5'
+                ($cfgInputs | Where-Object { $_.Key -eq 'Placement' }).Box.Text = 'テスト用の配置戦略'
+                $cfgEdited = Get-ReportDialogConfiguration $cfgDialog
+                Assert-Equal 1.5 $cfgEdited.Services['inter-api'].back.VCpu 'GUI 変更値を使用'
+                Assert-Equal 0.996 $cfgEdited.Services['inter-api'].front.VCpu '他コンテナは独立'
+                Assert-Equal 'テスト用の配置戦略' $cfgEdited.Placement 'GUI 共通設定を使用'
+                $cfgField.Text = 'abc'
+                Assert-Fails { Get-ReportDialogConfiguration $cfgDialog } '正の数値'
+                Assert-Equal 1.5 $cfgEdited.Services['inter-api'].back.VCpu '入力エラーで確定済みの設定を変更しない'
+            }
+            finally { $cfgDialog.Dispose() }
             Assert-Equal $true ($script:Ui.GcSettingsPanel.Enabled) 'G1: 既定 (GC 分析あり) では GC の設定が有効'
             Assert-Equal '0,20,' ((@([string][int]$script:Ui.GcPauseTarget.Value) + @([string][int]$script:Ui.GcTopPauses.Value) + @($script:Ui.GcRuleBox.Text)) -join ',') 'G1: GC の設定の既定値 (目標 0・上位 20・ルールなし)'
             $script:Ui.SectionChecks['gc'].Checked = $false
@@ -3182,10 +3204,14 @@ CommandLine flags: -XX:+UseParallelGC -XX:MaxHeapSize=2g -XX:InitialHeapSize=512
     $warnFull = 'MWWARN-START-' + ('W' * 9000) + '-MWWARN-END'
     $apWarnFull = 'APWARN-START-' + ('A' * 1500) + '-APWARN-END'
     $errFull = 'ERR-START-' + ('E' * 1500) + '-ERR-END'
+    $boundary = '境' * 32767
+    $wide = ('続' * 32766) + [char]::ConvertFromUtf32(0x1F4CC) + ('行' * 33000) + '末尾'
+    $multiline = '先頭' + ("`n警告の続き" * 25) + "`n最終行"
     $msgZip = Join-Path $caseDir 'warn-full.zip'
     New-LogZip $msgZip @{
-        'front/logs/api/app.log' = "2026-12-03 10:00:00,000 WARN [app] (t) $apWarnFull`n"
-        'front/logs/api/mid/task/server.log' = "2026-12-03 10:00:00,000 WARN [org.jboss] (t) $warnFull`n2026-12-03 10:00:01,000 ERROR [org.jboss] (t) $errFull`n"
+        'front/logs/api/app.log' = "2026-12-03 10:00:00,000 WARN [app] (t) $apWarnFull`n2026-12-03 10:00:01,000 WARN [app] (t) $boundary`n"
+        'front/logs/api/other.log' = '{"level":"WARN","timestamp":"2026-12-03T10:00:03.000","message":"JSON先頭\nJSON末尾","stack_trace":"別の項目"}'
+        'front/logs/api/mid/task/server.log' = "2026-12-03 10:00:00,000 WARN [org.jboss] (t) $warnFull`n2026-12-03 10:00:01,000 ERROR [org.jboss] (t) $errFull`n2026-12-03 10:00:02,000 WARN [org.jboss] (t) $wide`n2026-12-03 10:00:03,000 WARN [org.jboss] (t) $multiline`n"
     }
     $msgPrevFast = $env:LOGANALYSIS_DISABLE_FAST
     $msgHadFast = Test-Path Env:\LOGANALYSIS_DISABLE_FAST
@@ -3197,10 +3223,21 @@ CommandLine flags: -XX:+UseParallelGC -XX:MaxHeapSize=2g -XX:InitialHeapSize=512
             $msgWork = Join-Path $caseDir "warn-full-$msgMode-work"
             [void](& $analyzer -ZipPath $msgZip -OutputPath $msgOut -WorkPath $msgWork -Section core -WarningAction SilentlyContinue)
             $msgSheets = Read-Report $msgOut
+            Assert-Equal $true (Get-CellText $msgSheets['MW_警告一覧'] 'A3').Contains('続き 2') '長文警告の続き列を案内'
             Assert-Equal $warnFull (Get-TableRow $msgSheets['MW_警告分析'])['警告の内容 (代表メッセージ)'] "警告全文 ($msgMode): MW_警告分析"
             Assert-Equal $warnFull (Get-TableRow $msgSheets['MW_警告一覧'])['警告の内容 (メッセージ)'] "警告全文 ($msgMode): MW_警告一覧"
             Assert-Equal $apWarnFull (Get-TableRow $msgSheets['AP_警告分析'])['警告の内容 (代表メッセージ)'] "警告全文 ($msgMode): AP_警告分析"
             Assert-Equal $apWarnFull (Get-TableRow $msgSheets['AP_警告一覧'])['警告の内容 (メッセージ)'] "警告全文 ($msgMode): AP_警告一覧"
+            foreach ($kind in '分析', '一覧') {
+                $header = if ($kind -eq '分析') { '警告の内容 (代表メッセージ)' } else { '警告の内容 (メッセージ)' }
+                $record = Get-TableRow $msgSheets["MW_警告$kind"] 6
+                $joined = $record[$header] + $record['警告の内容 (続き 2)'] + $record['警告の内容 (続き 3)']
+                Assert-Equal $wide.Length $joined.Length "Excel 上限を超える警告の長さ ($msgMode / $kind)"
+                Assert-Equal $wide $joined "サロゲートペアをまたぐ警告 ($msgMode / $kind)"
+                Assert-Equal $multiline (Get-TableRow $msgSheets["MW_警告$kind"] 7)[$header] "複数行警告 ($msgMode / $kind)"
+                Assert-Equal $boundary (Get-TableRow $msgSheets["AP_警告$kind"] 6)[$header] "上限ちょうど ($msgMode / $kind)"
+                Assert-Equal "JSON先頭`nJSON末尾" (Get-TableRow $msgSheets["AP_警告$kind"] 7)[$header] "JSON の message 全体 ($msgMode / $kind)"
+            }
             $msgErrAn = (Get-TableRow $msgSheets['MW_エラー分析(マージ後)'])['エラーの内容 (代表メッセージ: スタックトレースの先頭行)']
             $msgErrList = (Get-TableRow $msgSheets['MW_エラー一覧(マージ後)'])['エラーの内容 (先頭行)']
             Assert-Equal $true ($msgErrAn.EndsWith('…(省略)') -and -not $msgErrAn.Contains('-ERR-END')) "エラーは分析で切り詰める ($msgMode)"
@@ -3211,6 +3248,76 @@ CommandLine flags: -XX:+UseParallelGC -XX:MaxHeapSize=2g -XX:InitialHeapSize=512
         if ($msgHadFast) { $env:LOGANALYSIS_DISABLE_FAST = $msgPrevFast }
         else { Remove-Item Env:\LOGANALYSIS_DISABLE_FAST -ErrorAction SilentlyContinue }
     }
+
+    # レポートの前提。サービス別・コンテナ別の補完、GC ログの優先、再開後の変更反映。
+    $cfgZip = Join-Path $caseDir 'report-config.zip'
+    $cfgPrefix = '[2026-12-02T10:00:00.000+0900][0.000s][info][gc,init] '
+    $cfgPause = '[2026-12-02T10:00:06.000+0900][6.000s][info][gc] GC(0) Pause Young (Normal) (G1 Evacuation Pause) 512M->256M(1024M) 8.0ms'
+    New-LogZip $cfgZip ([ordered]@{
+        'front/logs/intra-api/mid/a/gc.log' = $cfgPause
+        'back/logs/intra-api/mid/b/gc.log' = ("{0}Version: 17.0.10`n{0}CPUs: 8 total, 2 available`n{0}Memory: 4096M`n{0}Heap Initial Capacity: 512M`n{0}Heap Max Capacity: 2048M`n{0}Parallel Workers: 3`n{1}" -f $cfgPrefix, $cfgPause)
+        'front/logs/sf-api/mid/c/gc.log' = ("{0}Heap Initial Capacity: 256M`n{1}" -f $cfgPrefix, $cfgPause)
+        'back/logs/inter-api/mid/d/gc.log' = $cfgPause
+        'front/logs/intra-web/mid/e/gc.log' = $cfgPause
+        'front/logs/other/mid/f/gc.log' = $cfgPause
+        'front/logs/intra-web/mid/startonly/gc.log' = ($cfgPrefix + 'Version: 21.0.1')
+        'back/logs/intra-web/mid/g/gc.log' = $cfgPause.Replace('1024M', '6144M')
+        'front/logs/intra-api/mid/a/server.log' = '2026-12-02 10:00:01,000 WARN [app] (t) JDBCConnectionException'
+        'front/logs/intra-api/mid/a/access_log.log' = '192.0.2.1 - - [02/Dec/2026:10:00:07 +0900] "GET /api HTTP/1.1" 200 100 "-" "JMeter"'
+    })
+    $cfgParams = @{ ZipPath = $cfgZip; WorkPath = (Join-Path $caseDir 'config-work'); OutputPath = $report; Section = 'all'; KeepWork = $true }
+    [void](& $analyzer @cfgParams)
+    $cfgSheets = Read-Report $report
+    $cfgJvm = @{}
+    foreach ($rec in (Get-TableRows $cfgSheets['GC分析'])) { $cfgJvm[$rec['ECS タスクID']] = $rec }
+    foreach ($id in 'a', 'c') { Assert-Equal '5460' $cfgJvm[$id]['最大ヒープ(MB)'] "INIT/MAX 5460m ($id)" }
+    foreach ($id in 'd', 'e') { Assert-Equal '4096' $cfgJvm[$id]['最大ヒープ(MB)'] "INIT/MAX 4096m ($id)" }
+    Assert-Equal '構成前提' $cfgJvm.a['最大ヒープの確認'] '構成からの補完を明記'
+    Assert-Equal '2048' $cfgJvm.b['最大ヒープ(MB)'] 'ログの MAX 優先'
+    Assert-Equal '17.0.10' $cfgJvm.b['Java バージョン'] 'ログの Java 優先'
+    Assert-Equal '8 total, 2 available' $cfgJvm.b['CPU'] 'ログの CPU 優先'
+    Assert-Equal '1024' $cfgJvm.f['最大ヒープ(MB)'] '対象外サービスは従来の推定'
+    Assert-Equal '6144' $cfgJvm.g['最大ヒープ(MB)'] '構成の MAX を超える実測容量を優先'
+    $cfgHeap = @{}
+    foreach ($rec in (Get-TableRows $cfgSheets['GC考察'])) {
+        if ($rec['観点'] -eq 'ヒープの構成とサイジング') { $cfgHeap[$rec['ECS タスクID']] = $rec }
+    }
+    Assert-Equal '評価不可' $cfgHeap.startonly['判定'] '起動情報だけで測定記録がない場合に構成前提だけで良好としない'
+    Assert-Equal '注意' $cfgHeap.b['判定'] 'CPU 判定はログの利用可能 CPU 数を優先'
+    Assert-Equal $true $cfgHeap.b['根拠 (GC ログの数値)'].Contains('4096 MiB (GC ログ)') 'ログのメモリ優先'
+    Assert-Equal $true $cfgHeap.c['根拠 (GC ログの数値)'].Contains('初期 256 MB') 'MAX 欠落時にも INIT はログを優先'
+    foreach ($part in 'ラウンドロビン', 'AZ タスクバランシング', '8,192 ユニット (8 vCPU)', '16,384 MiB (16 GiB)', '3.711 vCPU', '0.996 vCPU', 'Red Hat build of OpenJDK 21', '-XX:MaxRAMPercentage は使用しない', '同じ Proxy エンドポイント', 'MySQL 8.4.7', 'ap-northeast-1', 'ライター (AZ3)', 'ap-northeast-3') {
+        Assert-Equal $true $cfgSheets['サマリー'].InnerText.Contains($part) "サマリーの既定値 $part"
+    }
+    $edited = New-ReportConfiguration
+    $edited.Services['intra-api'].front.InitMiB = 512
+    $edited.Services['intra-api'].front.MaxMiB = 1024
+    $edited.Services['intra-api'].front.VCpu = 1.25
+    $edited.Services['intra-api'].CpuUnits = 6144
+    $edited.Algorithm = '別の分配方式'
+    $edited.Proxy = 'DB ごとに別のエンドポイント'
+    $edited.Secondary = '別リージョン'
+    [void](& $analyzer @cfgParams -ReportConfiguration $edited)
+    $cfgSheets = Read-Report $report
+    foreach ($sheetName in 'サマリー', 'タスク負荷分散', 'タスク負荷グラフ', 'ECS突合せ', 'MWアクセス集計') {
+        Assert-Equal $true $cfgSheets[$sheetName].InnerText.Contains($edited.Algorithm) "変更した分配方式 ($sheetName)"
+    }
+    foreach ($sheetName in 'サマリー', 'MW_警告分析', 'MW_警告一覧', 'SQL集計', 'SQL一覧') {
+        Assert-Equal $true $cfgSheets[$sheetName].InnerText.Contains($edited.Proxy) "変更した Proxy ($sheetName)"
+        Assert-Equal $true $cfgSheets[$sheetName].InnerText.Contains($edited.Secondary) "変更した DB 構成 ($sheetName)"
+    }
+    Assert-Equal $true $cfgSheets['ECS突合せ'].InnerText.Contains('6,144 ユニット (6 vCPU)') '変更したタスク CPU'
+    Assert-Equal $true $cfgSheets['GC考察'].InnerText.Contains('1.25 vCPU') '変更したコンテナ vCPU'
+    $cfgRow = (Get-TableRows $cfgSheets['GC一覧']) | Where-Object { $_['ECS タスクID'] -eq 'a' }
+    Assert-Equal '50' $cfgRow['使用率(GC 前, %)'] '再開時にも変更後の MAX を分母として計算'
+    Assert-Equal $true $cfgSheets['GC所見'].InnerText.Contains('MAX 1024 MiB') 'GC 所見の補完元'
+    Assert-Equal $true $cfgSheets['GCグラフ'].InnerText.Contains('1,024 MB (構成前提)') 'GC グラフの補完元'
+    $edited.Services['intra-api'].front.MaxMiB = 256
+    Assert-Fails { Resolve-ReportConfiguration $edited } 'INIT は MAX 以下'
+    $edited.Services['intra-api'].front.MaxMiB = 0
+    Assert-Fails { Resolve-ReportConfiguration $edited } '正の整数'
+    $edited.Proxy = ' '
+    Assert-Fails { Resolve-ReportConfiguration $edited } 'RDS Proxy'
 
     # 配置スクリプトの構文・PowerShell 5.1 互換性・文字コード (UTF-8 BOM / bat の ASCII+CRLF) を検証する
     $ps7AstTypes = @('TernaryExpressionAst', 'PipelineChainAst')

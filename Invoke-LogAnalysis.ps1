@@ -76,6 +76,10 @@
 .PARAMETER Service
     出力対象 ECS サービス。inter-api / intra-api / intra-web / sf-api / all (既定値 all)。複数指定可。
 
+.PARAMETER ReportConfiguration
+    評価・概要の前提。LogArchive.ps1 の New-ReportConfiguration が返す辞書を編集して指定します。
+    GC ログなどで確認できた値を優先し、設定のないサービスに他サービスの割り当ては適用しません。
+
 .PARAMETER Section
     出力する Excel ブックの内容 (シート群のカテゴリ)。all / core / gc / task / mwaccess / sql / trace / access (複数指定可)。
       core     : 基本レポート (サマリー / グラフ / AP・MW エラー・警告の分析と一覧 / グラフデータ / 対象ファイル)
@@ -355,7 +359,9 @@ param(
 
     [switch]$EstimateListTime,
 
-    [string]$CalibrationPath = ''
+    [string]$CalibrationPath = '',
+
+    [System.Collections.IDictionary]$ReportConfiguration
 )
 
 Set-StrictMode -Version 3.0
@@ -377,6 +383,13 @@ $ColorSeriesFront = '1A2B4C'
 $ColorSeriesBack  = '8C8C8C'
 
 . (Join-Path $PSScriptRoot 'LogArchive.ps1')
+$script:ReportConfig = Resolve-ReportConfiguration $ReportConfiguration
+$script:ReportServices = @{}
+foreach ($serviceConfig in $ReportConfig.Services.Values) { $script:ReportServices[$serviceConfig.Name] = $serviceConfig }
+$script:RoutingNote = ('構成前提　ECS 配置戦略: {0} ／ ALB ターゲットグループ: {1}' -f $ReportConfig.Placement, $ReportConfig.Algorithm)
+$script:DatabaseNote = ('構成前提　RDS Proxy: {0} ／ {1} ／ グローバルデータベース: {2} ／ プライマリ: {3} ／ セカンダリ: {4}' -f
+    $ReportConfig.Proxy, $ReportConfig.Engine, $ReportConfig.GlobalDatabase, $ReportConfig.Primary, $ReportConfig.Secondary)
+
 $TraceXmlMode = Resolve-XmlModeName $TraceXmlMode
 $AccessXmlMode = Resolve-XmlModeName $AccessXmlMode
 $KindLabel = @{ AP = 'アプリケーション'; MW = 'ミドルウェア'; OT = 'その他' }
@@ -392,13 +405,13 @@ $MinuteTicks = [long]600000000
 $HourTicks   = [long]36000000000
 $GraphUnitMinutes = @(60, 30, 10)    # グラフ (時間帯別の推移) で切り替えられる集計単位 (分): 1 時間 / 30 分 / 10 分 (この順にプルダウンに並べる)
 $MaxGraphBuckets = 5000      # グラフ 1 つあたりの最大区間数 (超える集計単位は選択肢から除外する)
-$MaxContLinesEvent = 20      # エラー/警告 1 件あたり保持する継続行(スタックトレース)数
+$MaxContLinesEvent = 20      # エラーの継続行・警告のスタックトレースの保持行数
 $MaxContLinesSql = 200       # 複数行 SQL の最大行数
 $MaxCellChars = 32000        # トレース行・XML の生テキストなどを切り詰めるときの目安
-$ExcelMaxCellChars = 32767   # Excel のセルに入れられる最大文字数。警告メッセージはここまで全文を出す
+$ExcelMaxCellChars = 32767   # 警告メッセージはこれを超えた分を続き列に出力する
 $MaxSheetRows = 1048576       # Excel ワークシートの行数 (タイトル・ヘッダーも含む)
 $FormatSampleLines = 300     # ログ形式の判定に使う先頭行数
-$CkptMagic = 'LGCK15'        # 再開用ファイルの形式識別子 (保存内容を変更した場合は値を変えること)
+$CkptMagic = 'LGCK16'        # 再開用ファイルの形式識別子 (保存内容を変更した場合は値を変えること)
 
 # SQL のパラメーター (?) の置換の状態 (0: ? なし / 1: 実値に置換済 / 2: 実値を特定できないため未置換) の表示名
 $SqlBindLabels = @('-', '置換済', '未置換')
@@ -1209,17 +1222,6 @@ function Get-Truncated {
     return $Text.Substring(0, $Max) + ' …(省略)'
 }
 
-function Get-ExcelCellText {
-    # 警告メッセージを、Excel のセルに入る範囲で省略せずに返す。
-    # 32,767 文字を超える分だけ、セルに収まるように切り詰めて「…(省略)」を付ける。
-    param([string]$Text)
-    if ([string]::IsNullOrEmpty($Text)) { return '' }
-    if ($Text.Length -le $script:ExcelMaxCellChars) { return $Text }
-    $keep = $script:ExcelMaxCellChars - $script:TruncSuffix.Length
-    if ($keep -lt 1) { return $Text.Substring(0, $script:ExcelMaxCellChars) }
-    return $Text.Substring(0, $keep) + $script:TruncSuffix
-}
-
 function ConvertFrom-JsonEscaped {
     # JSON の文字列エスケープ (\" \\ \/ \b \f \n \r \t \uXXXX) を安全に復元する (不正なエスケープでも例外を出さない)
     param([string]$Text)
@@ -1796,8 +1798,11 @@ function Get-EventGroup {
         else {
             $cat = $script:DefaultCause[0]; $cause = $script:DefaultCause[1]; $action = $script:DefaultCause[2]
         }
-        # 警告の代表メッセージは全文 (Excel のセル上限まで)。エラーは従来どおり 600 文字で切る
-        $shownMessage = if ($Class -eq 'WARN') { Get-ExcelCellText $Message } else { Get-Truncated $Message 600 }
+        if ($cat -in 'DB接続障害', 'DB接続プール枯渇', 'DB接続リーク・接続検証', 'SQL実行タイムアウト') {
+            $action += " $script:DatabaseNote。発生時刻の接続待ちを Proxy と実際の接続先インスタンスで照合してください。"
+        }
+        # 集約用のキーは短縮するが、警告の代表メッセージは全文を残す。
+        $shownMessage = if ($Class -eq 'WARN') { $Message } else { Get-Truncated $Message 600 }
         $grp = [pscustomobject]@{
             Kind = $File.Kind; Class = $Class; Container = $File.Container; Service = $File.Service
             Level = $Level; Logger = $Logger; Message = $shownMessage
@@ -1873,8 +1878,7 @@ function Add-LogEvent {
     $list = $script:Details[$kc]
     if ($list.Count -lt $script:MaxDetailRows) {
         $msgCell = $Message
-        if ($Class -eq 'WARN') { $msgCell = Get-ExcelCellText $Message }
-        elseif ($msgCell.Length -gt 1000) { $msgCell = $msgCell.Substring(0, 1000) + ' …(省略)' }
+        if ($Class -eq 'ERROR' -and $msgCell.Length -gt 1000) { $msgCell = $msgCell.Substring(0, 1000) + ' …(省略)' }
         $detailCell = $ContText
         if ($null -eq $Merge) {
             if ($detailCell.Length -gt 2500) { $detailCell = $detailCell.Substring(0, 2500) + ' …(省略)' }
@@ -2103,12 +2107,24 @@ function Complete-TextEntry {
     if ($Cont.Count -gt 0) { $contText = [string]::Join("`n", $Cont.ToArray()) }
 
     $evMsg = $msg
+    $detail = $contText
+    if ($Class -eq 'WARN' -and $Cont.Count -gt 0) {
+        # テキストログではスタックトレースが始まるまでを本文に含める。
+        $n = 0
+        while ($n -lt $Cont.Count -and -not $script:ReStackCont.IsMatch($Cont[$n])) { $n++ }
+        if ($n -gt 0) {
+            $parts = $Cont.ToArray()
+            if ($evMsg.Length -gt 0) { $evMsg += "`n" }
+            $evMsg += [string]::Join("`n", $parts, 0, $n)
+            $detail = [string]::Join("`n", $parts, $n, ($parts.Length - $n))
+        }
+    }
     if ($evMsg.Length -eq 0) {
         foreach ($cl in $Cont) {
             if ($cl.Trim().Length -gt 0) { $evMsg = $cl.Trim(); break }
         }
     }
-    Write-EventRecord $Time $Level $Class $LineNo $logger $evMsg $contText $EndLine $thread $indent
+    Write-EventRecord $Time $Level $Class $LineNo $logger $evMsg $detail $EndLine $thread $indent
 
     # エラー／警告メッセージ内に含まれる SQL (例: "could not execute statement [insert ...]")
     if ($script:optSql) {
@@ -2687,10 +2703,6 @@ function Write-EventRecord {
     param([datetime]$Time, [string]$Level, [string]$Class, [int]$LineNo, [string]$Logger, [string]$Message, [string]$ContText, [int]$EndLine, [string]$Thread, [string]$Indent)
     if ($Class -eq 'ERROR') {
         if ($Message.Length -gt 8000) { $Message = $Message.Substring(0, 8000) + ' …(省略)' }
-    }
-    else {
-        # 警告の内容は、分析・一覧シートへ全文を渡す (Excel のセル上限まで)
-        $Message = Get-ExcelCellText $Message
     }
     if ($ContText.Length -gt 16000) { $ContText = $ContText.Substring(0, 16000) + "`n" + '…(省略)' }
     if ($Thread.Length -gt 200) { $Thread = $Thread.Substring(0, 200) }
@@ -4895,8 +4907,23 @@ function Resolve-GcJvmInfo {
         $max = Get-GcFlagSizeMb $flags $script:ReGcFlagMax
         if ([double]::IsNaN($max)) { $max = Get-GcFlagSizeMb $flags $script:ReGcFlagXmx }
     }
+    if ($max -le 0) { $max = [double]::NaN }
     $Jvm.HeapMax = $max
     $Jvm.HeapMaxEstimated = $false
+    $Jvm.HeapMaxConfigured = $false
+    $Jvm.HeapInitConfigured = $false
+    $init = [double]::NaN
+    if ($info.Contains('Heap Initial Capacity')) { $init = Get-GcSizeMb ([string]$info['Heap Initial Capacity']) }
+    if ([double]::IsNaN($init) -and $info.Contains('Initial Capacity')) { $init = Get-GcSizeMb ([string]$info['Initial Capacity']) }
+    if ([double]::IsNaN($init) -and $flags.Length -gt 0) {
+        $init = Get-GcFlagSizeMb $flags $script:ReGcFlagInit
+        if ([double]::IsNaN($init)) { $init = Get-GcFlagSizeMb $flags $script:ReGcFlagXms }
+    }
+    if ($init -le 0) { $init = [double]::NaN }
+    $Jvm.HeapInit = $init
+    $serviceConfig = $script:ReportServices[$Jvm.Service]
+    $Jvm.Allocation = $null
+    if ($null -ne $serviceConfig) { $Jvm.Allocation = $serviceConfig[$Jvm.Container] }
     # バージョン・CPU・メモリ・リージョンサイズ
     $ver = ''
     if ($info.Contains('Version')) { $ver = [string]$info['Version'] }
@@ -4907,6 +4934,17 @@ function Resolve-GcJvmInfo {
     $Jvm.Version = $ver
     $Jvm.Cpus = ''
     if ($info.Contains('CPUs')) { $Jvm.Cpus = [string]$info['CPUs'] }
+    $Jvm.MemoryMiB = [double]::NaN
+    $Jvm.MemorySource = 'GC ログ'
+    if ($info.Contains('Memory')) { $Jvm.MemoryMiB = Get-GcSizeMb ([string]$info['Memory']) }
+    if ($null -ne $Jvm.Allocation) {
+        if (-not $ver) { $Jvm.Version = $script:ReportConfig.Java + ' (構成前提)' }
+        if (-not $Jvm.Cpus) { $Jvm.Cpus = ('{0} vCPU (割り当ての前提)' -f $Jvm.Allocation.VCpu) }
+        if ([double]::IsNaN($Jvm.MemoryMiB) -or $Jvm.MemoryMiB -le 0) {
+            $Jvm.MemoryMiB = $Jvm.Allocation.MemoryGiB * 1024
+            $Jvm.MemorySource = 'コンテナの構成前提'
+        }
+    }
     $region = ''
     if ($info.Contains('Heap Region Size')) { $region = [string]$info['Heap Region Size'] }
     elseif ($info.Contains('Heap region size')) { $region = [string]$info['Heap region size'] }
@@ -5381,15 +5419,7 @@ function Complete-GcDeep {
 
     # JVM の設定 (gc,init / CommandLine flags) のヒープの構成
     $info = $Jvm.Infos
-    $flags = ''
-    if ($info.Contains('CommandLine flags')) { $flags = [string]$info['CommandLine flags'] }
-    $D.HeapInit = [double]::NaN; $D.HeapMin = [double]::NaN
-    if ($info.Contains('Heap Initial Capacity')) { $D.HeapInit = Get-GcSizeMb ([string]$info['Heap Initial Capacity']) }
-    elseif ($info.Contains('Initial Capacity')) { $D.HeapInit = Get-GcSizeMb ([string]$info['Initial Capacity']) }
-    elseif ($flags.Length -gt 0) {
-        $D.HeapInit = Get-GcFlagSizeMb $flags $script:ReGcFlagInit
-        if ([double]::IsNaN($D.HeapInit)) { $D.HeapInit = Get-GcFlagSizeMb $flags $script:ReGcFlagXms }
-    }
+    $D.HeapInit = $Jvm.HeapInit; $D.HeapMin = [double]::NaN
     if ($info.Contains('Heap Min Capacity')) { $D.HeapMin = Get-GcSizeMb ([string]$info['Heap Min Capacity']) }
     $D.Workers = 0
     $w = ''
@@ -5494,6 +5524,7 @@ function Complete-GcJvm {
     $causes = New-Object 'System.Collections.Generic.Dictionary[string,object]'
     $hasAlloc = $false; $hasPromo = $false; $hasMeta = $false; $hasGen = $false; $hasHum = $false
     $listRows = $script:GcListRows
+    $firstJvmRow = $listRows.Count
     $used = $script:GcListUsed
     $fastRows = [bool]$script:Fast        # GC一覧の数値列の書き込みに高速化の処理 (C#) を使う
     $label = $Jvm.Label
@@ -5778,6 +5809,23 @@ function Complete-GcJvm {
     # ----- 統計値 -----
     $Jvm.First = $first; $Jvm.Last = $last
     $Jvm.Starts = $starts; $Jvm.Restarts = $restarts; $Jvm.Exits = $exits
+    # 確保済み容量は上限とは別の指標。ログの設定がなく、観測値と矛盾しない場合だけ構成で補う。
+    $allocation = $Jvm.Allocation
+    if ($null -ne $allocation) {
+        if ([double]::IsNaN($Jvm.HeapMax) -and -not ($hcMax -gt $allocation.MaxMiB -or $hbMax -gt $allocation.MaxMiB -or $Jvm.HeapInit -gt $allocation.MaxMiB)) {
+            $Jvm.HeapMax = [double]$allocation.MaxMiB
+            $Jvm.HeapMaxConfigured = $true
+            # GC一覧に保存したこの JVM の行だけを、確定した分母で補う。
+            for ($i = $firstJvmRow; $i -lt $listRows.Count; $i++) {
+                $row = $listRows[$i]
+                if ($null -ne $row[13]) { $row[17] = $row[13] / $Jvm.HeapMax * 100; $used[17] = $true }
+            }
+        }
+        if ([double]::IsNaN($Jvm.HeapInit) -and $Jvm.HeapMax -ge $allocation.InitMiB) {
+            $Jvm.HeapInit = [double]$allocation.InitMiB
+            $Jvm.HeapInitConfigured = $true
+        }
+    }
     if ([double]::IsNaN($Jvm.HeapMax) -and -not [double]::IsNaN($hcMax)) {
         # 最大ヒープを確認できない場合は、確保済みのヒープ容量の最大値で代用する
         $Jvm.HeapMax = $hcMax
@@ -5965,6 +6013,7 @@ function Get-GcLeakAssessment {
     $signFloor = [Math]::Max(5.0, $minInc * 0.1)
     $estNote = ''
     if ($hasHeapMax -and $Jvm.HeapMaxEstimated) { $estNote = '推定の' }
+    elseif ($Jvm.HeapMaxConfigured) { $estNote = '構成前提の' }
     $minIncText = ('{0} MB ({1}最大ヒープの 5%、最低 20 MB)' -f (Format-GcNum $minInc 1), $estNote)
     if (-not $hasHeapMax) { $minIncText = '20 MB (最大ヒープが不明なため最低値)' }
     $winH = $script:GcBaselineMinutes / 60.0
@@ -6087,6 +6136,7 @@ function Get-GcLeakAssessment {
                 $ev += (' ／ すでに最大ヒープの 90% ({0} MB) 以上' -f (Format-GcNum ($heapMax * 0.9) 0))
             }
             if ($Jvm.HeapMaxEstimated) { $sit += ' (最大ヒープは推定値: 確保済みのヒープ容量の最大値)' }
+            elseif ($Jvm.HeapMaxConfigured) { $sit += ' (最大ヒープは構成前提)' }
         }
         else { $sit += ' 最大ヒープが不明なため、増加量のしきい値は 20 MB とし、最大ヒープの 90% に達する見込み (重大の判定) は求めていません。' }
         $sit += $reclaimText
@@ -6183,6 +6233,7 @@ function Get-GcFindings {
     $hours = $st.ElapsedMs / 3600000
     $estText = ''
     if ($Jvm.HeapMaxEstimated) { $estText = ' (最大ヒープは推定値: 確保済みのヒープ容量の最大値)' }
+    elseif ($Jvm.HeapMaxConfigured) { $estText = ' (最大ヒープは構成前提)' }
 
     # --- Full GC ---
     if ($nFull -gt 0) {
@@ -6478,10 +6529,15 @@ function Get-GcFindings {
             $list.Add(@($script:SevInfo, 'GC の状況', ($sit + $leakNote), '-', '引き続き、負荷の高い時間帯の GC の停止時間とヒープ使用量の推移を確認してください。', ''))
         }
     }
+    if ($Jvm.HeapMaxConfigured -and $Jvm.HasMeasure) {
+        $list.Add(@($script:SevInfo, '最大ヒープの確認',
+                ('GC ログに最大ヒープの設定値がないため、構成前提の MAX {0} MiB を評価に使用しました。' -f $Jvm.HeapMax),
+                '-', '起動時の JVM オプションと照合してください。', ''))
+    }
     if ($Jvm.HeapMaxEstimated) {
         $list.Add(@($script:SevInfo, '最大ヒープの確認',
                 ('GC ログから最大ヒープの設定値を確認できないため、確保済みのヒープ容量の最大値 ({0} MB) を最大ヒープとして評価しています。' -f (Format-GcNum $Jvm.HeapMax 0)),
-                'ローテーションで JVM の起動時の情報 (Heap Max Capacity / CommandLine flags) を含むファイルが残っていません。',
+                'ログの設定値が不明で、観測値と整合する構成前提もありません。',
                 '正確な評価には、JVM の起動オプション (-Xmx) を確認してください。', ''))
     }
     if ($st.NoTime -gt 0) {
@@ -6673,6 +6729,7 @@ function Get-GcChartSummaries {
     $hasHeapMax = (-not [double]::IsNaN($heapMax) -and $heapMax -gt 0)
     $estTag = ''
     if ($Jvm.HeapMaxEstimated) { $estTag = ' (推定)' }
+    elseif ($Jvm.HeapMaxConfigured) { $estTag = ' (構成前提)' }
     $hours = $st.ElapsedMs / 3600000.0
     $isNum = { param($v) ($null -ne $v) -and (-not [double]::IsNaN([double]$v)) }
     $fmtBk = {
@@ -7837,15 +7894,22 @@ function Get-GcInsights {
     # ----- 12. ヒープの構成とサイジング -----
     $thr = ('初期ヒープ < 最大ヒープ で、ヒープ容量の変化が {0} 回以上: 注意 ／ 並列ワーカー数が利用可能な CPU 数を超える: 注意' -f $R.HeapResizeNoteCount)
     $ev = New-Object System.Collections.Generic.List[string]
-    if ($hasHeapMax) { $ev.Add(('最大 {0} MB{1}' -f (& $fmt $heapMax 0), $(if ($Jvm.HeapMaxEstimated) { ' (推定)' } else { '' }))) }
-    if (-not [double]::IsNaN($d.HeapInit)) { $ev.Add(('初期 {0} MB' -f (& $fmt $d.HeapInit 0))) }
+    if ($hasHeapMax) { $ev.Add(('最大 {0} MB{1}' -f (& $fmt $heapMax 0), $(if ($Jvm.HeapMaxEstimated) { ' (推定)' } elseif ($Jvm.HeapMaxConfigured) { ' (構成前提)' } else { '' }))) }
+    if (-not [double]::IsNaN($d.HeapInit)) { $ev.Add(('初期 {0} MB{1}' -f (& $fmt $d.HeapInit 0), $(if ($Jvm.HeapInitConfigured) { ' (構成前提)' } else { '' }))) }
     if (-not [double]::IsNaN($d.HeapMin)) { $ev.Add(('最小 {0} MB' -f (& $fmt $d.HeapMin 0))) }
     if (-not [double]::IsNaN($d.HcMin)) { $ev.Add(('容量 (確保済み) {0} ～ {1} MB・変化 {2:N0} 回' -f (& $fmt $d.HcMin 0), (& $fmt $d.HcMax 0), $d.HcChanges)) }
     if ($Jvm.ContainsKey('Region') -and [string]$Jvm.Region -ne '') { $ev.Add(('リージョン {0}' -f $Jvm.Region)) }
     if ($d.Workers -gt 0) { $ev.Add(('並列ワーカー {0}' -f $d.Workers)) }
     if ([string]$Jvm.Cpus -ne '') { $ev.Add(('CPU {0}' -f $Jvm.Cpus)) }
+    if ($Jvm.MemoryMiB -gt 0) {
+        $ev.Add(('メモリ {0} MiB ({1})' -f $Jvm.MemoryMiB, $Jvm.MemorySource))
+        if ($hasHeapMax) { $ev.Add(('最大ヒープはメモリの {0}% 相当' -f (& $fmt ($heapMax * 100 / $Jvm.MemoryMiB) 1))) }
+    }
     if ($ev.Count -eq 0) {
         & $add 'heap' 'ヒープの構成とサイジング' -1 '-' $thr 'JVM の設定 (gc+init の行・CommandLine flags) とヒープ容量の記録がないため判定できません。ローテーションで GC ログの先頭が残っていない可能性があります。' 'ローテーションされた最初のファイル (gc.log.0 など) を含めて取得してください。'
+    }
+    elseif ($Jvm.HeapMaxConfigured -and $Jvm.HeapInitConfigured -and [double]::IsNaN($d.HcMin) -and ($d.Workers -le 0 -or $d.CpuAvail -le 0)) {
+        & $add 'heap' 'ヒープの構成とサイジング' -1 ($ev -join ' ／ ') $thr '初期・最大ヒープは構成前提です。容量の実測値がなく、並列ワーカー数と利用可能な CPU 数も比較できません。' 'JVM 起動時の設定と GC 前後のヒープ容量を含むログを確認してください。'
     }
     else {
         $lv = 0
@@ -7860,7 +7924,14 @@ function Get-GcInsights {
         }
         if ($dis.Count -eq 0) { $dis.Add('ヒープの構成に、しきい値に該当する点はありません。') }
         if ($Jvm.HeapMaxEstimated) { $dis.Add('最大ヒープは GC ログの設定から確認できず、確保済みの容量の最大値で代用しています (最大ヒープに対する割合の判定は目安です)。') }
-        & $add 'heap' 'ヒープの構成とサイジング' $lv ($ev -join ' ／ ') $thr ($dis -join ' ') 'コンテナでは -Xms と -Xmx (または -XX:InitialRAMPercentage と -XX:MaxRAMPercentage) を揃えることを検討してください。並列ワーカー数は -XX:ParallelGCThreads で設定できます。'
+        if ($null -ne $Jvm.Allocation -and $d.CpuAvail -eq 0 -and $d.Workers -gt 0) {
+            $dis.Add(('利用可能な CPU 数は不明です。並列ワーカー {0} に対し、割り当ての前提は {1} vCPU です。実際のスロットリングと照合してください。' -f $d.Workers, $Jvm.Allocation.VCpu))
+        }
+        $action = '初期・最大ヒープと並列ワーカー数 (-XX:ParallelGCThreads) を起動設定と照合してください。'
+        if ($null -ne $Jvm.Allocation -and -not $Jvm.Infos.Contains('CommandLine flags')) {
+            $action += (' ヒープ指定の前提: {0}。' -f $script:ReportConfig.HeapOptions)
+        }
+        & $add 'heap' 'ヒープの構成とサイジング' $lv ($ev -join ' ／ ') $thr ($dis -join ' ') $action
     }
 
     # ----- 13. CPU 時間と並列度 -----
@@ -8236,6 +8307,44 @@ function Close-XlsxSheet {
     [void]$sb.Append('</worksheet>')
     $Sheet.Writer.Write($sb.ToString())
     $Sheet.Writer.Dispose()
+}
+
+function Expand-WarningColumns {
+    # 分析・一覧とも行データの位置 8 が本文。既存列の位置と 1 件 1 行の対応を保つ。
+    param($Rows, [object[]]$Columns, [ref]$Note)
+    $limit = $script:ExcelMaxCellChars
+    $extra = 0
+    $split = @{}
+    for ($i = 0; $i -lt $Rows.Count; $i++) {
+        $text = [string]$Rows[$i][8]
+        if ($text.Length -le $limit) { continue }
+        $parts = [System.Collections.Generic.List[string]]::new()
+        for ($offset = 0; $offset -lt $text.Length; $offset += $length) {
+            $length = [Math]::Min($limit, $text.Length - $offset)
+            if ($offset + $length -lt $text.Length -and [char]::IsHighSurrogate($text[$offset + $length - 1])) { $length-- }
+            $parts.Add($text.Substring($offset, $length))
+        }
+        $extra = [Math]::Max($extra, $parts.Count - 1)
+        $split[$i] = $parts
+    }
+    if ($extra -eq 0) { return , $Columns }
+    $Note.Value = '※ 1 セルに収まらない警告は、同じ行の右端にある「警告の内容 (続き 2)」以降の列に続きます。'
+    if ($Columns.Length + $extra -gt $script:ColNames.Length) { throw '警告の全文が出力可能な列数を超えています。' }
+    $width = $Rows[0].Length
+    for ($k = 0; $k -lt $extra; $k++) {
+        $Columns += @{ H = ('警告の内容 (続き {0})' -f ($k + 2)); W = 60; S = $script:S_WRAP; I = ($width + $k) }
+    }
+    for ($i = 0; $i -lt $Rows.Count; $i++) {
+        $row = [object[]]::new($width + $extra)
+        [Array]::Copy($Rows[$i], $row, $width)
+        if ($split.ContainsKey($i)) {
+            $parts = $split[$i]
+            $row[8] = $parts[0]
+            for ($k = 1; $k -lt $parts.Count; $k++) { $row[$width + $k - 1] = $parts[$k] }
+        }
+        $Rows[$i] = $row
+    }
+    return , $Columns
 }
 
 function Write-TableSheet {
@@ -9525,11 +9634,26 @@ function Resolve-TaskIpMap {
     }
 }
 
+function Get-TaskCapacityText {
+    param($serviceConfig, [string]$Container)
+    $part = $serviceConfig[$Container]
+    return ('タスク {0:N0} ユニット ({1} vCPU)、{2:N0} MiB ({3} GiB) ／ {4} {5} vCPU、{6} GiB' -f
+        $serviceConfig.CpuUnits, ($serviceConfig.CpuUnits / 1024), $serviceConfig.MemoryMiB, ($serviceConfig.MemoryMiB / 1024), $Container, $part.VCpu, $part.MemoryGiB)
+}
+
 function Get-TaskFindingText {
     # 所見 (状況の説明)
     param($G)
     $lines = New-Object System.Collections.Generic.List[string]
     $p = $G.Peak
+    $lines.Add($script:RoutingNote)
+    $serviceConfig = $script:ReportServices[$G.Service]
+    if ($null -ne $serviceConfig) {
+        $lines.Add(('割り当ての前提　{0}。ピーク時の CPU・メモリ使用量と照合してください。' -f (Get-TaskCapacityText $serviceConfig $G.Container)))
+    }
+    if ($script:ReportConfig.Algorithm -notin 'ラウンドロビン', 'round_robin') {
+        $lines.Add('均等配分との比較は参考値です。選択した振り分け方式で想定する配分と照合してください。')
+    }
     $ph = $G.PeakHour
     # 分散の状況
     if ($G.N -le 1) {
@@ -10510,8 +10634,14 @@ function Write-TaskEcsSheet {
     $r += 2
     Write-TaskSection $sheet $r '■ CloudWatch での確認方法' $nc
     $guide = New-Object System.Collections.Generic.List[object]
+    $guide.Add(@('タスク配置と振り分け', $script:RoutingNote))
     $guide.Add(@('タスクごとの CPU・メモリ', 'Container Insights のパフォーマンスログ (ロググループ /aws/ecs/containerinsights/<クラスター名>/performance) を CloudWatch Logs Insights で検索します。標準の Container Insights では、タスク単位の値はメトリクスではなく、このログの Type = "Task" の行 (TaskId・CpuUtilized・MemoryUtilized) で確認します。拡張オブザーバビリティを有効にしている場合は、ECS/ContainerInsights のタスク単位のメトリクスでも確認できます。'))
     foreach ($g in $primary) {
+        $serviceConfig = $script:ReportServices[$g.Service]
+        if ($null -ne $serviceConfig) {
+            $guide.Add(@(('{0} / {1} の割り当て' -f $g.Service, $g.Container),
+                ((Get-TaskCapacityText $serviceConfig $g.Container) + ' (構成前提)。タスクとコンテナを区別し、実際の割り当てが取得できる場合はそちらを基準にしてください。')))
+        }
         $ids = New-Object System.Collections.Generic.List[string]
         foreach ($t in $g.Tasks) {
             $id = Get-TaskIdText $t
@@ -10876,6 +11006,7 @@ function Write-MwAccessSheets {
     Write-XlsxRow $sheet 1 @('ミドルウェア アクセスログ集計 (JMeter / ヘルスチェック / 通常リクエスト)') @($script:S_TITLE) 27
     Write-XlsxRow $sheet 2 @(('{0} ／ 対象 access_log {1:N0} ファイル ／ 合計 {2:N0} リクエスト (JMeter {3:N0} / ヘルスチェック {4:N0} / 通常リクエスト {5:N0})' -f $script:scopeNote, $script:mwAccessFiles.Length, $script:MwAccessTotal, $script:MwAccessCatTotals[0], $script:MwAccessCatTotals[1], $script:MwAccessCatTotals[2])) @($script:S_NOTE)
     Write-XlsxRow $sheet 3 @(('分類基準: ヘルスチェック = {0} またはリクエストパス {1} (JMeter の User-Agent を除く) ／ JMeter = User-Agent に {2} または JMeter を含む行 ／ 通常リクエスト = それ以外の行 ／ その他・不明 = 1xx またはステータス不明 ／ IP別・時間帯別・詳細集計シートで各区分をオートフィルターで絞り込めます。' -f $script:TaskHealthWord, $script:MwAccessHealthPath, $script:MwAccessJmeterWord)) @($script:S_NOTE)
+    Write-XlsxRow $sheet 4 @($script:RoutingNote) @($script:S_NOTE)
 
     # ■ リクエスト区分別サマリー
     $r = 5
@@ -14520,6 +14651,7 @@ try {
                             }
                             if ($null -ne $cls) {
                                 $pActive = $true; $pMax = $MaxContLinesEvent
+                                if ($cls -eq 'WARN') { $pMax = [int]::MaxValue }
                             }
                             elseif ($needSql -and $ReSqlHint.IsMatch($line)) {
                                 $pActive = $true; $pMax = $MaxContLinesSql
@@ -14576,11 +14708,16 @@ try {
                                         $jstack = ''
                                         $x = $ReJsonStack.Match($line)
                                         if ($x.Success) { $jstack = (ConvertFrom-JsonEscaped $x.Groups['v'].Value).Replace("`r", '') }
-                                        $jlines = $jmsg.Replace("`r", '').Split("`n")
-                                        $jhead = $jlines[0].Trim()
-                                        if ($jlines.Length -gt 1) {
-                                            $jrest = [string]::Join("`n", $jlines, 1, $jlines.Length - 1)
-                                            if ($jstack.Length -gt 0) { $jstack = $jrest + "`n" + $jstack } else { $jstack = $jrest }
+                                        if ($cls -eq 'WARN') {
+                                            $jhead = $jmsg.Replace("`r`n", "`n").Replace("`r", "`n")
+                                        }
+                                        else {
+                                            $jlines = $jmsg.Replace("`r", '').Split("`n")
+                                            $jhead = $jlines[0].Trim()
+                                            if ($jlines.Length -gt 1) {
+                                                $jrest = [string]::Join("`n", $jlines, 1, $jlines.Length - 1)
+                                                if ($jstack.Length -gt 0) { $jstack = $jrest + "`n" + $jstack } else { $jstack = $jrest }
+                                            }
                                         }
                                         Write-EventRecord $time $lv $cls $lineNo $jlogger $jhead $jstack $lineNo $jthread ''
                                     }
@@ -14631,6 +14768,7 @@ try {
 
                             if ($null -ne $cls) {
                                 $pActive = $true; $pMax = $MaxContLinesEvent
+                                if ($cls -eq 'WARN') { $pMax = [int]::MaxValue }
                             }
                             elseif ($needSql -and $ReSqlHint.IsMatch($line)) {
                                 $pActive = $true; $pMax = $MaxContLinesSql
@@ -14672,6 +14810,9 @@ try {
                                 $pCont.Clear()
                             }
                             elseif ($pActive) {
+                                if ($pClass -eq 'WARN' -and $pMax -eq [int]::MaxValue -and $ReStackCont.IsMatch($line)) {
+                                    $pMax = $pCont.Count + $MaxContLinesEvent
+                                }
                                 if ($pCont.Count -lt $pMax) { $pCont.Add($line) }
                                 elseif ($null -ne $pClass -and $pCont.Count -lt ($pMax + 10) -and $line.StartsWith('Caused by:', [System.StringComparison]::Ordinal)) {
                                     # 保持上限を超えた後も根本原因 (Caused by) の行は残す
@@ -15451,6 +15592,10 @@ function Get-LogReportNotes {
         elseif ($lkLeak -gt 0) {
             $gcText += (' メモリリーク (GC 後ヒープの増加傾向) の判定は、{0}です (「{1}」シートを参照)。' -f ($lkParts.ToArray() -join '、'), $GcSheetFindings)
         }
+        $supplemented = @($script:GcJvms | Where-Object { $_.HeapMaxConfigured -or $_.HeapInitConfigured }).Count
+        if ($supplemented -gt 0) {
+            $gcText += (' {0} 個の JVM で、ログにない初期または最大ヒープを構成前提で補いました。採用値は GC分析・GC考察を参照してください。' -f $supplemented)
+        }
     }
     $overview.Add(@('GC', $gcText, ($gcCrit -gt 0 -or $gcWarn -gt 0)))
 
@@ -15571,6 +15716,8 @@ function Get-LogReportNotes {
             $names = @($taskSkew | ForEach-Object { '{0} / {1} ({2})' -f $_.Container, $_.Service, $_.SrcShort })
             $taskText += (' 偏りあり: {0}。' -f ($names -join '、'))
         }
+        $taskText += " $script:RoutingNote。"
+        if ($script:ReportConfig.Algorithm -notin 'ラウンドロビン', 'round_robin') { $taskText += ' 均等配分からの偏りは参考値です。' }
     }
     $overview.Add(@('タスク負荷', $taskText, ($taskSkew.Length -gt 0)))
 
@@ -15728,6 +15875,34 @@ function Write-LogWorkbook {
         $valueStyle = $S_WRAP
         if ($note[2]) { $valueStyle = $S_ALERT_B }
         Write-XlsxRow $sheet $r @($note[0], $note[1], $null, $null, $null, $null, $null, $null) @($S_LABEL, $valueStyle, $S_WRAP, $S_WRAP, $S_WRAP, $S_WRAP, $S_WRAP, $S_WRAP) (Get-NoteHeight $note[1] 112.0 ($valueStyle -eq $S_ALERT_B))
+        $merges.Add(('B{0}:H{0}' -f $r))
+    }
+
+    $r += 2
+    Write-TaskSection $sheet $r '■ 評価の前提 (ログから確認できる項目はログの値を優先)' 8
+    $assumptions = [System.Collections.Generic.List[object]]::new()
+    $assumptions.Add(@('タスク配置と振り分け', $script:RoutingNote))
+    foreach ($s in $scopeServices) {
+        $serviceConfig = $script:ReportServices[$s]
+        if ($null -eq $serviceConfig) {
+            $assumptions.Add(@($s, 'サービス固有の割り当ては未設定です。'))
+            continue
+        }
+        foreach ($c in $scopeContainers) {
+            if (-not $fileCounts[$c + '|' + $s]) { continue }
+            $part = $serviceConfig[$c]
+            $assumptions.Add(@(("$s / $c"), ('{0} ／ ヒープ INIT {1}m、MAX {2}m' -f
+                (Get-TaskCapacityText $serviceConfig $c), $part.InitMiB, $part.MaxMiB)))
+        }
+    }
+    $assumptions.Add(@('Java・ヒープ指定', ('{0} ／ {1}' -f $ReportConfig.Java, $ReportConfig.HeapOptions)))
+    $assumptions.Add(@('RDS Proxy', $ReportConfig.Proxy))
+    $assumptions.Add(@('DB エンジン', ('{0} ／ グローバルデータベース: {1}' -f $ReportConfig.Engine, $ReportConfig.GlobalDatabase)))
+    $assumptions.Add(@('プライマリ', $ReportConfig.Primary))
+    $assumptions.Add(@('セカンダリ', $ReportConfig.Secondary))
+    foreach ($item in $assumptions) {
+        $r++
+        Write-XlsxRow $sheet $r @($item[0], $item[1], $null, $null, $null, $null, $null, $null) @($S_LABEL, $S_WRAP, $S_WRAP, $S_WRAP, $S_WRAP, $S_WRAP, $S_WRAP, $S_WRAP) (Get-NoteHeight $item[1])
         $merges.Add(('B{0}:H{0}' -f $r))
     }
 
@@ -16366,6 +16541,8 @@ function Write-LogWorkbook {
         $kp = $kc.Key.Split('|')
         $grpRows = Get-AnalysisRows @($script:Groups.Values | Where-Object { $_.Kind -eq $kp[0] -and $_.Class -eq $kp[1] })
         $cols = Get-AnalysisColumns $kc.Word
+        $warnNote = ''
+        if ($kp[1] -eq 'WARN') { $cols = Expand-WarningColumns $grpRows $cols ([ref]$warnNote) }
         $note = ('{0} ／ {1:N0} 件 ({2:N0} 種類) ／ 同種のメッセージを集約し、件数の多い順に表示' -f $scopeNote, $total, $grpRows.Count)
         if ($merged) {
             $cols = Get-AnalysisColumns $kc.Word ($kc.Word + 'の内容 (代表メッセージ: スタックトレースの先頭行)')
@@ -16373,12 +16550,14 @@ function Write-LogWorkbook {
             Write-TableSheet -Zip $xlsx -Name $MwErrMergedAnalysis -Title ($kc.Long + '分析 (1 行マージ後)') -Note $note -NoteIsAlert $false -Columns $cols -Rows $grpRows -Note2 $note2
         }
         else {
-            Write-TableSheet -Zip $xlsx -Name ($kc.Sheet + '分析') -Title ($kc.Long + '分析') -Note $note -NoteIsAlert $false -Columns $cols -Rows $grpRows
+            Write-TableSheet -Zip $xlsx -Name ($kc.Sheet + '分析') -Title ($kc.Long + '分析') -Note $note -NoteIsAlert $false -Columns $cols -Rows $grpRows -Note2 $warnNote
         }
 
         # --- 一覧シート (発生 1 件ごと・時刻順) ---
         if ($merged) { $items = Get-TimeSortedRows $script:Details[$kc.Key] 19 } else { $items = Get-TimeSortedRows $script:Details[$kc.Key] }
         $cols = Get-ListColumns $kc.Word $kc.IsMw $merged
+        $warnNote = ''
+        if ($kp[1] -eq 'WARN') { $cols = Expand-WarningColumns $items $cols ([ref]$warnNote) }
         $noteAlert = $false
         if ($total -gt $items.Length) {
             $note = ('{0} ／ 注意: {1:N0} 件のうち {2:N0} 件のみ出力 (上限 -MaxDetailRows。全件の傾向は分析シートを参照)' -f $scopeNote, $total, $items.Length)
@@ -16392,7 +16571,7 @@ function Write-LogWorkbook {
             Write-TableSheet -Zip $xlsx -Name $MwErrMergedList -Title ($kc.Long + '一覧 (1 行マージ後)') -Note $note -NoteIsAlert $noteAlert -Columns $cols -Rows $items -Note2 $note2
         }
         else {
-            Write-TableSheet -Zip $xlsx -Name ($kc.Sheet + '一覧') -Title ($kc.Long + '一覧') -Note $note -NoteIsAlert $noteAlert -Columns $cols -Rows $items
+            Write-TableSheet -Zip $xlsx -Name ($kc.Sheet + '一覧') -Title ($kc.Long + '一覧') -Note $note -NoteIsAlert $noteAlert -Columns $cols -Rows $items -Note2 $warnNote
         }
     }
     } # end if ($script:optCore)
@@ -16417,6 +16596,7 @@ function Write-LogWorkbook {
             $lifeText = ('起動 {0} 回 / 再起動 {1} 回 / 停止 {2} 回' -f $j.Starts.Count, $j.Restarts.Count, $j.Exits.Count)
             $heapNote = '設定値'
             if ($j.HeapMaxEstimated) { $heapNote = '推定 (確保済みの最大値)' } elseif ([double]::IsNaN($j.HeapMax)) { $heapNote = '不明' }
+            elseif ($j.HeapMaxConfigured) { $heapNote = '構成前提' }
             $liveRatio = [double]::NaN
             if (-not [double]::IsNaN($st.LiveMax) -and -not [double]::IsNaN($j.HeapMax) -and $j.HeapMax -gt 0) { $liveRatio = $st.LiveMax / $j.HeapMax * 100 }
             $fail = $st.Evac + $st.PromoFail + $st.CmFail + $st.MarkAbort
@@ -16532,7 +16712,7 @@ function Write-LogWorkbook {
         $sevSum = @(0, 0, 0, 0)
         foreach ($x in $fRows) { $sevSum[$x.Sev]++ }
         $note = ('{0} ／ 所見 {1:N0} 件 (重大 {2:N0} / 警告 {3:N0} / 注意 {4:N0} / 情報 {5:N0}) ／ 重要度の高い順' -f $gcScopeNote, $fRows.Count, $sevSum[3], $sevSum[2], $sevSum[1], $sevSum[0])
-        $note2 = ('※ 判定は GC ログの値に基づく目安です。判定基準は「{0}」シートを参照してください。同じ時刻のミドルウェアログ ({1}) やアクセス状況とあわせて確認してください。' -f $GcSheetGuide, $MwErrMergedList)
+        $note2 = ('※ GC ログの値を優先し、最大ヒープを構成前提で補った場合は明記します。判定基準は「{0}」シートを参照してください。同じ時刻のミドルウェアログ ({1}) やアクセス状況とあわせて確認してください。' -f $GcSheetGuide, $MwErrMergedList)
         Write-TableSheet -Zip $xlsx -Name $GcSheetFindings -Title 'GC 所見 (状況の説明)' -Note $note -NoteIsAlert ($sevSum[3] -gt 0) -Columns $cols -Rows $rows -Note2 $note2
 
         # --- GC考察: JVM ごと・観点ごとの判定 (根拠の数値・しきい値・考察・確認と対応) ---
@@ -16559,7 +16739,7 @@ function Write-LogWorkbook {
             @{ H = '確認・対応'; W = 50; S = $S_WRAP; I = 9 }
         )
         $note = ('{0} ／ {1:N0} 観点 (重大 {2:N0} / 警告 {3:N0} / 注意 {4:N0} / 良好 {5:N0} / 評価不可 {6:N0}) ／ JVM ごとに観点の順' -f $gcScopeNote, $insRows.Count, $insCnt[4], $insCnt[3], $insCnt[2], $insCnt[1], $insCnt[0])
-        $note2 = ('※ 判定は GC ログの値と「判定のしきい値」(-GcRuleFile・-GcPauseTargetMs で変更可。GC所見と共通の項目は同じ基準) に基づく目安です。「評価不可」は根拠となるログの項目がない観点で、必要なログの設定を「確認・対応」に示します。区間の値は{0}ごとの集計です。' -f $gcUnitText)
+        $note2 = ('※ GC ログを優先し、構成で補った項目は「前提」と明記します。判定のしきい値は -GcRuleFile・-GcPauseTargetMs で変更できます。「評価不可」の場合は「確認・対応」を参照してください。区間の値は{0}ごとの集計です。' -f $gcUnitText)
         Write-TableSheet -Zip $xlsx -Name $GcSheetInsight -Title 'GC 考察 (観点ごとの判定と根拠)' -Note $note -NoteIsAlert ($insCnt[4] -gt 0) -Columns $cols -Rows $insRows -Note2 $note2
 
 
@@ -16733,7 +16913,7 @@ function Write-LogWorkbook {
             # 選んだ JVM の概要 (JVM 一覧から取り出す)
             $lr = ('$' + '{0}$' + $jr1 + ':$' + '{0}$' + $jrN)
             $infoF = ('"GC 方式: "&INDEX({0},GcJvmNo)&"　最大ヒープ: "&INDEX({1},GcJvmNo)&"　ログ期間: "&INDEX({2},GcJvmNo)&"　総合評価: "&INDEX({3},GcJvmNo)&"　主な所見: "&INDEX({4},GcJvmNo)' -f ($lr -f 'I'), ($lr -f 'K'), ($lr -f 'M'), ($lr -f 'Q'), ($lr -f 'T'))
-            $heapText = { param($j) if ([double]::IsNaN($j.HeapMax)) { '不明' } elseif ($j.HeapMaxEstimated) { '{0} MB (推定)' -f (Format-GcNum $j.HeapMax 0) } else { '{0} MB' -f (Format-GcNum $j.HeapMax 0) } }
+            $heapText = { param($j) if ([double]::IsNaN($j.HeapMax)) { '不明' } elseif ($j.HeapMaxEstimated) { '{0} MB (推定)' -f (Format-GcNum $j.HeapMax 0) } elseif ($j.HeapMaxConfigured) { '{0} MB (構成前提)' -f (Format-GcNum $j.HeapMax 0) } else { '{0} MB' -f (Format-GcNum $j.HeapMax 0) } }
             $periodText = { param($j) '{0} ～ {1}' -f ([datetime]::new($j.First)).ToString('yyyy/MM/dd HH:mm'), ([datetime]::new($j.Last)).ToString('yyyy/MM/dd HH:mm') }
             $topText = { param($j) $t = @($j.Findings | Where-Object { $_[0] -ge $SevNote } | Sort-Object @{ Expression = { $_[0] }; Descending = $true } | Select-Object -First 2 | ForEach-Object { $_[1] }); if ($t.Length -eq 0) { 'なし' } else { $t -join ' / ' } }
             $infoV = ('GC 方式: {0}　最大ヒープ: {1}　ログ期間: {2}　総合評価: {3}　主な所見: {4}' -f $initJvm.Gc, (& $heapText $initJvm), (& $periodText $initJvm), (Get-GcAssessText $initJvm), (& $topText $initJvm))
@@ -17130,7 +17310,7 @@ function Write-LogWorkbook {
             @('指標', '生存データ量の推定', ('最後に JVM が起動してからの、{0} 分ごとの GC 後ヒープの最小値のうち最大の値です。その時点でアプリケーションが保持しているデータ量の目安です。' -f $GcBaselineMinutes), '最大ヒープの 70% 以上で「警告」、85% 以上で「重大」 (空きが少なく、GC の頻発・Full GC・OutOfMemoryError につながる)。'),
             @('指標', '増加傾向', ('最後に JVM が起動してからの {0} 分ごとの GC 後ヒープの最小値の回帰直線の傾き (MB/時) と決定係数 (R²) です。生存データが時間とともに増え続けている場合は、メモリリークの可能性があります。GC分析の「増加傾向」には、判定に使える (8 区間以上・2 時間以上) 回帰直線で R² が 0.6 以上の場合だけ傾きを表示します。' -f $GcBaselineMinutes), '2 時間以上・8 点以上で算出。R² が 0.6 以上で増加量が最大ヒープの 5% (最低 20 MB) 以上の場合に「警告」、24 時間以内に最大ヒープの 90% に達するペースの場合は「重大」。'),
             @('指標', 'メモリリークの判定', '増加傾向による判定の結果です (GC分析・GC所見・GCグラフ・GC考察で同じ結果)。「警告 / 重大 (増加傾向あり)」「注意 (増加の兆候あり・情報不足で判定不可)」「判定不可 (情報不足)」「判定不可 (記録なし)」「増加傾向なし」のいずれかです。判定できない場合も、GC所見に「メモリリークの判定 (判定不可)」として理由と必要なログを書きます (総合評価が良好でも、メモリリークがないとは言えません)。', ('判定に必要な情報: 最後の JVM の起動以降に {0} 分の区間 8 区間以上・2 時間以上。足りない場合でも、4 区間以上の暫定の回帰直線で傾きが正・R² 0.6 以上・増加量 5 MB (しきい値の 10%) 以上、かつこのペースで 24 時間以内の記録で増加量がしきい値に達するときは「注意」(増加の兆候。判定に必要な情報が不足)。判定できる期間でも増加量がしきい値未満で、同じ条件を満たす場合も「注意」(判定に必要な期間が不足)。Old 領域を回収する GC (Full GC・Mixed GC・並行サイクル) がない期間の増加は、回収前の不要なオブジェクトの可能性もある旨を添えます。' -f $GcBaselineMinutes)),
-            @('指標', 'ヒープ容量 / 最大ヒープ', 'ヒープ容量は JVM が OS から確保しているヒープの大きさ (コミット済み)、最大ヒープは -Xmx などで設定した上限です。ヒープ容量は最大ヒープまで自動で拡張します。', '最大ヒープは GC ログの Heap Max Capacity・CommandLine flags (-XX:MaxHeapSize) から取得。確認できない場合は、確保済みのヒープ容量の最大値で代用 (推定)。'),
+            @('指標', 'ヒープ容量 / 最大ヒープ', 'ヒープ容量は JVM が OS から確保しているヒープの大きさ (コミット済み)、最大ヒープは -Xmx などで設定した上限です。', '最大ヒープは GC ログの Heap Max Capacity・CommandLine flags 等を優先。値がない場合はサービス・コンテナ別の構成前提を使い、未設定または観測値と矛盾する場合は確保済み容量の最大値で代用 (推定)。'),
             @('指標', '割り当て速度', '連続する停止で、前回の GC 後から今回の GC 前までのヒープ使用量の増分を実測間隔の秒数で割った推定値 (MB/秒) です。再起動・欠測・同時刻の対は使いません。', '平均 1,000 MB/秒以上で「注意」。並行回収がある場合は、実際の割り当て量より小さくなることがあります。'),
             @('指標', '昇格速度', 'Young GC で Old 領域へ昇格した量の推定値を、昇格量と割り当て量が両方分かる間隔の秒数で割った値 (MB/秒) です。', '同じ間隔の割り当て量に占める昇格量が 20% 以上 (昇格量 100 MB 以上・割り当て速度 1 MB/秒以上) で「注意」。'),
             @('指標', 'Humongous', 'G1 GC で、リージョンサイズの半分以上の大きなオブジェクトです。Old 領域に直接割り当てられ、断片化や Full GC の原因になります。', 'Humongous の割り当てによる GC が 10 回以上 (または Young GC の 5% 以上)、または Humongous 領域が最大ヒープの 10% 以上で「注意」(25% 以上で「警告」)。'),
@@ -17203,7 +17383,7 @@ function Write-LogWorkbook {
     else {
         $note = ('{0} ／ {1:N0} 件 ／ 出力時刻順 (アプリケーションログ・ミドルウェアログの両方から抽出)' -f $scopeNote, $script:SqlTotal) + $bindNote
     }
-    Write-TableSheet -Zip $xlsx -Name 'SQL一覧' -Title 'SQL クエリ一覧' -Note $note -NoteIsAlert $noteAlert -Columns $cols -Rows $items
+    Write-TableSheet -Zip $xlsx -Name 'SQL一覧' -Title 'SQL クエリ一覧' -Note $note -NoteIsAlert $noteAlert -Columns $cols -Rows $items -Note2 $script:DatabaseNote
 
     # ===== SQL集計 =====
     $rows = New-Object 'System.Collections.Generic.List[object[]]'
@@ -17221,7 +17401,7 @@ function Write-LogWorkbook {
         @{ H = ('SQL クエリ' + "`n" + '(代表ログの SQL を実際の値で表示)'); W = 130; S = $S_WRAP; I = 6 }
     )
     $note = ('{0} ／ {1:N0} 種類 (延べ {2:N0} 件) ／ リテラル値の違いを除いて同一の SQL を集約し、出力回数の多い順に表示 (パラメーター ? を実値に置き換えた SQL は、置き換える前の SQL で集約)' -f $scopeNote, $script:SqlGroups.Count, $script:SqlTotal)
-    Write-TableSheet -Zip $xlsx -Name 'SQL集計' -Title 'SQL クエリ集計' -Note $note -NoteIsAlert $false -Columns $cols -Rows $rows
+    Write-TableSheet -Zip $xlsx -Name 'SQL集計' -Title 'SQL クエリ集計' -Note $note -NoteIsAlert $false -Columns $cols -Rows $rows -Note2 $script:DatabaseNote
     } # end if ($script:optSql)
 
     # ===== tracelog抽出・tracelog_XML一覧 =====

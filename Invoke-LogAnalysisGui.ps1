@@ -21,6 +21,8 @@
         一覧に出力するのは、tracelog_XML一覧は ErrorFlag が 0 以外、accesslog一覧は CA_ERRORFLG が 0 以外の行だけです
         (出力上限と推定行数は、その行数についての値です)。
         一覧の条件や出力上限にかかわらず、概要シート (ErrorFlag / CA_ERRORFLG の時間帯別件数分布) は正常な行を含む全件で集計します。
+      - [実行] のあとに、サービスごとのタスク・コンテナ・ヒープの割り当てと、配置・Java・DB の前提を確認・変更できます。
+        GC ログの設定値を優先し、不明な項目にこの設定を使用します (Invoke-LogAnalysis.ps1 の -ReportConfiguration)。
       - 「ログを読み込んだあとに、対象期間の開始時刻を確認・変更する」(既定: チェックあり) をチェックして実行すると、
         ログを読み込んで終了時刻 (出力対象のログのタイムスタンプの最大値。変更できません) が決まったあとに、開始時刻を確認・変更する
         ダイアログを表示します (Invoke-LogAnalysis.ps1 の -StartTimeSelector / -AnalysisStart)。既定の開始時刻はログの終了日の 0:00 です。
@@ -77,6 +79,7 @@ $ColorSheetLabel = [System.Drawing.ColorTranslator]::FromHtml('#4A5568')
 $script:Ui = @{}               # 画面の部品
 $script:State = @{
     Inventory     = $null      # 選んだ zip ファイル内のログのファイル数 (Get-ZipLogInventory の結果)
+    ReportConfiguration = $null  # 前回確定したレポートの前提 (この画面を開いている間だけ保持)
     ListSamples   = $null      # 一覧の行数の推定用に読んだ tracelog / accesslog の情報 (Get-ZipListSamples の結果。zip ファイルを選び直すと読み直す)
     Populating    = $false     # ECS サービスの一覧を作り直している間は、チェックの変更を無視する
     Loading       = $false     # 画面を表示し終えるまでは、チェックの変更を無視する (一覧の作成中に途中の状態でイベントが発生するため)
@@ -1396,6 +1399,7 @@ function Get-RunRequest {
     if ($ui.TraceXmlLimit.SelectedIndex -ge 0) { $traceLimitText = [string]$ui.TraceXmlLimit.SelectedItem }
     if ($ui.AccessXmlLimit.SelectedIndex -ge 0) { $accessLimitText = [string]$ui.AccessXmlLimit.SelectedItem }
     return [pscustomobject]@{
+        ReportConfiguration = $script:State.ReportConfiguration
         ZipPath = $zip; Containers = $contParam; Services = $svcParam; OutputDir = $out
         MaxTraceXmlRows = $traceLimit; TraceLimitText = $traceLimitText
         MaxAccessRows = $accessLimit; AccessLimitText = $accessLimitText
@@ -1409,9 +1413,136 @@ function Get-RunRequest {
     }
 }
 
+function New-ReportInput {
+    param($Editor, $Values, [string]$Key, [string]$Label)
+    $box = New-Object System.Windows.Forms.TextBox
+    $box.AccessibleName = $Label
+    $box.Dock = [System.Windows.Forms.DockStyle]::Fill
+    $box.Text = [string]$Values[$Key]
+    $Editor.Inputs.Add(@{ Box = $box; Values = $Values; Key = $Key })
+    return $box
+}
+
+function Get-ReportDialogConfiguration {
+    param($Dialog)
+    foreach ($field in $Dialog.Tag.Inputs) { $field.Values[$field.Key] = $field.Box.Text }
+    return Resolve-ReportConfiguration $Dialog.Tag.Config
+}
+
+function Update-TaskUnitLabel {
+    param($Box)
+    $n = 0
+    $Box.Tag.Text = ''
+    if ([int]::TryParse($Box.Text, [ref]$n) -and $n -gt 0) {
+        $Box.Tag.Text = ('{0} {1}' -f ($n / 1024), $Box.Tag.Name)
+    }
+}
+
+function New-ReportDialog {
+    param($Previous)
+    $editor = @{
+        Config = (Resolve-ReportConfiguration $Previous)
+        Inputs = [System.Collections.Generic.List[object]]::new()
+        Result = $null
+    }
+    $dialog = New-Object System.Windows.Forms.Form
+    $dialog.Name = 'ReportDialog'
+    $dialog.Tag = $editor
+    $dialog.Text = 'レポート作成 － 評価・概要の前提'
+    $dialog.Font = $script:Ui.Form.Font
+    $dialog.BackColor = [System.Drawing.Color]::White
+    $dialog.StartPosition = [System.Windows.Forms.FormStartPosition]::CenterParent
+    $dialog.AutoScaleMode = [System.Windows.Forms.AutoScaleMode]::None
+    $em = $script:Ui.Em
+    $area = [System.Windows.Forms.Screen]::FromControl($script:Ui.Form).WorkingArea
+    $dialog.ClientSize = [System.Drawing.Size]::new([Math]::Min($em * 54, $area.Width - 4 * $em), [Math]::Min($em * 46, $area.Height - 5 * $em))
+    $scroll = New-Object System.Windows.Forms.Panel
+    $scroll.Dock = [System.Windows.Forms.DockStyle]::Fill
+    $scroll.AutoScroll = $true
+    $dialog.Controls.Add($scroll)
+    $buttons = New-Object System.Windows.Forms.FlowLayoutPanel
+    $buttons.FlowDirection = [System.Windows.Forms.FlowDirection]::RightToLeft
+    $buttons.Dock = [System.Windows.Forms.DockStyle]::Bottom
+    $buttons.AutoSize = $true
+    $dialog.Controls.Add($buttons)
+    $ok = New-Button 'この内容で解析する' 'ReportOk' ($em * 9)
+    $back = New-Button '戻る' 'ReportBack' ($em * 5)
+    $back.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
+    $buttons.Controls.Add($ok)
+    $buttons.Controls.Add($back)
+    $dialog.CancelButton = $back
+    $dialog.AcceptButton = $ok
+    $ok.Add_Click({
+            $dlg = $this.FindForm()
+            try { $dlg.Tag.Result = Get-ReportDialogConfiguration $dlg }
+            catch {
+                [void][System.Windows.Forms.MessageBox]::Show($dlg, $_.Exception.Message, 'レポートの前提', 'OK', 'Warning')
+                return
+            }
+            $dlg.DialogResult = [System.Windows.Forms.DialogResult]::OK
+        })
+
+    $width = 50 * $em
+    $grid = New-Grid @($width) 'ReportSettings'
+    $grid.Location = [System.Drawing.Point]::new($em, [int]($em / 2))
+    $grid.SuspendLayout()
+    Add-GridRow $grid @((New-Label 'ログの値を優先し、不明な項目に以下の設定を使います。サービス名は ZIP 内のフォルダー名に合わせてください。' $null $ColorAccent 0 $width))
+    $table = New-Grid @(($em * 14), ($em * 9), ($em * 9), ($em * 9), ($em * 9)) 'ServiceSettings'
+    $header = @((New-Label 'ECS サービス' $null $ColorAccent))
+    foreach ($id in $ReportServiceLabels.Keys) { $header += New-Label $ReportServiceLabels[$id] $null $ColorAccent }
+    Add-GridRow $table $header
+    $labels = [ordered]@{ Name = 'ログ内サービス名'; CpuUnits = 'タスク CPU (ユニット)'; MemoryMiB = 'タスクメモリ (MiB)' }
+    foreach ($side in $KnownContainers) {
+        $labels["$side.VCpu"] = "$side  CPU (vCPU)"
+        $labels["$side.MemoryGiB"] = "$side  メモリ (GiB)"
+        $labels["$side.InitMiB"] = "$side  ヒープ INIT (MiB)"
+        $labels["$side.MaxMiB"] = "$side  ヒープ MAX (MiB)"
+    }
+    foreach ($item in $labels.Keys) {
+        $cells = @((New-Label $labels[$item] $null $null 4))
+        $path = $item.Split('.')
+        foreach ($id in $ReportServiceLabels.Keys) {
+            $values = $editor.Config.Services[$id]
+            if ($path.Length -eq 2) { $values = $values[$path[0]] }
+            $cells += New-ReportInput $editor $values $path[-1] "$id $($labels[$item])"
+        }
+        Add-GridRow $table $cells
+        if ($item -in 'CpuUnits', 'MemoryMiB') {
+            $unit = if ($item -eq 'CpuUnits') { 'vCPU' } else { 'GiB' }
+            $converted = @($null)
+            foreach ($box in $cells[1..$ReportServiceLabels.Count]) {
+                $box.Tag = New-Label '' $null $ColorMuted
+                $box.Tag.Name = $unit
+                $box.Add_TextChanged({ Update-TaskUnitLabel $this })
+                Update-TaskUnitLabel $box
+                $converted += $box.Tag
+            }
+            Add-GridRow $table $converted
+        }
+    }
+    Add-GridRow $grid @($table)
+    Add-GridRow $grid @((New-Label '共通設定' $null $ColorAccent ([int]($em / 2))))
+    $common = New-Grid @(($em * 14), ($em * 36)) 'SharedSettings'
+    foreach ($key in $ReportFieldLabels.Keys) {
+        $label = $ReportFieldLabels[$key]
+        Add-GridRow $common @((New-Label $label $null $null 4), (New-ReportInput $editor $editor.Config $key $label))
+    }
+    Add-GridRow $grid @($common)
+    $grid.ResumeLayout()
+    $scroll.Controls.Add($grid)
+    return $dialog
+}
+
 function Invoke-RunClick {
     $request = Get-RunRequest
     if ($null -eq $request) { return }
+    $dialog = New-ReportDialog $request.ReportConfiguration
+    try {
+        if ($dialog.ShowDialog($script:Ui.Form) -ne [System.Windows.Forms.DialogResult]::OK) { return }
+        $request.ReportConfiguration = $dialog.Tag.Result
+        $script:State.ReportConfiguration = $dialog.Tag.Result
+    }
+    finally { $dialog.Dispose() }
     $script:State.Request = $request
     $script:Ui.Form.DialogResult = [System.Windows.Forms.DialogResult]::OK    # 画面を閉じて解析を始める
 }
@@ -1622,6 +1753,7 @@ function Invoke-AnalysisRun {
         Service    = $Request.Services
         Section    = $Request.Sections
         OutputPath = $Request.OutputDir
+        ReportConfiguration = $Request.ReportConfiguration
         PassThru   = $true
     }
     if ($Request.AskStartTime) { $params['StartTimeSelector'] = $script:StartTimeDialog }
