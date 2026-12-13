@@ -1150,7 +1150,7 @@ continuation NEEDLE
     # -EstimateListTime: 推定行数と出力上限ごとの処理時間の目安を表示して終了する (レポートは出力しない)
     $estReport = Join-Path $caseDir 'estimate-should-not-exist.xlsx'
     $estCal = Join-Path $caseDir 'calibration-none.json'
-    $estOut = (& $analyzer -ZipPath $featZip -OutputPath $estReport -EstimateListTime -CalibrationPath $estCal 6>&1 | Out-String)
+    $estOut = (& $analyzer -ZipPath $featZip -OutputPath $estReport -EstimateListTime -CalibrationPath $estCal 6>&1 | Out-String -Width 4096)
     Assert-Equal $false (Test-Path -LiteralPath $estReport) '-EstimateListTime はレポートを出力しない'
     Assert-Equal $true $estOut.Contains('tracelog_XML一覧 (1 ファイル') "-EstimateListTime: tracelog_XML一覧 の対象ファイル (実際: $estOut)"
     Assert-Equal $true $estOut.Contains('候補 約 3 行のうち一覧に出力 (フラグが 0 以外) 約 2 行 (全ファイル走査済みの候補行数)') "-EstimateListTime: 候補 3 行のうち ErrorFlag が 0 以外の 2 行を出力 (List<String> の行は数えない) (実際: $estOut)"
@@ -1238,7 +1238,7 @@ continuation NEEDLE
     $calRunRead = Read-ListCalibration $calRun
     Assert-Equal $true ($calRunRead.ContainsKey('trace|Expand') -and $calRunRead['trace|Expand'].Parse -gt 0 -and $calRunRead['trace|Expand'].Out -gt 0) '1,000 行以上の実行で実測値を保存'
     Assert-Equal ([long]1200) $calRunRead['trace|Expand'].Rows '実測値の行数 (解析した XML の全行数。出力は ErrorFlag が 0 以外の 1,028 行)'
-    $calEst = (& $analyzer -ZipPath $calZip -OutputPath $report -Section trace -EstimateListTime -CalibrationPath $calRun 6>&1 | Out-String)
+    $calEst = (& $analyzer -ZipPath $calZip -OutputPath $report -Section trace -EstimateListTime -CalibrationPath $calRun 6>&1 | Out-String -Width 4096)
     Assert-Equal $true $calEst.Contains('に実測した 1 行あたりの時間') '-EstimateListTime は実測値を使う'
     Assert-Equal $true $calEst.Contains('候補 約 1,200 行のうち一覧に出力 (フラグが 0 以外) 約 1,028 行 (全ファイル走査済みの候補行数)') "-EstimateListTime: 候補 1,200 行・出力 1,028 行 (実際: $calEst)"
 
@@ -1464,6 +1464,34 @@ continuation NEEDLE
             Set-ListLimitItems $script:Ui.AccessXmlLimit @([pscustomobject]@{ Limit = [long]0; Text = '全件' }, [pscustomobject]@{ Limit = [long]10000; Text = '10,000 行まで' }) 10000
             $reqLim = Get-RunRequest
             if ($reqLim.MaxAccessRows -ne 10000) { throw "選んだ出力上限が Get-RunRequest に反映されていません ($($reqLim.MaxAccessRows))" }
+            # Update-TaskUnitLabel は端数の vCPU / GiB を 3 桁までに丸めて表示する (1000 -> 0.977、8192 -> 8)
+            $unitLbl = New-Object System.Windows.Forms.Label
+            $unitBox = New-Object System.Windows.Forms.TextBox
+            $unitBox.Tag = @{ Name = 'vCPU'; Text = '' }
+            $unitBox.Text = '1000'
+            Update-TaskUnitLabel $unitBox
+            if ($unitBox.Tag.Text -ne '0.977 vCPU') { throw "Update-TaskUnitLabel(1000) が想定外です ($($unitBox.Tag.Text))" }
+            $unitBox.Text = '8192'
+            Update-TaskUnitLabel $unitBox
+            if ($unitBox.Tag.Text -ne '8 vCPU') { throw "Update-TaskUnitLabel(8192) が想定外です ($($unitBox.Tag.Text))" }
+            $unitBox.Dispose(); $unitLbl.Dispose()
+            # GcRuleBox の相対パスを ToolRoot 基準で解決する (カレントディレクトリに依存しない)
+            $relRuleName = 'tmp-gui-rule-' + [guid]::NewGuid().ToString('N') + '.json'
+            $relRuleFull = Join-Path $ToolRoot $relRuleName
+            $prevCwd = (Get-Location).Path
+            try {
+                [IO.File]::WriteAllText($relRuleFull, '{"P99WarnMs": 450}', [Text.UTF8Encoding]::new($false))
+                Set-Location $OutDir
+                $script:Ui.SectionChecks['gc'].Checked = $true
+                $script:Ui.GcRuleBox.Text = $relRuleName
+                $reqRule = Get-RunRequest
+                if ($null -eq $reqRule -or $reqRule.GcRuleFile -ne $relRuleFull) { throw "GcRuleBox の相対パス解決に失敗しました ($($reqRule.GcRuleFile))" }
+            }
+            finally {
+                Set-Location $prevCwd
+                $script:Ui.GcRuleBox.Text = ''
+                if (Test-Path -LiteralPath $relRuleFull) { Remove-Item -LiteralPath $relRuleFull -Force }
+            }
         }
         finally {
             $form.Dispose()
@@ -1563,11 +1591,11 @@ continuation NEEDLE
         $prevFastEnv = if ($hadPrevFastEnv) { $env:LOGANALYSIS_DISABLE_FAST } else { $null }
         try {
             Remove-Item Env:\LOGANALYSIS_DISABLE_FAST -ErrorAction SilentlyContinue
-            $out1 = (& $analyzer @p1 4>&1 6>&1 | Out-String)
+            $out1 = (& $analyzer @p1 4>&1 6>&1 | Out-String -Width 4096)
             Assert-Equal $false $out1.Contains('高速化の処理 (C#) を使用できない') "$Label (C#): 高速化の処理を使用 ($out1)"
             Assert-Equal $true $out1.Contains('FastPath: enabled (') "$Label (C#): Verbose で C# 経路の有効化を確認 ($out1)"
             $env:LOGANALYSIS_DISABLE_FAST = '1'
-            $out2 = (& $analyzer @p2 4>&1 6>&1 | Out-String)
+            $out2 = (& $analyzer @p2 4>&1 6>&1 | Out-String -Width 4096)
             Assert-Equal $true $out2.Contains('FastPath: disabled (') "$Label (PS): Verbose で PowerShell 経路への切替を確認 ($out2)"
         }
         finally {
@@ -1975,7 +2003,7 @@ continuation NEEDLE
     $b2R1 = Get-TableRows (Read-Report $b2Out1)['AP_エラー一覧']
     Assert-Equal $true $b2R1[0]['エラーの内容 (メッセージ)'].Contains('message A') 'B2: 初回は message A'
     # 同じ ZIP で -OutputPath / -MaxDetailRows を変えた場合は再開する
-    $b2ResumeHost = (& $analyzer -ZipPath $b2Zip -OutputPath $b2Out2 -WorkPath $b2Work -Section core -MaxDetailRows 50 -KeepWork 6>&1 | Out-String)
+    $b2ResumeHost = (& $analyzer -ZipPath $b2Zip -OutputPath $b2Out2 -WorkPath $b2Work -Section core -MaxDetailRows 50 -KeepWork 6>&1 | Out-String -Width 4096)
     Assert-Equal $true $b2ResumeHost.Contains('再開') "B2: 同一 ZIP は -OutputPath/-MaxDetailRows 変更でも再開 ($b2ResumeHost)"
     # 同サイズ・同 mtime で内容だけ message B に差し替え
     New-StoredZip $b2Zip 'front/logs/api/app.log' "2026-12-03 10:00:00,000 ERROR [app] (t) message B`n" $b2Ts
@@ -2133,10 +2161,10 @@ continuation NEEDLE
     $b8Out2 = Join-Path $caseDir 'b8-2.xlsx'
     $b8Out3 = Join-Path $caseDir 'b8-3.xlsx'
     [void](& $analyzer -ZipPath $b4Zip -OutputPath $b8Out1 -WorkPath $b8Work -Section trace, access -TraceXmlMode expand -AccessXmlMode EXPAND -KeepWork)
-    $b8Host2 = (& $analyzer -ZipPath $b4Zip -OutputPath $b8Out2 -WorkPath $b8Work -Section trace, access -TraceXmlMode Expand -AccessXmlMode Expand -KeepWork 6>&1 | Out-String)
+    $b8Host2 = (& $analyzer -ZipPath $b4Zip -OutputPath $b8Out2 -WorkPath $b8Work -Section trace, access -TraceXmlMode Expand -AccessXmlMode Expand -KeepWork 6>&1 | Out-String -Width 4096)
     Assert-Equal $true $b8Host2.Contains('再開') "B8: expand/EXPAND と Expand で再開 ($b8Host2)"
     Assert-SameReport $b8Out1 $b8Out2 'B8: expand/EXPAND と Expand で同一レポート'
-    $b8Host3 = (& $analyzer -ZipPath $b4Zip -OutputPath $b8Out3 -WorkPath $b8Work -Section trace, access -TraceXmlMode raw -AccessXmlMode RAW 6>&1 | Out-String)
+    $b8Host3 = (& $analyzer -ZipPath $b4Zip -OutputPath $b8Out3 -WorkPath $b8Work -Section trace, access -TraceXmlMode raw -AccessXmlMode RAW 6>&1 | Out-String -Width 4096)
     Assert-Equal $false $b8Host3.Contains('再開') 'B8: Expand -> raw 切替時は再解析'
     Assert-Equal $true ((Get-CellText (Read-Report $b8Out1)['accesslog一覧'] 'A2').Contains('XML を Excel 表に展開')) 'B8: expand が展開扱い'
     Assert-Equal $true ((Get-CellText (Read-Report $b8Out3)['accesslog一覧'] 'A2').Contains('XML は文字列のまま')) 'B8: raw が文字列扱い'
@@ -3090,7 +3118,7 @@ CommandLine flags: -XX:+UseParallelGC -XX:MaxHeapSize=2g -XX:InitialHeapSize=512
         foreach ($s2Mode in 'cs', 'ps') {
             if ($s2Mode -eq 'ps') { $env:LOGANALYSIS_DISABLE_FAST = '1' } else { Remove-Item Env:\LOGANALYSIS_DISABLE_FAST -ErrorAction SilentlyContinue }
             $s2Out = Join-Path $caseDir ('s2-merge-ties-' + $s2Mode + '.xlsx')
-            $s2Log = (& $analyzer -ZipPath $s2Zip -OutputPath $s2Out -Section core -Verbose 4>&1 6>&1 | Out-String)
+            $s2Log = (& $analyzer -ZipPath $s2Zip -OutputPath $s2Out -Section core -Verbose 4>&1 6>&1 | Out-String -Width 4096)
             if ($s2Mode -eq 'ps') { Assert-Equal $true $s2Log.Contains('FastPath: disabled (') 'S2 (PS): PowerShell 経路で解析' }
             else { Assert-Equal $true $s2Log.Contains('FastPath: enabled (') 'S2 (C#): 高速化の処理 (C#) で解析' }
             $s2Rows = @((Get-TableRows (Read-Report $s2Out)['MW_エラー一覧(マージ後)']) | ForEach-Object { $_ })
@@ -3350,6 +3378,254 @@ CommandLine flags: -XX:+UseParallelGC -XX:MaxHeapSize=2g -XX:InitialHeapSize=512
     Assert-Fails { Resolve-ReportConfiguration $edited } '正の整数'
     $edited.Proxy = ' '
     Assert-Fails { Resolve-ReportConfiguration $edited } 'RDS Proxy'
+
+    # ------------------------------------------------------------------
+    # 数値境界 (IEEE-754)・64 bit 精度・GC/タスク整合・XML 安全性の回帰検証
+    # ------------------------------------------------------------------
+    # 1. Measure-ListRows: FlagDensity を公開し、既読・未読混在時のフォールバック比率が密度比と一致すること
+    $fdStats = Measure-ListRows @(
+        [pscustomobject]@{ Rows = [long]10; FlagRows = [long]10; ReadBytes = [long]100; Size = 100.0; Eof = $true },
+        [pscustomobject]@{ Rows = [long]100; FlagRows = [long]20; ReadBytes = [long]100; Size = 1000.0; Eof = $false }
+    )
+    Assert-Equal $true ([Math]::Abs($fdStats.FlagDensity - 0.2) -lt 1e-12) 'Measure-ListRows: FlagDensity は部分読込の異常行密度 0.2'
+    Assert-Equal $true ([Math]::Abs(($fdStats.FlagDensity / $fdStats.Density) - 0.2) -lt 1e-12) 'Measure-ListRows: 密度比 FlagDensity/Density は 0.2 (既読の全数に歪められない)'
+
+    # 2. GC 数値境界・フォーマット・論理性・精度の一括検証
+    $auditGcZip = Join-Path $caseDir 'audit-gc.zip'
+    # tp95: 150.3ms × 300 回 / 901,800ms = ちょうど 95.00% (IEEE-754 で 94.999999999999986 になり誤警告しない)
+    $tp95Lines = [System.Text.StringBuilder]::new()
+    [void]$tp95Lines.AppendLine('[2026-12-03T10:00:00.000+0900][0.000s][info][gc] Using G1')
+    for ($i = 0; $i -lt 300; $i++) {
+        $msOff = if ($i -lt 299) { $i * 3000 } else { 901800 }
+        $dt = ([datetime]'2026-12-03 10:00:00').AddMilliseconds($msOff)
+        [void]$tp95Lines.AppendLine(('[{0}+0900][{1:F3}s][info][gc] GC({2}) Pause Young (Normal) (G1 Evacuation Pause) 50M->20M(100M) 150.3ms' -f $dt.ToString('yyyy-MM-ddTHH:mm:ss.fff'), ($msOff / 1000.0), $i))
+    }
+    # cpu30: 20 回 × (User=0.10, Sys=0.03) -> Sys/User = 0.29999999999999993 (数学上ちょうど 0.30)
+    $cpu30Lines = [System.Text.StringBuilder]::new()
+    [void]$cpu30Lines.AppendLine('[2026-12-03T10:00:00.000+0900][0.000s][info][gc] Using G1')
+    for ($i = 0; $i -lt 20; $i++) {
+        $dt = ([datetime]'2026-12-03 10:00:01').AddSeconds($i)
+        [void]$cpu30Lines.AppendLine(('[{0}+0900][{1}.000s][info][gc] GC({2}) Pause Young (Normal) (G1 Evacuation Pause) 50M->20M(100M) 10.0ms' -f $dt.ToString('yyyy-MM-ddTHH:mm:ss.fff'), ($i + 1), $i))
+        [void]$cpu30Lines.AppendLine(('[{0}+0900][{1}.010s][info][gc,cpu] GC({2}) User=0.10s Sys=0.03s Real=0.10s' -f $dt.ToString('yyyy-MM-ddTHH:mm:ss.fff'), ($i + 1), $i))
+    }
+    # cpu10: 10 回 × (User=0.07, Sys=0.03) -> User+Sys = 0.9999999999999999 (数学上ちょうど 1.00)
+    $cpu10Lines = [System.Text.StringBuilder]::new()
+    [void]$cpu10Lines.AppendLine('[2026-12-03T10:00:00.000+0900][0.000s][info][gc] Using G1')
+    for ($i = 0; $i -lt 10; $i++) {
+        $dt = ([datetime]'2026-12-03 10:00:01').AddSeconds($i)
+        [void]$cpu10Lines.AppendLine(('[{0}+0900][{1}.000s][info][gc] GC({2}) Pause Young (Normal) (G1 Evacuation Pause) 50M->20M(100M) 10.0ms' -f $dt.ToString('yyyy-MM-ddTHH:mm:ss.fff'), ($i + 1), $i))
+        [void]$cpu10Lines.AppendLine(('[{0}+0900][{1}.010s][info][gc,cpu] GC({2}) User=0.07s Sys=0.03s Real=0.05s' -f $dt.ToString('yyyy-MM-ddTHH:mm:ss.fff'), ($i + 1), $i))
+    }
+    # meta12: JDK 11 形式 (コミット値なし -> MetaCMax=NaN) で 160 MB -> 192 MB (+32 MB, 1.2x)
+    $meta12Log = @(
+        '[2026-12-03T10:00:00.000+0900][0.000s][info][gc] Using G1'
+        '[2026-12-03T10:00:01.000+0900][1.000s][info][gc,metaspace] GC(0) Metaspace: 163840K->163840K(262144K)'
+        '[2026-12-03T10:00:01.010+0900][1.010s][info][gc] GC(0) Pause Young (Normal) (G1 Evacuation Pause) 50M->20M(100M) 10.0ms'
+        '[2026-12-03T10:05:01.000+0900][301.000s][info][gc,metaspace] GC(1) Metaspace: 196608K->196608K(262144K)'
+        '[2026-12-03T10:05:01.010+0900][301.010s][info][gc] GC(1) Pause Young (Normal) (G1 Evacuation Pause) 50M->20M(100M) 10.0ms'
+    ) -join "`n"
+    # corr3x: 高負荷 3/1000 (0.30%) vs その他 1/1000 (0.10%) -> ちょうど 3.0 倍 (oRate*3.0=0.30000000000000004 を回避) + HumMax なし (- MB 回避)
+    $corr3xGc = @(
+        '[2026-12-03T10:00:00.000+0900][0.000s][info][gc] Using G1'
+        '[2026-12-03T10:01:00.000+0900][60.000s][info][gc] GC(0) Pause Young (Normal) (G1 Evacuation Pause) 50M->20M(100M) 500.0ms'
+        '[2026-12-03T10:11:00.000+0900][660.000s][info][gc] GC(1) Pause Young (Normal) (G1 Evacuation Pause) 50M->20M(100M) 10.0ms'
+    ) -join "`n"
+    $corr3xAcc = [System.Text.StringBuilder]::new()
+    for ($i = 0; $i -lt 1000; $i++) {
+        $stCode = if ($i -lt 3) { 500 } else { 200 }
+        [void]$corr3xAcc.AppendLine("10.0.0.1 - - [03/Dec/2026:10:01:00 +0900] `"GET /api HTTP/1.1`" $stCode 10 `"-`" `"Mozilla/5.0`"")
+    }
+    for ($i = 0; $i -lt 1000; $i++) {
+        $stCode = if ($i -lt 1) { 500 } else { 200 }
+        [void]$corr3xAcc.AppendLine("10.0.0.1 - - [03/Dec/2026:10:11:00 +0900] `"GET /api HTTP/1.1`" $stCode 10 `"-`" `"Mozilla/5.0`"")
+    }
+    # corrneg0: hRate=0%, oRate=1/25000=0.004% -> 差 -0.004 -> 丸め後 -0.00 ではなく 0.00
+    $corrNeg0Gc = $corr3xGc
+    $corrNeg0Acc = [System.Text.StringBuilder]::new()
+    [void]$corrNeg0Acc.AppendLine('10.0.0.2 - - [03/Dec/2026:10:01:00 +0900] "GET /api HTTP/1.1" 200 10 "-" "Mozilla/5.0"')
+    [void]$corrNeg0Acc.AppendLine('10.0.0.2 - - [03/Dec/2026:10:11:00 +0900] "GET /api HTTP/1.1" 500 10 "-" "Mozilla/5.0"')
+    for ($i = 1; $i -lt 25000; $i++) { [void]$corrNeg0Acc.AppendLine('10.0.0.2 - - [03/Dec/2026:10:11:00 +0900] "GET /api HTTP/1.1" 200 10 "-" "Mozilla/5.0"') }
+    # fullneg0: Full GC で 100000K->100010K -> 正味回収量 -0.00977 MB (丸め後 -0.0 ではなく 0.0)
+    $fullNeg0Gc = @(
+        '[2026-12-03T10:00:00.000+0900][0.000s][info][gc] Using Parallel'
+        '[2026-12-03T10:01:00.000+0900][60.000s][info][gc] GC(0) Pause Full (Ergonomics) 100000K->100010K(200000K) 50.0ms'
+    ) -join "`n"
+    # postmix: MaxGCPauseMillis=0 無視 / .001ms 起点の Mixed GC 4 点 (double 精度劣化で 1 点目脱落しない) / 確保容量縮小で (変動あり) / HeapMaxEstimated で GC一覧の使用率補完
+    $postMixGc = @(
+        '[2026-12-03T10:00:00.001+0900][1.000s][info][gc,init] CommandLine flags: -XX:MaxGCPauseMillis=0'
+        '[2026-12-03T10:00:00.001+0900][1.000s][info][gc] Using G1'
+        '[2026-12-03T10:00:00.001+0900][1.001s][info][gc] GC(0) Pause Young (Mixed) (G1 Evacuation Pause) 300M->100M(500M) 10.0ms'
+        '[2026-12-03T10:05:00.000+0900][301.000s][info][gc] GC(1) Pause Young (Normal) (G1 Evacuation Pause) 150M->110M(500M) 10.0ms'
+        '[2026-12-03T10:10:00.001+0900][601.001s][info][gc] GC(2) Pause Young (Mixed) (G1 Evacuation Pause) 250M->120M(400M) 10.0ms'
+        '[2026-12-03T10:15:00.000+0900][901.000s][info][gc] GC(3) Pause Young (Normal) (G1 Evacuation Pause) 180M->130M(400M) 10.0ms'
+        '[2026-12-03T10:20:00.001+0900][1201.001s][info][gc] GC(4) Pause Young (Mixed) (G1 Evacuation Pause) 250M->140M(300M) 10.0ms'
+        '[2026-12-03T10:25:00.000+0900][1501.000s][info][gc] GC(5) Pause Young (Normal) (G1 Evacuation Pause) 180M->150M(300M) 10.0ms'
+        '[2026-12-03T10:30:00.001+0900][1801.001s][info][gc] GC(6) Pause Young (Mixed) (G1 Evacuation Pause) 250M->160M(300M) 10.0ms'
+        '[2026-12-03T10:35:00.000+0900][2101.000s][info][gc] GC(7) Pause Young (Normal) (G1 Evacuation Pause) 180M->170M(300M) 10.0ms'
+    ) -join "`n"
+    # undo: Concurrent Undo Cycle のみで OldReclaim が 0 のまま (増加傾向ありだが Old 回収なしと注記)
+    $undoLines = [System.Text.StringBuilder]::new()
+    [void]$undoLines.AppendLine('[2026-12-03T10:00:00.000+0900][0.000s][info][gc] Using G1')
+    [void]$undoLines.AppendLine('[2026-12-03T10:00:00.000+0900][0.000s][info][gc,init] Heap Max Capacity: 1000M')
+    for ($i = 0; $i -lt 10; $i++) {
+        $dt = ([datetime]'2026-12-03 10:00:00').AddMinutes($i * 15)
+        $ha = 100 + $i * 10
+        $hb = $ha + 40
+        [void]$undoLines.AppendLine(('[{0}+0900][{1}.000s][info][gc] GC({2}) Pause Young (Normal) (G1 Evacuation Pause) {3}M->{4}M(1000M) 10.0ms' -f $dt.ToString('yyyy-MM-ddTHH:mm:ss.fff'), ($i * 900 + 1), ($i * 2), $hb, $ha))
+        [void]$undoLines.AppendLine(('[{0}+0900][{1}.500s][info][gc] GC({2}) Concurrent Undo Cycle 5.0ms' -f $dt.AddSeconds(1).ToString('yyyy-MM-ddTHH:mm:ss.fff'), ($i * 900 + 2), ($i * 2 + 1)))
+    }
+    # zeromeas: 起動行のみで測定記録なし -> 退避失敗・Humongous・JVM の再起動はすべて「評価不可」
+    $zeroMeasGc = "[2026-12-03T10:00:00.000+0900][0.000s][info][gc] Using G1`n"
+    # warnp99: 停止 600ms (-GcPauseTargetMs 1000 で目標以内だが P99WarnMs=500 以上で警告、考察に理由記載)
+    $warnP99Gc = @(
+        '[2026-12-03T10:00:00.000+0900][0.000s][info][gc] Using G1'
+        '[2026-12-03T10:01:00.000+0900][60.000s][info][gc] GC(0) Pause Young (Normal) (G1 Evacuation Pause) 50M->20M(100M) 600.0ms'
+    ) -join "`n"
+    # oh41: 10 分 (600,000ms) 区間で停止合計 246,000ms -> オーバーヘッドちょうど 41.00% (100 - 59.000000000000007 = 40.999999999999993 を回避)。全体スループットは 99% 超に保ち区間判定のみを検証
+    $oh41Gc = @(
+        '[2026-12-03T10:00:00.000+0900][0.000s][info][gc] Using G1'
+        '[2026-12-03T10:01:00.000+0900][60.000s][info][gc] GC(0) Pause Young (Normal) (G1 Evacuation Pause) 50M->20M(100M) 123000.0ms'
+        '[2026-12-03T10:06:00.000+0900][360.000s][info][gc] GC(1) Pause Young (Normal) (G1 Evacuation Pause) 50M->20M(100M) 123000.0ms'
+        '[2026-12-03T22:00:00.000+0900][43200.000s][info][gc] GC(2) Pause Young (Normal) (G1 Evacuation Pause) 50M->20M(100M) 0.0ms'
+    ) -join "`n"
+
+    New-LogZip $auditGcZip ([ordered]@{
+        'front/logs/api/mid/tp95/gc.log'       = $tp95Lines.ToString()
+        'front/logs/api/mid/cpu30/gc.log'      = $cpu30Lines.ToString()
+        'front/logs/api/mid/cpu10/gc.log'      = $cpu10Lines.ToString()
+        'front/logs/api/mid/meta12/gc.log'     = $meta12Log
+        'front/logs/api/mid/corr3x/gc.log'     = $corr3xGc
+        'front/logs/api/mid/corr3x/access_log' = $corr3xAcc.ToString()
+        'front/logs/api/mid/corrneg0/gc.log'   = $corrNeg0Gc
+        'front/logs/api/mid/corrneg0/access_log' = $corrNeg0Acc.ToString()
+        'front/logs/api/mid/fullneg0/gc.log'   = $fullNeg0Gc
+        'front/logs/api/mid/postmix/gc.log'    = $postMixGc
+        'front/logs/api/mid/undo/gc.log'       = $undoLines.ToString()
+        'front/logs/api/mid/zeromeas/gc.log'   = $zeroMeasGc
+        'front/logs/api/mid/warnp99/gc.log'    = $warnP99Gc
+        'front/logs/api/mid/oh41/gc.log'       = $oh41Gc
+    })
+    $ohRulePath = Join-Path $caseDir 'audit-oh41-rule.json'
+    [IO.File]::WriteAllText($ohRulePath, '{"BucketOverheadWarnPct": 41, "BucketOverheadNotePct": 41, "Corr5xxRatio": 3.0}', [Text.UTF8Encoding]::new($false))
+    $auditGcOut = Join-Path $caseDir 'audit-gc.xlsx'
+    [void](& $analyzer -ZipPath $auditGcZip -OutputPath $auditGcOut -Section gc, task -GcBucketMinutes 10 -GcRuleFile $ohRulePath)
+    $agSheets = Read-Report $auditGcOut
+    $agAn = @{}
+    foreach ($rec in (Get-TableRows $agSheets['GC分析'])) { $agAn[$rec['ECS タスクID']] = $rec }
+    $agIns = @{}
+    foreach ($rec in (Get-TableRows $agSheets['GC考察'])) { $agIns[$rec['ECS タスクID'] + '|' + $rec['観点']] = $rec }
+    $agFind = Get-TableRows $agSheets['GC所見']
+
+    Assert-Equal '良好' $agAn['tp95']['総合評価'] 'Audit: スループットちょうど 95.00% (150.3ms × 300 / 901,800ms) は良好'
+    Assert-Equal 1 @($agFind | Where-Object { $_['ECS タスクID'] -eq 'cpu30' -and $_['項目'] -eq 'GC のカーネル時間 (Sys) が大きい' }).Count 'Audit: Sys/User ちょうど 0.30 (0.03×20 / 0.10×20) でカーネル時間注意'
+    Assert-Equal 1 @($agFind | Where-Object { $_['ECS タスクID'] -eq 'cpu10' -and $_['項目'] -eq 'GC のカーネル時間 (Sys) が大きい' }).Count 'Audit: User+Sys ちょうど 1.00 (10×0.10) でカーネル時間注意'
+    Assert-Equal 1 @($agFind | Where-Object { $_['ECS タスクID'] -eq 'meta12' -and $_['項目'] -eq 'メタスペースの増加' }).Count 'Audit: メタスペース 160->192 MB (+32 MB, 1.2x) で増加注意'
+    Assert-Equal $false $agIns['meta12|メタスペース']['根拠 (GC ログの数値)'].Contains('- MB') 'Audit: コミット未記録のメタスペースで「- MB」を出さない'
+    Assert-Equal '注意' $agIns['corr3x|access_log との突合せ (同じ ECS タスク・同じ区間)']['判定'] 'Audit: 5xx 率比ちょうど 3.0 倍 (3/1000 vs 1/1000) で注意'
+    Assert-Equal $false $agIns['corr3x|Humongous (巨大オブジェクト) の割り当て']['根拠 (GC ログの数値)'].Contains('- MB') 'Audit: HumMax 未記録で「- MB」を出さない'
+    Assert-Equal $false $agIns['corrneg0|access_log との突合せ (同じ ECS タスク・同じ区間)']['根拠 (GC ログの数値)'].Contains('-0.00') 'Audit: 5xx 率差の微小負値が「-0.00」にならない'
+    Assert-Equal $false $agIns['fullneg0|Full GC と Full GC 後のヒープ']['根拠 (GC ログの数値)'].Contains('-0.0') 'Audit: Full GC 正味回収量の微小負値が「-0.0」にならない'
+    Assert-Equal '警告' $agIns['oh41|GC オーバーヘッド (停止時間の割合)']['判定'] 'Audit: 区間オーバーヘッドちょうど 41% (100 - 59) で警告'
+    Assert-Equal $true $agIns['oh41|GC オーバーヘッド (停止時間の割合)']['根拠 (GC ログの数値)'].Contains('41% 以上の区間 1 / ') 'Audit: 区間オーバーヘッドちょうど 41% の区間数が 1'
+    Assert-Equal $true $agIns['postmix|Mixed GC 後のヒープの推移 (リークの指標)']['根拠 (GC ログの数値)'].StartsWith('4 点') 'Audit: .001ms 起点の Mixed GC 1 点目が double 精度劣化で脱落せず 4 点揃う'
+    Assert-Equal '200' $agIns['postmix|停止時間の分布と目標']['判定のしきい値'].Split(' ')[1] 'Audit: -XX:MaxGCPauseMillis=0 は無視され既定目標 200 ms を維持'
+    $pmListRows = @((Get-TableRows $agSheets['GC一覧']) | Where-Object { $_['ECS タスクID'] -eq 'postmix' -and $_['GC ID'] -eq '0' })
+    Assert-Equal '60' $pmListRows[0]['使用率(GC 前, %)'] 'Audit: HeapMaxEstimated (500M) でも GC一覧の使用率 (300/500=60%) を補完'
+    Assert-Equal $true $agSheets['GCグラフ'].InnerText.Contains('確保済み容量 300～500 MB (変動あり)') 'Audit: 確保済み容量の縮小を「(拡張あり)」ではなく「(変動あり)」と表記'
+    $undoLeak = @($agFind | Where-Object { $_['ECS タスクID'] -eq 'undo' -and $_['項目'] -eq 'ヒープ使用量の増加傾向 (メモリリークの可能性)' })
+    Assert-Equal 1 $undoLeak.Count 'Audit: undo タスクの増加傾向を検出'
+    Assert-Equal $true $undoLeak[0]['状況 (詳細な説明)'].Contains('Old 領域を回収する GC') 'Audit: Concurrent Undo Cycle のみでは Old 回収済みとみなさない'
+    Assert-Equal '評価不可' $agIns['zeromeas|退避失敗 (to-space exhausted / Evacuation Failure)']['判定'] 'Audit: 測定記録なし JVM の退避失敗は評価不可'
+    Assert-Equal '評価不可' $agIns['zeromeas|Humongous (巨大オブジェクト) の割り当て']['判定'] 'Audit: 測定記録なし JVM の Humongous は評価不可'
+    Assert-Equal '評価不可' $agIns['zeromeas|JVM の再起動']['判定'] 'Audit: 測定記録なし JVM の再起動は評価不可'
+
+    # PauseTargetMs (1000) > P99WarnMs (500) のとき、P99=600ms の考察に警告基準超過を明記
+    $auditP99Out = Join-Path $caseDir 'audit-p99.xlsx'
+    [void](& $analyzer -ZipPath $auditGcZip -OutputPath $auditP99Out -Section gc -GcPauseTargetMs 1000)
+    $p99Ins = @{}
+    foreach ($rec in (Get-TableRows (Read-Report $auditP99Out)['GC考察'])) { $p99Ins[$rec['ECS タスクID'] + '|' + $rec['観点']] = $rec }
+    Assert-Equal '警告' $p99Ins['warnp99|停止時間の分布と目標']['判定'] 'Audit: PauseTargetMs=1000 でも P99=600ms >= P99WarnMs(500) は警告'
+    Assert-Equal $true $p99Ins['warnp99|停止時間の分布と目標']['考察'].Contains('警告基準の 500 ms 以上') 'Audit: 目標以内でも警告基準超過の理由を考察に明記'
+
+    # 3. C# / PowerShell 等価性: timenanos の 64 bit 精度とサロゲートペア境界の切り詰め
+    $parityZip = Join-Path $caseDir 'audit-parity.zip'
+    # 32,767 - " …(省略)".Length(7) = 32,760 文字で切り詰め -> 32,759 文字目から絵文字 (上位+下位サロゲート) を跨がせる
+    $surrMsg = ('A' * 32759) + [char]::ConvertFromUtf32(0x1F600) + 'TAIL'
+    $nanoGc = @(
+        '[1796292000000000000ns][info][gc] Using G1'
+        '[1796292001000000100ns][info][gc] GC(0) Pause Young (Normal) (G1 Evacuation Pause) 50M->20M(100M) 5.0ms'
+        '[1796292002000000300ns][info][gc] GC(1) Pause Young (Normal) (G1 Evacuation Pause) 50M->20M(100M) 5.0ms'
+    ) -join "`n"
+    New-LogZip $parityZip ([ordered]@{
+        'front/logs/api/app.log'          = ("2026-12-03 10:00:00,000 ERROR [app] (t) $surrMsg`n")
+        'front/logs/api/mid/nano/gc.log'  = ($nanoGc + "`n")
+    })
+    Invoke-BothModes $parityZip 'Audit-Parity (timenanos 64-bit & surrogate truncation)' @{ Section = @('core', 'gc') }
+    $parOut = Join-Path $caseDir 'audit-parity-check.xlsx'
+    [void](& $analyzer -ZipPath $parityZip -OutputPath $parOut -Section core, gc)
+    $parSheets = Read-Report $parOut
+    $parErrMsg = (Get-TableRows $parSheets['AP_エラー一覧'])[0]['エラーの内容 (メッセージ)']
+    $hasLoneHigh = $false
+    for ($ci = 0; $ci -lt $parErrMsg.Length; $ci++) {
+        if ([char]::IsHighSurrogate($parErrMsg[$ci]) -and ($ci + 1 -ge $parErrMsg.Length -or -not [char]::IsLowSurrogate($parErrMsg[$ci + 1]))) { $hasLoneHigh = $true }
+    }
+    Assert-Equal $false $hasLoneHigh 'Audit: 32,767 文字切り詰めで孤立サロゲートを生成しない'
+    $nanoRows = @((Get-TableRows $parSheets['GC一覧']) | Where-Object { $_['ECS タスクID'] -eq 'nano' -and $_['GC ID'] -in @('0', '1') })
+    $nanoT0 = [datetime]::FromOADate([double]$nanoRows[0]['発生時刻'])
+    $nanoT1 = [datetime]::FromOADate([double]$nanoRows[1]['発生時刻'])
+    $expT0 = [datetime]::new(621355968000000000L + 17962920010000001L)
+    $expT1 = [datetime]::new(621355968000000000L + 17962920020000003L)
+    Assert-Equal $true ([Math]::Abs($nanoT0.Ticks - $expT0.Ticks) -le 10) 'Audit: timenanos (1796292001000000100ns) の時刻精度維持'
+    Assert-Equal $true ([Math]::Abs($nanoT1.Ticks - $expT1.Ticks) -le 10) 'Audit: timenanos (1796292002000000300ns) の時刻精度維持'
+
+    # 4. タスク負荷: 13 タスクちょうど 1.3 倍境界 (時間帯強調 & ピーク優先度「高」)・ECS突合せ数式 M>N・期間外過去ログのゾーン/未解析非汚染・CPU/Mem 3桁丸め
+    $auditTaskZip = Join-Path $caseDir 'audit-task.zip'
+    $taskEntries = [ordered]@{}
+    for ($ti = 0; $ti -lt 13; $ti++) {
+        $tid = ('t{0:D2}' -f $ti)
+        $sb = [System.Text.StringBuilder]::new()
+        $peakCnt = if ($ti -eq 0) { 40 } else { 30 }
+        for ($r = 0; $r -lt $peakCnt; $r++) { [void]$sb.AppendLine('10.0.0.1 - - [03/Dec/2026:10:00:00 +0900] "GET /api HTTP/1.1" 200 10 "-" "Mozilla/5.0"') }
+        # 1 タスク平均 100 件以上を満たしつつ 10:00:00 (合計 400 件) をピーク 1 分に保つため、11:00～11:03 に各分 20 件 (合計 260 件/分) を追加
+        for ($mm = 0; $mm -lt 4; $mm++) {
+            for ($r = 0; $r -lt 20; $r++) { [void]$sb.AppendLine(('10.0.0.1 - - [03/Dec/2026:11:0{0}:00 +0900] "GET /api HTTP/1.1" 200 10 "-" "Mozilla/5.0"' -f $mm)) }
+        }
+        $taskEntries["front/logs/intra-api/mid/$tid/access_log"] = $sb.ToString()
+    }
+    # 期間外 (前日) のローテーション済み access_log に別タイムゾーン (+0000) と未解析行を混入
+    $taskEntries['front/logs/intra-api/mid/t00/access_log.1'] = "10.0.0.1 - - [02/Dec/2026:10:00:00 +0000] `"GET /old HTTP/1.1`" 200 10 `"-`" `"Mozilla/5.0`"`nunparseable-old-line`n"
+    New-LogZip $auditTaskZip $taskEntries
+    $cfgRound = New-ReportConfiguration
+    $cfgRound.Services['intra-api'].CpuUnits = 1000
+    $cfgRound.Services['intra-api'].MemoryMiB = 1000
+    $auditTaskOut = Join-Path $caseDir 'audit-task.xlsx'
+    [void](& $analyzer -ZipPath $auditTaskZip -OutputPath $auditTaskOut -Section core, task -ReportConfiguration $cfgRound)
+    $atSheets = Read-Report $auditTaskOut
+    # タスク負荷時間帯: 10:00 の偏り列が強調スタイル (s != 11:00 の通常スタイル) になっていること
+    $s10 = ''; $s11 = ''
+    foreach ($hr in $atSheets['タスク負荷時間帯'].row) {
+        $cells = @($hr.c)
+        if ($cells.Count -lt 10) { continue }
+        $firstV = $cells[0].InnerText
+        if ($firstV -match '^\d+(\.\d+)?$') {
+            $dtH = [datetime]::FromOADate([double]$firstV)
+            if ($dtH.Hour -eq 10) { $s10 = $cells[$cells.Count - 1].GetAttribute('s') }
+            elseif ($dtH.Hour -eq 11) { $s11 = $cells[$cells.Count - 1].GetAttribute('s') }
+        }
+    }
+    Assert-Equal $true ($s10.Length -gt 0 -and $s11.Length -gt 0 -and $s10 -ne $s11) "Audit: タスク負荷時間帯の 10:00 (ratio=1.3 ちょうど) が強調スタイル ($s10 vs $s11)"
+    # ECS突合せ: ピーク行の優先度が「高」、数式が M>N (M>=N ではない)、UTC 列あり (前日 +0000 で混在扱いにならない)、0.977 vCPU / 0.977 GiB 表示
+    $ecsXml = $atSheets['ECS突合せ'].OuterXml
+    Assert-Equal $true $ecsXml.Contains('M') 'Audit: ECS突合せが出力されている'
+    Assert-Equal $true ($ecsXml.Contains('&gt;N') -and -not $ecsXml.Contains('&gt;=N')) 'Audit: ECS突合せの 1 タスク CPU 判定式は M>N (ちょうど目標は以内)'
+    Assert-Equal $true $atSheets['ECS突合せ'].InnerText.Contains('0.977 vCPU') 'Audit: CPU 1000 ユニットを 0.977 vCPU と表示'
+    Assert-Equal $true $atSheets['ECS突合せ'].InnerText.Contains('0.977 GiB') 'Audit: メモリ 1000 MiB を 0.977 GiB と表示'
+    Assert-Equal $false $atSheets['ECS突合せ'].InnerText.Contains('0.9765625') 'Audit: 7 桁端数 (0.9765625) を表示しない'
+    Assert-Equal $false $atSheets['ECS突合せ'].InnerText.Contains('複数の時差') 'Audit: 期間外ログの +0000 でタイムゾーン混在と誤認しない'
+    $ecsRows = @((Get-SheetRows $atSheets['ECS突合せ']).ToArray())
+    $peakCheckRow = @($ecsRows | Where-Object { $_['G'] -like 'サービス全体のピーク時*' })[0]
+    Assert-Equal '高' $peakCheckRow['B'] 'Audit: ピーク時の比ちょうど 1.3 (40 / (400/13)) で ECS突合せの優先度が「高」'
+    Assert-Equal $true $atSheets['サマリー'].InnerText.Contains('時刻を認識できない行は 0 行') 'Audit: 期間外 access_log の未解析行をサマリーに混ぜない'
 
     # 配置スクリプトの構文・PowerShell 5.1 互換性・文字コード (UTF-8 BOM / bat の ASCII+CRLF) を検証する
     $ps7AstTypes = @('TernaryExpressionAst', 'PipelineChainAst')

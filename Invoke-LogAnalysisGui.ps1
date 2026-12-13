@@ -397,7 +397,8 @@ function Update-ListEstimate {
         $fallbackRatio = 1.0
         if ($allM.HasDensity) {
             $fallback = $allM.Density
-            if ($allM.Rows -gt 0) { $fallbackRatio = $allM.FlagRows / [double]$allM.Rows }
+            if ($allM.Density -gt 0) { $fallbackRatio = $allM.FlagDensity / $allM.Density }
+            else { $fallbackRatio = 0.0 }
         }
         $m = Measure-ListRows @($sel | ForEach-Object { $_.Sample }) $fallback $fallbackRatio
         $est = Get-ListTimeEstimate $k.Kind $mode $m.Rows $cal $ListLimitCandidates $m.FlagRows
@@ -1314,7 +1315,9 @@ function Get-RunRequest {
         $gcTop = [int]$ui.GcTopPauses.Value
         $gcRuleText = Get-CleanPathText $ui.GcRuleBox.Text
         if ($gcRuleText.Length -gt 0) {
-            $ruleLoad = Read-GcRuleFile $gcRuleText
+            $gcRuleFull = ConvertTo-FullPath $gcRuleText
+            if ($null -eq $gcRuleFull) { $gcRuleFull = $gcRuleText }
+            $ruleLoad = Read-GcRuleFile $gcRuleFull
             if ($ruleLoad.Error.Length -gt 0) {
                 Show-Message ('判定ルールファイルを使用できません。' + "`n" + $ruleLoad.Error + "`n`nGC 分析の「判定ルールファイル (JSON)」を確認するか、[クリア] で空欄にしてください。")
                 [void]$ui.GcRuleBox.Focus()
@@ -1434,7 +1437,7 @@ function Update-TaskUnitLabel {
     $n = 0
     $Box.Tag.Text = ''
     if ([int]::TryParse($Box.Text, [ref]$n) -and $n -gt 0) {
-        $Box.Tag.Text = ('{0} {1}' -f ($n / 1024), $Box.Tag.Name)
+        $Box.Tag.Text = ('{0} {1}' -f ($n / 1024).ToString('0.###', [System.Globalization.CultureInfo]::InvariantCulture), $Box.Tag.Name)
     }
 }
 

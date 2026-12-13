@@ -507,6 +507,7 @@ function Measure-ListRows {
         Bytes = [long][Math]::Round($totalSize)
         Exact = $allExact
         Density = $density
+        FlagDensity = $flagDensity
         HasDensity = $hasDensity
         SampledBytes = $sampledBytes
         UnreadFiles = $unreadFiles
