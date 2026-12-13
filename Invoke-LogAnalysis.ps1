@@ -6025,8 +6025,9 @@ function Get-GcFullGcSummary {
     }
     $sev = $script:SevNote
     # Parallel / Serial: 1 秒以上の停止、または 10 分に 1 回以上の頻度 (ログの期間 ÷ 回数 が 10 分以下) で警告
+    # (1 回だけの場合も、期間 ÷ 1 回 = 期間そのもので判定する。以前は 2 回以上でないと頻度を判定せず、短い期間の単発を見逃していた)
     $minutesPerFull = [double]::NaN
-    if ($nFull -ge 2 -and $st.ElapsedMs -gt 0) { $minutesPerFull = $st.ElapsedMs / 60000.0 / $nFull }
+    if ($nFull -ge 1 -and $st.ElapsedMs -gt 0) { $minutesPerFull = $st.ElapsedMs / 60000.0 / $nFull }
     if ($explicitOnly) { $sev = $script:SevNote }
     elseif ($isConc) { $sev = $script:SevCrit }
     elseif ((-not [double]::IsNaN($fMax) -and $fMax -ge 1000) -or (-not [double]::IsNaN($minutesPerFull) -and [Math]::Round($minutesPerFull, 9) -le 10)) { $sev = $script:SevWarn }
@@ -12907,13 +12908,17 @@ namespace LogAnalysisFast
 
         private static double UnitMb(string u)
         {
+            // 単位 (B / K / M / G / T) → MB への倍率 (スクリプトの $GcUnitMb と同じ)。
+            // T を明示し、未知の単位は NaN (読み取れない) にする。以前は default が TB の係数で、
+            // 未知の単位も TB として換算され、容量が最大で約 100 万倍になっていた
             switch (u)
             {
                 case "B": return 1.0 / 1048576;
                 case "K": return 1.0 / 1024;
                 case "M": return 1.0;
                 case "G": return 1024.0;
-                default: return 1048576.0;
+                case "T": return 1048576.0;
+                default: return double.NaN;
             }
         }
 
