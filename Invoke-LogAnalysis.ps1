@@ -417,7 +417,7 @@ $MaxCellChars = 32000        # トレース行・XML の生テキストなどを
 $ExcelMaxCellChars = 32767   # 警告メッセージはこれを超えた分を続き列に出力する
 $MaxSheetRows = 1048576       # Excel ワークシートの行数 (タイトル・ヘッダーも含む)
 $FormatSampleLines = 300     # ログ形式の判定に使う先頭行数
-$CkptMagic = 'LGCK17'        # 再開用ファイルの形式識別子 (保存内容を変更した場合は値を変えること)
+$CkptMagic = 'LGCK18'        # 再開用ファイルの形式識別子 (保存内容を変更した場合は値を変えること)
 
 # SQL のパラメーター (?) の置換の状態 (0: ? なし / 1: 実値に置換済 / 2: 実値を特定できないため未置換) の表示名
 $SqlBindLabels = @('-', '置換済', '未置換')
@@ -1218,7 +1218,98 @@ function Get-MatchTime {
         }
     }
     catch [System.ArgumentException] { return $null }
+    # 時刻のみの形式 (日付なし): ファイル内で時刻が 12 時間以上戻ったら日付をまたいだとみなす。
+    #   基準日がファイル名の日付 (開始側) の場合は、またいだ後の行を +1 日ずつ進める。
+    #   基準日が zip エントリの更新日 (終了側) の場合は、解析の前にファイル全体のまたぎ回数を数え (Get-TimeOnlyRolloverCount)、
+    #   基準日をその回数だけ前の日に戻してから、同様にまたいだ後の行を +1 日ずつ進める (またぐ前の行が前の日になる)。
+    if (-not $yg.Success -and $script:TodTrack) {
+        $tod = $time.TimeOfDay.Ticks
+        if ($script:TodSeen -and ($script:TodPrev - $tod) -ge $script:TodBackTicks) { $script:TodDay++ }
+        $script:TodPrev = $tod
+        $script:TodSeen = $true
+        if ($script:TodDay -gt 0) {
+            try { $time = $time.AddDays($script:TodDay) } catch [System.ArgumentOutOfRangeException] { }
+        }
+    }
     return $time
+}
+
+function Reset-TimeOnlyState {
+    # 時刻のみのログの日付またぎの状態を、ファイルの解析の開始時に初期化する
+    $script:TodTrack = $true
+    $script:TodSeen = $false
+    $script:TodPrev = [long]0
+    $script:TodDay = 0
+}
+
+function Get-TimeOnlyRolloverCount {
+    # 時刻のみのログについて、ファイル内で時刻が 12 時間以上戻った回数 (日付をまたいだ回数) を数える。
+    # 行の時刻の取り出し方は解析処理と同じにする (解析対象のファイル: 汎用の処理 / access_log: access_log 専用の処理。検索のみのファイル: 汎用の処理)。
+    # 読めない場合は 0 (日付をまたがないものとして扱う)
+    param($File, [bool]$AccessLoop, [bool]$SearchOnly, $Encoding)
+    $rolls = 0
+    $prevTod = [long]-1
+    $st = $null; $rd = $null
+    try {
+        $st = $File.Entry.Open()
+        if ($File.RelPath.EndsWith('.gz', [System.StringComparison]::OrdinalIgnoreCase)) {
+            $st = New-Object System.IO.Compression.GZipStream($st, [System.IO.Compression.CompressionMode]::Decompress)
+        }
+        $rd = New-Object System.IO.StreamReader($st, $Encoding, $true, 1048576)
+        $prevTs = ''; $prevTsLen = 0; $prevTimeOnly = $false
+        while ($null -ne ($line = $rd.ReadLine())) {
+            $len = $line.Length
+            $timeOnly = $false
+            $t = $null
+            if ($AccessLoop -and -not $SearchOnly) {
+                $lb = $line.IndexOf([char]'[')
+                if ($lb -ge 0 -and $prevTsLen -gt 0 -and ($lb + $prevTsLen) -le $len -and [string]::CompareOrdinal($line, $lb, $prevTs, 0, $prevTsLen) -eq 0) {
+                    $timeOnly = $prevTimeOnly
+                }
+                else {
+                    $tm = $null
+                    if ($lb -ge 0) { $tm = $ReTaskTs.Match($line, $lb) }
+                    if ($null -eq $tm -or -not $tm.Success) { $tm = $ReTs.Match($line) }
+                    if ($tm.Success -and -not [string]::Equals($tm.Value, $prevTs, [StringComparison]::Ordinal)) {
+                        $prevTs = $tm.Value
+                        $prevTsLen = 0
+                        if ($prevTs.Length -gt 0 -and $prevTs[0] -eq '[') { $prevTsLen = $prevTs.Length }
+                        $prevTimeOnly = -not $tm.Groups['y'].Success
+                        $t = Get-MatchTime $tm ([datetime]::new(2000, 1, 1))
+                    }
+                    $timeOnly = $prevTimeOnly
+                }
+            }
+            else {
+                if ($len -ge 19 -and $line[4] -eq '-' -and $line[7] -eq '-') { continue }   # 日付付きの固定形式
+                if ($len -ge 8) {
+                    $ch0 = $line[0]
+                    $m = $null
+                    if ($ch0 -eq '{') {
+                        $jt = $ReJsonTs.Match($line)
+                        if ($jt.Success) { $m = $ReTs.Match($jt.Groups['v'].Value) }
+                    }
+                    elseif ($ch0 -ne '<' -and -not ([int]$ch0 -ge 97 -and [int]$ch0 -le 122)) {
+                        $m = $ReTs.Match($line)
+                    }
+                    if ($null -ne $m -and $m.Success) {
+                        $timeOnly = -not $m.Groups['y'].Success
+                        if ($timeOnly) { $t = Get-MatchTime $m ([datetime]::new(2000, 1, 1)) }
+                    }
+                }
+            }
+            if (-not $timeOnly -or $null -eq $t) { continue }
+            $tod = $t.TimeOfDay.Ticks
+            if ($prevTod -ge 0 -and ($prevTod - $tod) -ge $script:TodBackTicks) { $rolls++ }
+            $prevTod = $tod
+        }
+    }
+    catch { $rolls = 0 }
+    finally {
+        if ($null -ne $rd) { $rd.Dispose() }
+        elseif ($null -ne $st) { $st.Dispose() }
+    }
+    return $rolls
 }
 
 function Get-Truncated {
@@ -3663,6 +3754,14 @@ $GF_CONCSTART = 8     # 並行マーキングの開始 (Concurrent Start / initi
 $GF_MARKABORT = 16    # 並行マーキングの中止 (Concurrent Mark Abort)
 $GF_CONCEND = 32      # 並行サイクルの記録時刻が終了時刻 (開始行なし)
 $EpochTicks = ([datetime]::new(1970, 1, 1)).Ticks
+function Convert-GcEpochTicks {
+    # timemillis / timenanos (1970/01/01 からの UTC の経過時間) を、実行環境のローカル時刻の Ticks に変換する
+    # (time デコレーターは表示された時刻をそのまま使うため、それに合わせる)
+    param([long]$UtcTicks)
+    try { return ([datetime]::new($UtcTicks, [System.DateTimeKind]::Utc)).ToLocalTime().Ticks } catch [System.ArgumentException] { return $UtcTicks }
+}
+$TodBackTicks = [TimeSpan]::TicksPerHour * 12    # 時刻のみのログで日付をまたいだとみなす、時刻の戻り幅
+$script:TodTrack = $false
 
 # 解析中のファイルの状態
 $script:GcPend = New-Object 'System.Collections.Generic.SortedDictionary[int,object]'   # GC ID → 要約行・CPU 時間の待ちの停止
@@ -3978,15 +4077,15 @@ function Read-GcLine {
                             $lv = [long]0
                             if ([long]::TryParse($cap.Value, [System.Globalization.NumberStyles]::Integer, $inv, [ref]$lv)) {
                                 if ($lv -ge 100000000000L) {
-                                    # timemillis (1970/01/01 からのミリ秒。UTC)
-                                    if ($ticks -le 0 -and $lv -le 253402300799999L) { $ticks = $script:EpochTicks + $lv * 10000L }
+                                    # timemillis (1970/01/01 からのミリ秒。UTC。ローカル時刻に変換する)
+                                    if ($ticks -le 0 -and $lv -le 253402300799999L) { $ticks = Convert-GcEpochTicks ($script:EpochTicks + $lv * 10000L) }
                                 }
                                 elseif ($up -lt 0) { $up = [double]$lv }      # uptimemillis
                             }
                             else {
                                 $v = [double]::Parse($cap.Value, $inv)
                                 if ($v -ge 100000000000) {
-                                    if ($ticks -le 0) { $ticks = $script:EpochTicks + [long]$v * 10000L }
+                                    if ($ticks -le 0) { $ticks = Convert-GcEpochTicks ($script:EpochTicks + [long]$v * 10000L) }
                                 }
                                 elseif ($up -lt 0) { $up = $v }
                             }
@@ -4000,7 +4099,7 @@ function Read-GcLine {
                                     # timenanos (1 tick = 100 ns。浮動小数点を経由すると 64 bit 精度が落ちるため整数除算で変換する)
                                     if ($ticks -le 0) {
                                         $rem = [long]0
-                                        $ticks = $script:EpochTicks + [Math]::DivRem($lv, 100L, [ref]$rem)
+                                        $ticks = Convert-GcEpochTicks ($script:EpochTicks + [Math]::DivRem($lv, 100L, [ref]$rem))
                                     }
                                 }
                                 elseif ($up -lt 0) { $up = $lv / 1000000.0 }      # uptimenanos
@@ -4008,7 +4107,7 @@ function Read-GcLine {
                             else {
                                 $v = [double]::Parse($cap.Value, $inv)
                                 if ($v -ge 1e17) {
-                                    if ($ticks -le 0) { $ticks = $script:EpochTicks + [long]($v / 100) }
+                                    if ($ticks -le 0) { $ticks = Convert-GcEpochTicks ($script:EpochTicks + [long]($v / 100)) }
                                 }
                                 elseif ($up -lt 0) { $up = $v / 1000000 }
                             }
@@ -12426,7 +12525,13 @@ namespace LogAnalysisFast
         }
 
         // Get-MatchTime と同じ解釈 (解釈できない場合は 0)
-        public static long MatchTicks(Match m, DateTime baseDate)
+        // 時刻のみの形式の日付またぎ (Get-MatchTime と同じ): 時刻が 12 時間以上戻ったら +1 日
+        private const long TodBackTicks = TimeSpan.TicksPerHour * 12;
+        private bool todSeen = false;
+        private long todPrev = 0;
+        private int todDay = 0;
+
+        public long MatchTicks(Match m, DateTime baseDate)
         {
             GroupCollection g = m.Groups;
             try
@@ -12449,6 +12554,18 @@ namespace LogAnalysisFast
                 else
                 {
                     t = new DateTime(baseDate.Year, baseDate.Month, baseDate.Day, int.Parse(g["h"].Value, Inv), int.Parse(g["mi"].Value, Inv), int.Parse(g["s"].Value, Inv), ms);
+                }
+                if (!yg.Success)
+                {
+                    long tod = t.TimeOfDay.Ticks;
+                    if (todSeen && (todPrev - tod) >= TodBackTicks) { todDay++; }
+                    todPrev = tod;
+                    todSeen = true;
+                    if (todDay > 0)
+                    {
+                        try { t = t.AddDays(todDay); }
+                        catch (ArgumentOutOfRangeException) { }
+                    }
                 }
                 return t.Ticks;
             }
@@ -12838,6 +12955,13 @@ namespace LogAnalysisFast
         private static readonly CultureInfo Inv = CultureInfo.InvariantCulture;
         private const StringComparison Ord = StringComparison.Ordinal;
         private const long EpochTicks = 621355968000000000L;
+
+        // timemillis / timenanos (1970/01/01 からの UTC の経過時間) を、実行環境のローカル時刻の Ticks に変換する (スクリプトの Convert-GcEpochTicks と同じ)
+        private static long EpochToLocal(long utcTicks)
+        {
+            try { return new DateTime(utcTicks, DateTimeKind.Utc).ToLocalTime().Ticks; }
+            catch (ArgumentException) { return utcTicks; }
+        }
 
         private sealed class Rec
         {
@@ -13308,13 +13432,13 @@ namespace LogAnalysisFast
                         long lv;
                         if (long.TryParse(cap.Value, NumberStyles.Integer, Inv, out lv))
                         {
-                            if (lv >= 100000000000L) { if (ticks <= 0 && lv <= 253402300799999L) ticks = EpochTicks + lv * 10000L; }
+                            if (lv >= 100000000000L) { if (ticks <= 0 && lv <= 253402300799999L) ticks = EpochToLocal(EpochTicks + lv * 10000L); }
                             else if (up < 0) up = (double)lv;
                         }
                         else
                         {
                             double v = P(cap.Value);
-                            if (v >= 100000000000) { if (ticks <= 0) ticks = EpochTicks + (long)Math.Round(v, MidpointRounding.ToEven) * 10000L; }
+                            if (v >= 100000000000) { if (ticks <= 0) ticks = EpochToLocal(EpochTicks + (long)Math.Round(v, MidpointRounding.ToEven) * 10000L); }
                             else if (up < 0) up = v;
                         }
                     }
@@ -13326,13 +13450,13 @@ namespace LogAnalysisFast
                         long lv;
                         if (long.TryParse(cap.Value, NumberStyles.Integer, Inv, out lv))
                         {
-                            if (lv >= 100000000000000000L) { if (ticks <= 0) ticks = EpochTicks + (lv / 100L); }
+                            if (lv >= 100000000000000000L) { if (ticks <= 0) ticks = EpochToLocal(EpochTicks + (lv / 100L)); }
                             else if (up < 0) up = lv / 1000000.0;
                         }
                         else
                         {
                             double v = P(cap.Value);
-                            if (v >= 1e17) { if (ticks <= 0) ticks = EpochTicks + (long)Math.Round(v / 100, MidpointRounding.ToEven); }
+                            if (v >= 1e17) { if (ticks <= 0) ticks = EpochToLocal(EpochTicks + (long)Math.Round(v / 100, MidpointRounding.ToEven)); }
                             else if (up < 0) up = v / 1000000;
                         }
                     }
@@ -13956,9 +14080,10 @@ try {
 
         # 時刻のみのログ用の基準日: ファイル名の日付 → zip エントリの更新日
         $baseDate = $entry.LastWriteTime.DateTime.Date
+        $baseFromFileName = $false
         $dm = $ReFileDate.Match($logEntry.Name)
         if ($dm.Success) {
-            try { $baseDate = [datetime]::new([int]$dm.Groups['y'].Value, [int]$dm.Groups['m'].Value, [int]$dm.Groups['d'].Value) } catch { }
+            try { $baseDate = [datetime]::new([int]$dm.Groups['y'].Value, [int]$dm.Groups['m'].Value, [int]$dm.Groups['d'].Value); $baseFromFileName = $true } catch { }
         }
 
         # タスク負荷分散・MW アクセスログ集計・各種カテゴリの対象判定 (未選択のカテゴリは解析も省略する)
@@ -13991,7 +14116,7 @@ try {
 
         $fileObj = [pscustomobject]@{
             Entry = $entry; ZipPath = $logEntry.ZipPath; Container = $cont; Service = $svc; Kind = $kind; Task = $logEntry.Task
-            RelPath = $logEntry.RelPath; Size = $logEntry.Size; BaseDate = $baseDate
+            RelPath = $logEntry.RelPath; Size = $logEntry.Size; BaseDate = $baseDate; BaseFromFileName = $baseFromFileName
             Analyze = $analyze; NeedRead = $fNeedRead; NeedEvents = $fNeedEvents; NeedSql = $fNeedSql
             FormatKey = (Get-FormatKey $kind $logEntry.Name); Format = '-'; FormatBy = '-'; CkName = ''
             Lines = 0; First = $null; Last = $null; Err = 0; Warn = 0; Sql = 0; Hits = 0; Note = ''; Seq = 0
@@ -14281,6 +14406,15 @@ try {
         if ($isTaskAccess -or $isTaskTrace) { $tpMin.Clear(); $tpIps.Clear() }
         if ($isMwAccess) { $mwAgg.Clear() }
         $baseDate = $f.BaseDate
+        Reset-TimeOnlyState
+        if (-not $f.BaseFromFileName) {
+            $script:TodTrack = $false
+            $timeOnlyRollCount = Get-TimeOnlyRolloverCount $f $isAccessLogLoop $isSearchOnly $encoding
+            Reset-TimeOnlyState
+            if ($timeOnlyRollCount -gt 0) {
+                try { $baseDate = $baseDate.AddDays(-$timeOnlyRollCount) } catch [System.ArgumentOutOfRangeException] { }
+            }
+        }
         # access_log の 1 行ごとの集計: 高速化の処理 (C#) を使用する場合は、下の access_log 専用の処理と同じ集計を C# で行う
         $accScan = $null
         if ($isAccessLogLoop -and $script:Fast) { $accScan = $script:FastScanTemplate.Clone($isTaskAccess, $isMwAccess, $baseDate) }
