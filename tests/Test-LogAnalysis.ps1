@@ -3249,6 +3249,33 @@ CommandLine flags: -XX:+UseParallelGC -XX:MaxHeapSize=2g -XX:InitialHeapSize=512
         else { Remove-Item Env:\LOGANALYSIS_DISABLE_FAST -ErrorAction SilentlyContinue }
     }
 
+    # 複数行の警告: 1 行目が同じなら続きの行が違っても同じ種類にまとめ (全文を本文にする前と同じ)、本文の末尾の空行は含めない。
+    # JSON の message の前後の空白も除く。警告の続きの行に「例外が発生しました」がありエラーに変わった場合は、エラーの保持行数に戻す
+    $grpZip = Join-Path $caseDir 'warn-group.zip'
+    $grpErrCont = (1..30 | ForEach-Object { "続き$_" }) -join "`n"
+    New-LogZip $grpZip @{
+        'front/logs/api/mid/task/server.log' = "2026-12-03 10:00:00,000 WARN [org.jboss] (t) 同じ先頭行 1`n詳細 A`n`n2026-12-03 10:00:01,000 WARN [org.jboss] (t) 同じ先頭行 2`n詳細 B`n   `n2026-12-03 10:00:02,000 INFO [org.jboss] (t) end`n"
+        'front/logs/api/app.log' = "2026-12-03 10:00:00,000 WARN [app] (t) 警告から変わるエラー`n$grpErrCont`n例外が発生しました`n後続1`n後続2`n2026-12-03 10:00:05,000 INFO [app] (t) end`n"
+        'front/logs/api/json.log' = '{"level":"WARN","timestamp":"2026-12-03T10:00:03.000","message":"  JSON の警告\n  2 行目\n\n"}'
+    }
+    $grpOut = Join-Path $caseDir 'warn-group.xlsx'
+    [void](& $analyzer -ZipPath $grpZip -OutputPath $grpOut -WorkPath (Join-Path $caseDir 'warn-group-work') -Section core -WarningAction SilentlyContinue)
+    $grpSheets = Read-Report $grpOut
+    $grpAn = Get-TableRows $grpSheets['MW_警告分析']
+    Assert-Equal 1 $grpAn.Count '複数行警告: 1 行目が同じ警告は 1 種類'
+    Assert-Equal '2' $grpAn[0]['件数'] '複数行警告: 件数'
+    Assert-Equal "同じ先頭行 1`n詳細 A" $grpAn[0]['警告の内容 (代表メッセージ)'] '複数行警告: 代表メッセージは最初の警告の全文 (末尾の空行を除く)'
+    $grpList = Get-TableRows $grpSheets['MW_警告一覧']
+    Assert-Equal "同じ先頭行 2`n詳細 B" $grpList[1]['警告の内容 (メッセージ)'] '複数行警告: 一覧は発生ごとの全文 (末尾の空白行を除く)'
+    $grpJson = Get-TableRows $grpSheets['AP_警告一覧']
+    Assert-Equal "JSON の警告`n  2 行目" $grpJson[0]['警告の内容 (メッセージ)'] 'JSON の警告: message の前後の空白・空行を除く'
+    $grpErr = Get-TableRows $grpSheets['AP_エラー一覧']
+    Assert-Equal 1 $grpErr.Count '警告の続きの行の「例外が発生しました」でエラーにする'
+    Assert-Equal '警告から変わるエラー' $grpErr[0]['エラーの内容 (メッセージ)'] '警告から変わったエラーの本文は 1 行目'
+    $grpErrDetail = $grpErr[0]['詳細 (スタックトレース抜粋)※全文はセルを選択して確認']
+    Assert-Equal $true $grpErrDetail.Contains('例外が発生しました') 'エラーに変えた行は保持行数を超えても残す'
+    Assert-Equal $false $grpErrDetail.Contains('後続1') 'エラーに変えた後は、警告の本文として上限なしに行を集めない'
+
     # レポートの前提。サービス別・コンテナ別の補完、GC ログの優先、再開後の変更反映。
     $cfgZip = Join-Path $caseDir 'report-config.zip'
     $cfgPrefix = '[2026-12-02T10:00:00.000+0900][0.000s][info][gc,init] '
@@ -3284,7 +3311,7 @@ CommandLine flags: -XX:+UseParallelGC -XX:MaxHeapSize=2g -XX:InitialHeapSize=512
     }
     Assert-Equal '評価不可' $cfgHeap.startonly['判定'] '起動情報だけで測定記録がない場合に構成前提だけで良好としない'
     Assert-Equal '注意' $cfgHeap.b['判定'] 'CPU 判定はログの利用可能 CPU 数を優先'
-    Assert-Equal $true $cfgHeap.b['根拠 (GC ログの数値)'].Contains('4096 MiB (GC ログ)') 'ログのメモリ優先'
+    Assert-Equal $true $cfgHeap.b['根拠 (GC ログの数値)'].Contains('4,096 MiB (GC ログ)') 'ログのメモリ優先'
     Assert-Equal $true $cfgHeap.c['根拠 (GC ログの数値)'].Contains('初期 256 MB') 'MAX 欠落時にも INIT はログを優先'
     foreach ($part in 'ラウンドロビン', 'AZ タスクバランシング', '8,192 ユニット (8 vCPU)', '16,384 MiB (16 GiB)', '3.711 vCPU', '0.996 vCPU', 'Red Hat build of OpenJDK 21', '-XX:MaxRAMPercentage は使用しない', '同じ Proxy エンドポイント', 'MySQL 8.4.7', 'ap-northeast-1', 'ライター (AZ3)', 'ap-northeast-3') {
         Assert-Equal $true $cfgSheets['サマリー'].InnerText.Contains($part) "サマリーの既定値 $part"
@@ -3310,7 +3337,12 @@ CommandLine flags: -XX:+UseParallelGC -XX:MaxHeapSize=2g -XX:InitialHeapSize=512
     Assert-Equal $true $cfgSheets['GC考察'].InnerText.Contains('1.25 vCPU') '変更したコンテナ vCPU'
     $cfgRow = (Get-TableRows $cfgSheets['GC一覧']) | Where-Object { $_['ECS タスクID'] -eq 'a' }
     Assert-Equal '50' $cfgRow['使用率(GC 前, %)'] '再開時にも変更後の MAX を分母として計算'
-    Assert-Equal $true $cfgSheets['GC所見'].InnerText.Contains('MAX 1024 MiB') 'GC 所見の補完元'
+    Assert-Equal $true $cfgSheets['GC所見'].InnerText.Contains('最大ヒープ (MAX) 1,024 MB') 'GC 所見の補完元'
+    # 解析条件・総合評価の文に、書式の置換漏れ ({0:N0} など) が残らないこと (タスク負荷分散の解析条件で -f の優先順位により置換されていなかった)
+    $cfgSummaryText = $cfgSheets['サマリー'].InnerText
+    Assert-Equal '' ([regex]::Match($cfgSummaryText, '\{\d+(?::[^{}]*)?\}').Value) 'サマリーに書式の置換漏れがない'
+    Assert-Equal $true $cfgSummaryText.Contains('tracelog 0 ファイル (ファイル名の IP アドレスをタスクとし') 'タスク負荷分散の解析条件に件数を表示'
+    Assert-Equal $true $cfgSummaryText.Contains('振り分け方式がラウンドロビンではないため') 'ラウンドロビン以外は均等配分との比較を参考値と明記'
     Assert-Equal $true $cfgSheets['GCグラフ'].InnerText.Contains('1,024 MB (構成前提)') 'GC グラフの補完元'
     $edited.Services['intra-api'].front.MaxMiB = 256
     Assert-Fails { Resolve-ReportConfiguration $edited } 'INIT は MAX 以下'
