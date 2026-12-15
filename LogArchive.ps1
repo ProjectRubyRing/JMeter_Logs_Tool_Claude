@@ -150,6 +150,14 @@ $OutputSections = @(
         Description = 'AP accesslog 内 XML を 1 件 1 行で出力し、<CA_ERRORFLG> 異常を強調表示します。HTTP 4xx/5xx 集計は accesslog概要 (基本レポート選択時はサマリーにも) に出力します。'
         DefaultCli  = $true
         DefaultGui  = $true
+    },
+    [pscustomobject]@{
+        Id          = 'heapleak'
+        Label       = 'メモリリーク調査'
+        Sheets      = 'メモリリーク調査'
+        Description = 'perf の jcmd ヒストグラム・HPROF を同じサービス／コンテナ／タスクごとに前後比較します (既定は実行しない)。採取条件は手動確認してください。'
+        DefaultCli  = $false
+        DefaultGui  = $false
     }
 )
 $KnownSections = @($OutputSections | ForEach-Object { $_.Id })
@@ -166,6 +174,15 @@ function Get-LogArchiveEntry {
     $leaf = $path.Substring($path.LastIndexOf('/') + 1)
     if ($leaf.Length -eq 0) { return }
     $excluded = $ReExcludePath.IsMatch($path)
+    $match = $ReZipPath.Match($path)
+    $heapLeak = $false
+    if ($excluded -and $leaf -match '(?i)\.hprof(?:\.gz)?$|^(?=.*(?:^|[^a-z0-9])(?:heap|class_histogram|histogram|histo)(?:$|[^a-z0-9])).+\.txt$') {
+        # No traversal or empty segments. ZIP names are interpreted as logical paths only.
+        if ($path -notmatch '(?:^|/)(?:\.{1,2})(?:/|$)|//|[\x00-\x1F\x7F]' -and
+                $match.Success -and $match.Groups['rest'].Value -match '(?i)^mid/(?!current/)[^/]+/perf/(?:leak/)?[^/]+$') {
+            $heapLeak = $true
+        }
+    }
     if (-not $excluded -and $ReSkipExt.IsMatch($path)) { return }
 
     $container = '-'
@@ -173,7 +190,6 @@ function Get-LogArchiveEntry {
     $task = '-'
     $kind = 'OT'
     $rest = $path
-    $match = $ReZipPath.Match($path)
     if ($match.Success) {
         $container = $match.Groups['c'].Value.ToLowerInvariant()
         $service = $match.Groups['s'].Value
@@ -187,7 +203,7 @@ function Get-LogArchiveEntry {
     }
     return [pscustomobject]@{
         ZipPath = $path; Name = $leaf; RelPath = $rest; Container = $container; Service = $service
-        Task = $task; Kind = $kind; Size = $Entry.Length; Excluded = $excluded
+        Task = $task; Kind = $kind; Size = $Entry.Length; Excluded = $excluded; HeapLeak = $heapLeak
         Gc = ($kind -eq 'MW' -and $leaf.StartsWith('gc.log', [StringComparison]::OrdinalIgnoreCase))
         TraceAny = ($kind -ne 'OT' -and $leaf.IndexOf('tracelog', [StringComparison]::OrdinalIgnoreCase) -ge 0)
         TraceXml = ($kind -eq 'AP' -and $leaf.IndexOf('tracelog', [StringComparison]::OrdinalIgnoreCase) -ge 0)
@@ -201,13 +217,17 @@ function Get-ZipLogInventory {
     param([string]$Path)
     $byService = New-Object 'System.Collections.Generic.SortedDictionary[string,object]' ([System.StringComparer]::OrdinalIgnoreCase)
     $perContainer = @{ front = 0; back = 0 }
+    $heapPerContainer = @{ front = 0; back = 0 }
     $excluded = 0
     $zip = [System.IO.Compression.ZipFile]::OpenRead($Path)
     try {
         foreach ($entry in $zip.Entries) {
             $logEntry = Get-LogArchiveEntry $entry
             if ($null -eq $logEntry) { continue }
-            if ($logEntry.Excluded) { $excluded++; continue }
+            if ($logEntry.Excluded) {
+                $excluded++
+                if (-not $logEntry.HeapLeak) { continue }
+            }
             if ($logEntry.Kind -eq 'OT') { continue }
             $c = $logEntry.Container
             $s = $logEntry.Service
@@ -216,7 +236,13 @@ function Get-ZipLogInventory {
                     Name = $s; front = 0; back = 0; gc_front = 0; gc_back = 0
                     trace_front = 0; trace_back = 0; trace_any_front = 0; trace_any_back = 0
                     access_front = 0; access_back = 0; mwaccess_front = 0; mwaccess_back = 0
+                    heapleak_front = 0; heapleak_back = 0
                 }
+            }
+            if ($logEntry.HeapLeak) {
+                $byService[$s]['heapleak_' + $c] += 1
+                $heapPerContainer[$c] += 1
+                continue
             }
             $byService[$s][$c] += 1
             $perContainer[$c] += 1
@@ -233,7 +259,7 @@ function Get-ZipLogInventory {
     $fi = New-Object System.IO.FileInfo($Path)
     return [pscustomobject]@{
         Path = $fi.FullName; Length = $fi.Length; Stamp = $fi.LastWriteTimeUtc.Ticks
-        Services = @($byService.Values); Containers = $perContainer; Excluded = $excluded
+        Services = @($byService.Values); Containers = $perContainer; HeapContainers = $heapPerContainer; Excluded = $excluded
     }
 }
 

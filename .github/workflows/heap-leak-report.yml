@@ -1,0 +1,33 @@
+name: Heap leak report regressions
+on:
+  pull_request:
+  push:
+    branches: [main, feature/heap-leak-sheet]
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        engine: [powershell, pwsh]
+    defaults:
+      run:
+        shell: ${{ matrix.engine }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: ZIP and XLSX heap report
+        run: ./tests/Test-HeapLeakAnalysis.ps1
+      - name: GUI selection and inventory
+        run: ./tests/Test-HeapLeakGuiSelection.ps1
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: ZIP and XLSX heap report
+        shell: pwsh
+        run: ./tests/Test-HeapLeakAnalysis.ps1
+      - name: GUI selection contract
+        shell: pwsh
+        run: ./tests/Test-HeapLeakGuiSelection.ps1
