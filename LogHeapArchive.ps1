@@ -51,6 +51,8 @@ function Copy-LogHeapEntry {
 function Invoke-LogHeapArchiveAnalysis {
     param([AllowEmptyCollection()][object[]]$Entries)
     if ($Entries.Length -eq 0) { return }
+    # GC 照合用に、タスクごとの採取時刻の記録をこの実行分だけに初期化する
+    $script:LogHeapCaptureTimes = [Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
     $byCapture = $Entries | Group-Object -CaseSensitive -Property {
         $_.Service + "`t" + $_.Log.Container + "`t" + $_.Log.Task + "`t" + $(if ($_.Log.Name -match '(?i)\.hprof(?:\.gz)?$') { 'HPROF' } else { 'ヒストグラム' })
     }
@@ -108,4 +110,6 @@ function Invoke-LogHeapArchiveAnalysis {
             }
         }
     }
+    # 全対象の解析が終わった時点で、採取時刻と gc.log の記録期間の照合行を追加する
+    if (Get-Command Add-LogHeapGcConsistencyRows -ErrorAction SilentlyContinue) { Add-LogHeapGcConsistencyRows }
 }

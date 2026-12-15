@@ -1,5 +1,7 @@
 ﻿# This file is loaded only when the heap diagnostics option is enabled.
 $script:LogHeapAnalyzerPath = Join-Path $PSScriptRoot 'HeapLeakAnalyzer.cs'
+# GC 照合用: タスクごとの採取時刻 (Invoke-LogHeapArchiveAnalysis が実行ごとに初期化する)
+$script:LogHeapCaptureTimes = $null
 
 function Get-LogHeapCaptureStamp {
     param($File, [string]$Kind)
@@ -25,6 +27,17 @@ function Get-LogHeapCaptureStamp {
         }
     }
     [pscustomobject]@{ File = $File; Role = $role; Stamp = $stamp; Basis = $basis }
+}
+
+function Get-LogHeapFileNameStamp {
+    # ファイル名の yyyyMMdd_HHmmss (コンテナの現地時刻) だけを取り出す。HPROF ヘッダー (UTC) とは基準が異なるため、GC 照合ではこちらを優先する
+    param($File)
+    $stem = [regex]::Replace([string]$File.Name, '\.(?:hprof(?:\.gz)?|txt)$','',[Text.RegularExpressions.RegexOptions]::IgnoreCase)
+    $match = [regex]::Match($stem,'(?<!\d)(20\d{6})[_T-]?(\d{6})(?!\d)')
+    if (-not $match.Success) { return $null }
+    $candidate = [datetime]::MinValue
+    if ([datetime]::TryParseExact(($match.Groups[1].Value + $match.Groups[2].Value),'yyyyMMddHHmmss',[Globalization.CultureInfo]::InvariantCulture,[Globalization.DateTimeStyles]::None,[ref]$candidate)) { return $candidate }
+    return $null
 }
 
 function New-LogHeapDiagnosticRow {
@@ -70,6 +83,22 @@ function Invoke-LogHeapLeakAnalysis {
         }
         try {
             $stamps = @($group.Files | ForEach-Object { Get-LogHeapCaptureStamp $_ $kind })
+            if ($null -ne $script:LogHeapCaptureTimes) {
+                $taskKey = ([string]$ex.Service + "`t" + [string]$ex.Container + "`t" + [string]$ex.TaskId)
+                if (-not $script:LogHeapCaptureTimes.ContainsKey($taskKey)) {
+                    $script:LogHeapCaptureTimes[$taskKey] = [pscustomobject]@{ Service = [string]$ex.Service; Container = [string]$ex.Container; TaskId = [string]$ex.TaskId; Kinds = @{} }
+                }
+                $kindMap = @{}
+                foreach ($stamp in $stamps) {
+                    if ($stamp.Role -ne 'before' -and $stamp.Role -ne 'after') { continue }
+                    $kindMap[$stamp.Role] = [pscustomobject]@{
+                        FileName = [string]$stamp.File.Name
+                        NameStamp = (Get-LogHeapFileNameStamp $stamp.File)
+                        HeaderStamp = $(if ($stamp.Basis -eq 'HPROF ヘッダー (UTC)') { $stamp.Stamp } else { $null })
+                    }
+                }
+                $script:LogHeapCaptureTimes[$taskKey].Kinds[$kind] = $kindMap
+            }
             $be = @($stamps | Where-Object Role -eq before); $af = @($stamps | Where-Object Role -eq after)
             $bad = @($stamps | Where-Object Role -eq conflict)
             $before = $null; $after = $null; $reason = ''; $method = ''; $reference = $null
@@ -191,5 +220,96 @@ function Invoke-LogHeapLeakAnalysis {
         } catch {
             New-LogHeapDiagnosticRow $ex $kind '処理不可' @{ Detail = $_.Exception.Message }
         }
+    }
+}
+
+function Add-LogHeapGcConsistencyRows {
+    # 採取ファイルのタイムスタンプと、同じタスクの gc.log の記録期間 (時刻のある GC イベントの最初と最後) を突き合わせ、
+    # タスクごとに 1 行の照合結果を出す。ファイル名の時刻はコンテナの現地時刻であり、GC ログの時刻と同じ基準で比較できる。
+    # HPROF ヘッダーの時刻は UTC のため、ファイル名の時刻がない場合だけ使い、その場合は「要確認」どまりとする。
+    # GC イベントが 1 件もない実行 (GC 分析の対象外・単体テスト等) では行を出さない。
+    if ($null -eq $script:LogHeapCaptureTimes -or $script:LogHeapCaptureTimes.Count -eq 0) { return }
+    if (-not (Get-Variable -Name GcJvms -Scope Script -ErrorAction SilentlyContinue)) { return }
+    $jvms = $script:GcJvms
+    if ($null -eq $jvms -or $jvms.Count -eq 0) { return }
+    $windows = @{}
+    foreach ($jvm in $jvms) {
+        $first = [long]::MaxValue; $last = [long]0
+        foreach ($ev in $jvm.Events) {
+            $tk = [long]$ev.Ticks
+            if ($tk -gt 0) { if ($tk -lt $first) { $first = $tk }; if ($tk -gt $last) { $last = $tk } }
+        }
+        if ($last -le 0) { continue }
+        $wkey = ([string]$jvm.Container + "`t" + [string]$jvm.Service + "`t" + [string]$jvm.Task)
+        if (-not $windows.ContainsKey($wkey)) { $windows[$wkey] = @{ First = $first; Last = $last } }
+        else {
+            if ($first -lt $windows[$wkey].First) { $windows[$wkey].First = $first }
+            if ($last -gt $windows[$wkey].Last) { $windows[$wkey].Last = $last }
+        }
+    }
+    $fmt = 'MM/dd HH:mm:ss'
+    $gapLimit = [timespan]::FromMinutes(30)
+    foreach ($taskKey in @($script:LogHeapCaptureTimes.Keys | Sort-Object)) {
+        $cap = $script:LogHeapCaptureTimes[$taskKey]
+        $id = [pscustomobject]@{ Service = $cap.Service; Container = $cap.Container; TaskId = $cap.TaskId }
+        $names = [Collections.Generic.List[string]]::new()
+        $eff = @{}; $basisIssue = $false; $anyStamp = $false
+        foreach ($kindName in @('ヒストグラム','HPROF')) {
+            $eff[$kindName] = @{}
+            if (-not $cap.Kinds.ContainsKey($kindName)) { continue }
+            foreach ($role in @('before','after')) {
+                if (-not $cap.Kinds[$kindName].ContainsKey($role)) { continue }
+                $entry = $cap.Kinds[$kindName][$role]
+                $names.Add([string]$entry.FileName)
+                $value = $null
+                if ($null -ne $entry.NameStamp) { $value = [datetime]$entry.NameStamp }
+                elseif ($null -ne $entry.HeaderStamp) { $value = [datetime]$entry.HeaderStamp; $basisIssue = $true }
+                $eff[$kindName][$role] = $value
+                if ($null -ne $value) { $anyStamp = $true }
+            }
+        }
+        $capText = @()
+        foreach ($kindName in @('ヒストグラム','HPROF')) {
+            $b = $eff[$kindName]['before']; $a = $eff[$kindName]['after']
+            if ($null -eq $b -and $null -eq $a) { continue }
+            $capText += ('{0} {1} → {2}' -f $kindName,
+                $(if ($null -eq $b) { '時刻不明' } else { $b.ToString($fmt) }),
+                $(if ($null -eq $a) { '時刻不明' } else { $a.ToString($fmt) }))
+        }
+        $wkey = ($cap.Container + "`t" + $cap.Service + "`t" + $cap.TaskId)
+        $source = ($names.ToArray() -join ' / ')
+        if (-not $windows.ContainsKey($wkey)) {
+            New-LogHeapDiagnosticRow $id '照合' 'GC照合: 照合不可' @{ SourceFile = $source
+                Detail = ('同じタスクの gc.log (時刻のある GC イベント) が見つからないため、採取時刻と突き合わせできません。採取: ' + ($capText -join ' / ') + '。') }
+            continue
+        }
+        $gcFirst = [datetime]::new([long]$windows[$wkey].First); $gcLast = [datetime]::new([long]$windows[$wkey].Last)
+        $gcText = ('gc.log 期間 {0} ～ {1}' -f $gcFirst.ToString($fmt), $gcLast.ToString($fmt))
+        if (-not $anyStamp) {
+            New-LogHeapDiagnosticRow $id '照合' 'GC照合: 照合不可' @{ SourceFile = $source
+                Detail = ($gcText + '。採取ファイルの時刻がファイル名・HPROF ヘッダーから取得できないため、突き合わせできません。') }
+            continue
+        }
+        $hard = [Collections.Generic.List[string]]::new(); $soft = [Collections.Generic.List[string]]::new()
+        foreach ($kindName in @('ヒストグラム','HPROF')) {
+            $b = $eff[$kindName]['before']; $a = $eff[$kindName]['after']
+            if ($null -ne $b -and $null -ne $a -and $b -ge $a) { $hard.Add($kindName + ' の Before が After 以後の時刻です') }
+            if ($null -ne $b -and $b -gt $gcLast) { $hard.Add($kindName + ' の Before が gc.log の最終記録より後です') }
+            if ($null -ne $a -and $a -lt $gcFirst) { $hard.Add($kindName + ' の After が gc.log の先頭記録より前です') }
+        }
+        foreach ($role in @('before','after')) {
+            $h = $eff['ヒストグラム'][$role]; $p = $eff['HPROF'][$role]
+            if ($null -ne $h -and $null -ne $p -and [Math]::Abs(($h - $p).Ticks) -gt $gapLimit.Ticks) {
+                $soft.Add(('テスト{0}のヒストグラムと HPROF の採取時刻が30分以上離れています' -f $(if ($role -eq 'before') { '前' } else { '後' })))
+            }
+        }
+        if ($basisIssue) { $soft.Add('ファイル名に時刻のない HPROF はヘッダー (UTC) の時刻で照合しており、現地時刻との基準の差は未確認です') }
+        $verdict = if ($hard.Count -gt 0) { '不一致' } elseif ($soft.Count -gt 0) { '要確認' } else { '一致' }
+        $reasons = @($hard.ToArray()) + @($soft.ToArray())
+        $detail = $gcText + '。採取: ' + ($capText -join ' / ') + '。' +
+            $(if ($reasons.Count -gt 0) { ($reasons -join '。') + '。' } else { '採取時刻は gc.log の記録期間と整合しています。' }) +
+            'ファイル名の時刻はコンテナの現地時刻として GC ログの時刻と照合しています。'
+        Write-Host ('      GC照合 [{0} / {1} / {2}]: {3}' -f $cap.Service, $cap.Container, $cap.TaskId, $verdict)
+        New-LogHeapDiagnosticRow $id '照合' ('GC照合: ' + $verdict) @{ SourceFile = $source; Detail = $detail }
     }
 }
