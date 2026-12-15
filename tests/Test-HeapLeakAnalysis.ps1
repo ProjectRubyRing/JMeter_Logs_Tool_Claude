@@ -45,6 +45,29 @@ try {
     if ($owner.Count -lt 1 -or $owner[0].RetainedDeltaBytes -ne 31744) { throw ('Unexpected HPROF baseline or owner: ' + ($rows | ConvertTo-Json -Compress)) }
     'HeapLeakAnalysis engine tests OK'
 
+    # GC consistency: capture timestamps vs the same task's gc.log window.
+    $script:GcJvms = [Collections.Generic.List[object]]::new()
+    $script:GcJvms.Add(@{ Container = 'back'; Service = 'intra-api'; Task = 'one'
+        Events = @([pscustomobject]@{ Ticks = ([datetime]'2026-12-16 13:00:00').Ticks }, [pscustomobject]@{ Ticks = ([datetime]'2026-12-16 16:00:00').Ticks }) })
+    $script:LogHeapCaptureTimes = [Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
+    $capKinds = @{ 'ヒストグラム' = @{
+        before = [pscustomobject]@{ FileName = 'heap_histogram_before_20261216_140000.txt'; NameStamp = [datetime]'2026-12-16 14:00:00'; HeaderStamp = $null }
+        after  = [pscustomobject]@{ FileName = 'heap_histogram_after_20261216_150000.txt';  NameStamp = [datetime]'2026-12-16 15:00:00'; HeaderStamp = $null } } }
+    $script:LogHeapCaptureTimes[('intra-api' + "`t" + 'back' + "`t" + 'one')] =
+        [pscustomobject]@{ Service = 'intra-api'; Container = 'back'; TaskId = 'one'; Kinds = $capKinds }
+    $script:LogHeapCaptureTimes[('intra-api' + "`t" + 'back' + "`t" + 'nogc')] =
+        [pscustomobject]@{ Service = 'intra-api'; Container = 'back'; TaskId = 'nogc'; Kinds = $capKinds }
+    $gcRows = @(Add-LogHeapGcConsistencyRows)
+    $matchRow = @($gcRows | Where-Object { $_.TaskId -eq 'one' })
+    if ($matchRow.Count -ne 1 -or $matchRow[0].Status -ne 'GC照合: 一致') { throw ('GC consistency (match) failed: ' + ($gcRows | ConvertTo-Json -Compress)) }
+    $noGcRow = @($gcRows | Where-Object { $_.TaskId -eq 'nogc' })
+    if ($noGcRow.Count -ne 1 -or $noGcRow[0].Status -ne 'GC照合: 照合不可') { throw 'GC consistency (no gc.log) failed' }
+    $capKinds['ヒストグラム'].after.NameStamp = [datetime]'2026-12-16 12:30:00'
+    $gcRows2 = @(Add-LogHeapGcConsistencyRows)
+    $badRow = @($gcRows2 | Where-Object { $_.TaskId -eq 'one' })
+    if ($badRow.Count -ne 1 -or $badRow[0].Status -ne 'GC照合: 不一致') { throw 'GC consistency (order violation) failed' }
+    'HeapLeakAnalysis GC consistency tests OK'
+
     # End-to-end: ZIP map -> selected container/task -> diagnostics -> typed XLSX cells.
     Add-Type -AssemblyName System.IO.Compression
     Add-Type -AssemblyName System.IO.Compression.FileSystem
