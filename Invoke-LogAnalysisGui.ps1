@@ -103,11 +103,24 @@ function Get-TargetFileCount {
     return $n
 }
 
+function Get-RunTargetFileCount {
+    param($Inventory, [string[]]$Containers, [string[]]$Services, [string[]]$Sections)
+    $n = 0
+    if (@($Sections | Where-Object { $_ -ne 'heapleak' }).Count -gt 0) {
+        $n += Get-TargetFileCount $Inventory $Containers $Services
+    }
+    if ($Sections -contains 'heapleak') {
+        $n += Get-TargetFileCount $Inventory $Containers $Services 'heapleak_'
+    }
+    return $n
+}
+
 function Get-SectionFileCount {
     # 出力カテゴリごとに該当するログのファイル数を返す
     param($Inventory, [string[]]$Containers, [string[]]$Services, [string]$SectionId)
     if ($null -eq $Inventory -or $Containers.Length -eq 0 -or $Services.Length -eq 0) { return 0 }
     if ($SectionId -eq 'core') { return (Get-TargetFileCount $Inventory $Containers $Services) }
+    if ($SectionId -eq 'heapleak') { return (Get-TargetFileCount $Inventory $Containers $Services 'heapleak_') }
     if ($SectionId -eq 'gc') { return (Get-TargetFileCount $Inventory $Containers $Services 'gc_') }
     if ($SectionId -eq 'task') {
         return (Get-TargetFileCount $Inventory $Containers $Services 'trace_any_') + (Get-TargetFileCount $Inventory $Containers $Services 'mwaccess_')
@@ -703,7 +716,7 @@ function New-MainForm {
     $checkNone = New-Button 'すべて解除' 'CheckNoneButton' ($em * 5)
     $checkNone.Margin = New-Object System.Windows.Forms.Padding(0, 0, $gap, 0)
     $checkNone.Add_Click({ Set-AllServiceChecks $false })
-    $listNote = New-Label '数字は zip 内のファイル数' $fontSmall $ColorMuted
+    $listNote = New-Label '数字は有効な調査のファイル数' $fontSmall $ColorMuted
     $listNote.Anchor = [System.Windows.Forms.AnchorStyles]::Left
     $svcFlow.Controls.Add($checkAll)
     $svcFlow.Controls.Add($checkNone)
@@ -752,7 +765,7 @@ function New-MainForm {
     $secActionFlow.AutoSize = $true
     $secActionFlow.WrapContents = $false
     $secActionFlow.Margin = New-Object System.Windows.Forms.Padding(0, $gap, 0, 0)
-    $secAllBtn = New-Button 'すべて選択' 'CheckAllSectionsButton' ($em * 5)
+    $secAllBtn = New-Button '通常項目をすべて選択' 'CheckAllSectionsButton' ($em * 5)
     $secAllBtn.Margin = New-Object System.Windows.Forms.Padding(0, 0, $gap, 0)
     $secAllBtn.Add_Click({ Set-AllSectionChecks $true })
     $secNoneBtn = New-Button 'すべて解除' 'CheckNoneSectionsButton' ($em * 5)
@@ -841,6 +854,9 @@ function New-MainForm {
         elseif ($sec.Id -eq 'access') {
             Add-GridRow $secList @((New-XmlModeRow 'AccessXml' '※<CA_ERRORFLG> は常に列展開' $fontSmall $indent $gap))
             Add-GridRow $secList @((New-ListLimitRow 'AccessXml' 'accesslog一覧' $fontSmall $indent $gap $descWidth))
+        }
+        elseif ($sec.Id -eq 'heapleak') {
+            Add-GridRow $secList @((New-Label '採取元メタデータがない場合は、同じ JVM・試験・採取条件の前後ファイルだけを入れてください。ヒープダンプには機密情報が含まれ得るため、管理された端末で扱ってください。' $fontSmall $ColorMuted 0 $descWidth))
         }
         elseif ($sec.Id -eq 'gc') {
             Add-GridRow $secList @((New-GcSettingsPanel $fontSmall $indent $gap $descWidth))
@@ -946,13 +962,15 @@ function Update-Inventory {
     }
     if ($null -ne $inv) {
         if ($inv.Services.Length -eq 0) {
-            $message = 'zip ファイル内に <front|back>/logs/<ECSサービス>/ の構造のログが見つかりません。'
+            $message = 'zip ファイル内に <front|back>/logs/<ECSサービス>/ の構造のログやヒープ診断ファイルが見つかりません。'
             $color = $ColorAlert
         }
         else {
             $total = $inv.Containers['front'] + $inv.Containers['back']
             $message = ('zip ファイル内のログ: ECS サービス {0} 件・{1:N0} ファイル (front {2:N0} / back {3:N0})' -f $inv.Services.Length, $total, $inv.Containers['front'], $inv.Containers['back'])
-            if ($inv.Excluded -gt 0) { $message += ('。mid 配下の perf フォルダー内の {0:N0} ファイルは調査対象外です。' -f $inv.Excluded) }
+            $heapN = [int]$inv.HeapContainers['front'] + [int]$inv.HeapContainers['back']
+            if ($heapN -gt 0) { $message += ('。ヒープ診断候補 {0:N0} ファイル (調査を選んだ場合のみ処理)' -f $heapN) }
+            if ($inv.Excluded -gt 0) { $message += ('。通常ログ対象外の perf ファイル {0:N0} 件。' -f $inv.Excluded) }
             $color = $ColorText
         }
     }
@@ -1025,6 +1043,7 @@ function Set-AllSectionChecks {
     $script:State.Populating = $true
     try {
         foreach ($sec in $OutputSections) {
+            if ($Checked -and $sec.Id -eq 'heapleak') { continue } # ヒープ診断には明示的な選択が必要
             $script:Ui.SectionChecks[$sec.Id].Checked = $Checked
         }
     }
@@ -1059,6 +1078,12 @@ function Update-TargetCount {
     $conts = @(Get-CheckedContainers)
     $svcs = @(Get-CheckedServices)
     $secs = @(Get-CheckedSections)
+    if ($null -ne $inv) {
+        foreach ($item in $ui.ServiceList.Items) {
+            $item.SubItems[1].Text = Format-Count (Get-RunTargetFileCount $inv @('front') @([string]$item.Tag) $secs)
+            $item.SubItems[2].Text = Format-Count (Get-RunTargetFileCount $inv @('back') @([string]$item.Tag) $secs)
+        }
+    }
     $color = $ColorAlert
     if ($conts.Length -eq 0) {
         $text = 'コンテナを 1 つ以上選んでください。'
@@ -1071,12 +1096,12 @@ function Update-TargetCount {
         $color = $ColorMuted
     }
     else {
-        $n = Get-TargetFileCount $inv $conts $svcs
+        $n = Get-RunTargetFileCount $inv $conts $svcs $secs
         if ($n -eq 0) {
-            $text = '選んだコンテナと ECS サービスの組み合わせに該当するログがありません。'
+            $text = '選んだコンテナ・サービス・出力カテゴリに該当するファイルがありません。'
         }
         else {
-            $detail = @($conts | ForEach-Object { '{0} {1:N0}' -f $_, (Get-TargetFileCount $inv @($_) $svcs) }) -join ' / '
+            $detail = @($conts | ForEach-Object { '{0} {1:N0}' -f $_, (Get-RunTargetFileCount $inv @($_) $svcs $secs) }) -join ' / '
             $text = ('解析対象: {0:N0} ファイル ({1})' -f $n, $detail)
             $color = $ColorAccent
         }
@@ -1289,9 +1314,9 @@ function Get-RunRequest {
     if ($conts.Length -eq 0) { Show-Message 'コンテナを 1 つ以上選んでください。'; return $null }
     if ($svcs.Length -eq 0) { Show-Message 'ECS サービスを 1 つ以上選んでください。'; return $null }
     if ($secs.Length -eq 0) { Show-Message '出力する Excel ブックの内容を 1 つ以上選んでください。'; return $null }
-    $count = Get-TargetFileCount $inv $conts $svcs
+    $count = Get-RunTargetFileCount $inv $conts $svcs $secs
     if ($count -eq 0) {
-        Show-Message "選んだコンテナと ECS サービスの組み合わせに該当するログがありません。`nECS サービスの一覧の front / back のファイル数を確認してください。"
+        Show-Message "選んだコンテナ・サービス・出力カテゴリに対象ファイルがありません。`nヒープ診断ファイルだけの zip では「メモリリーク調査」を選んでください。"
         return $null
     }
     $selectedHasFiles = $false
@@ -1373,10 +1398,7 @@ function Get-RunRequest {
     $secParam = $secs
     $secLabels = @($secs | ForEach-Object { $SectionById[$_].Label })
     $secText = $secLabels -join ', '
-    if ($secs.Length -eq $OutputSections.Length) {
-        $secParam = @('all')
-        $secText = ('すべて ({0} カテゴリ)' -f $OutputSections.Length)
-    }
+    # heapleak は all の既定範囲には含まれないため、選択した ID を明示する。
     $traceSelected = ($secs -contains 'trace')
     $accessSelected = ($secs -contains 'access')
     # tracelog / accesslog の XML 出力形式
@@ -1411,7 +1433,7 @@ function Get-RunRequest {
         TraceSelected = $traceSelected; AccessSelected = $accessSelected
         TraceXmlMode = $traceXmlMode; TraceXmlText = $traceXmlText
         AccessXmlMode = $accessXmlMode; AccessXmlText = $accessXmlText
-        AskStartTime = [bool]$ui.AskStart.Checked
+        AskStartTime = ([bool]$ui.AskStart.Checked -and (Get-TargetFileCount $inv $conts $svcs) -gt 0 -and @($secs | Where-Object { $_ -ne 'heapleak' }).Count -gt 0)
         GcSelected = $gcSelected; GcPauseTargetMs = $gcTarget; GcTopPauses = $gcTop; GcRuleFile = $gcRule
     }
 }

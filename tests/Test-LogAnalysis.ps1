@@ -1245,7 +1245,7 @@ continuation NEEDLE
     # ------------------------------------------------------------------
     # 出力カテゴリ選択 (-Section) および GUI 選択・説明表示の検証
     # ------------------------------------------------------------------
-    Assert-Equal 7 $OutputSections.Length '出力カテゴリ定義は 7 種類'
+    Assert-Equal 8 $OutputSections.Length '出力カテゴリ定義は 8 種類 (メモリリーク調査を含む)'
     foreach ($sec in $OutputSections) {
         Assert-Equal $true ($sec.Label.Length -gt 0 -and $sec.Sheets.Length -gt 0 -and $sec.Description.Length -gt 0) "カテゴリ $($sec.Id) に名称・シート・説明がある"
     }
@@ -1404,6 +1404,7 @@ continuation NEEDLE
     Assert-Fails { & $analyzer -ZipPath $secZip -OutputPath $report -Section gc -GcLog:$false } '出力するカテゴリが 1 つも選択されていません'
 
     # 8) GUI のカテゴリ選択・説明表示・XML 形式連動・Get-RunRequest の動作検証
+    if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
     Add-Type -AssemblyName System.Windows.Forms, System.Drawing
     $guiSrc = [IO.File]::ReadAllText((Join-Path $toolRoot 'Invoke-LogAnalysisGui.ps1'), [Text.Encoding]::UTF8)
     $guiBootIdx = $guiSrc.IndexOf('#region ---------- 起動 ----------')
@@ -1422,7 +1423,7 @@ continuation NEEDLE
             if ($form.Width -gt $wa.Width -or $form.Height -gt $wa.Height) {
                 throw "GUI が作業領域に収まりません ($($form.Width)x$($form.Height) > $($wa.Width)x$($wa.Height))"
             }
-            if ($script:Ui.SectionChecks.Count -ne 7) { throw "GUI カテゴリチェック数が 7 ではありません ($($script:Ui.SectionChecks.Count))" }
+            if ($script:Ui.SectionChecks.Count -ne 8) { throw "GUI カテゴリチェック数が 8 ではありません ($($script:Ui.SectionChecks.Count))" }
             foreach ($sec in $OutputSections) {
                 $descCtrl = @($form.Controls.Find(('SectionDesc_' + $sec.Id), $true))
                 if ($descCtrl.Count -ne 1 -or [string]::IsNullOrWhiteSpace($descCtrl[0].Text)) { throw "GUI 説明ラベル不足 ($($sec.Id))" }
@@ -1433,7 +1434,10 @@ continuation NEEDLE
             $coreCnt = $script:Ui.SectionCounts['core'].Text
             if ($coreCnt -ne '対象: 6 ファイル (うち access_log 1 はエラー抽出の対象外)') { throw "GUI 基本レポートのファイル数の内訳が想定外です ($coreCnt)" }
             $reqAll = Get-RunRequest
-            if (($reqAll.Sections -join ',') -ne 'all') { throw "全選択時の Sections が all ではありません ($($reqAll.Sections -join ','))" }
+            $ordinary = @($OutputSections | Where-Object Id -ne 'heapleak' | ForEach-Object Id)
+            if ((@($reqAll.Sections | Sort-Object) -join ',') -ne (@($ordinary | Sort-Object) -join ',')) {
+                throw "全選択でもメモリリーク調査は明示的に選択する必要があります ($($reqAll.Sections -join ','))"
+            }
 
             Set-AllSectionChecks $false
             if ($script:Ui.TraceXmlPanel.Enabled -or $script:Ui.AccessXmlPanel.Enabled) { throw '未選択時に XML 形式パネルが無効化されていません' }
@@ -1501,6 +1505,7 @@ continuation NEEDLE
         }
     }
     & $guiTestScript $guiDefs $toolRoot $secZip $caseDir
+    } else { Write-Host 'GUI のカテゴリ操作テストは Windows のみ実行します。' }
 
     # ------------------------------------------------------------------
     # 不具合の修正の確認

@@ -219,6 +219,11 @@
     時系列の期間はグラフと同じで、対象期間の開始時刻 (既定はログの終了日の 0:00) から、ログの最終時刻を含む区間までです。
     ピーク 1 分・ピーク 1 時間の集計と、タスク負荷時間帯シート (1 時間ごと) には影響しません。
 
+.PARAMETER MemoryLeakAnalysis
+    同じ ECS タスクの perf/ または perf/leak/ にある jcmd のヒストグラムと HPROF を比較し、
+    メモリリーク調査シートを追加します。既定は実行しません。調査だけなら -Section heapleak。
+    前後は同じ JVM・試験・採取条件で揃えてください。取得元メタファイルは必須ではありません。
+
 .PARAMETER LogEncoding
     ログファイルの文字コード (既定値 utf-8)。例: shift_jis, euc-jp
 
@@ -329,6 +334,8 @@ param(
     [int]$MaxMwAccessRows = 100000,
 
     [switch]$GcLog,
+
+    [switch]$MemoryLeakAnalysis,
 
     [ValidateRange(0, 1440)]
     [int]$GcBucketMinutes = 0,
@@ -13903,7 +13910,7 @@ if ($PSBoundParameters.ContainsKey('Section')) {
     }
     $allSec = ($selSections -contains 'all')
     foreach ($sec in $OutputSections) {
-        $enabledSectionMap[$sec.Id] = ($allSec -or $selSections -contains $sec.Id)
+        $enabledSectionMap[$sec.Id] = (($allSec -and $sec.Id -ne 'heapleak') -or $selSections -contains $sec.Id)
     }
 }
 else {
@@ -13914,6 +13921,11 @@ else {
 if ($PSBoundParameters.ContainsKey('GcLog')) {
     $enabledSectionMap['gc'] = [bool]$GcLog
 }
+if ($PSBoundParameters.ContainsKey('MemoryLeakAnalysis')) {
+    $enabledSectionMap['heapleak'] = [bool]$MemoryLeakAnalysis
+}
+$script:optHeapLeak = [bool]$enabledSectionMap['heapleak']
+$script:HeapLeakRows = @()
 $selectedSectionIds = @($KnownSections | Where-Object { $enabledSectionMap[$_] })
 if ($selectedSectionIds.Length -eq 0) {
     throw '出力するカテゴリが 1 つも選択されていません。-Section または -GcLog の指定を確認してください。'
@@ -14051,6 +14063,7 @@ try {
     $files = New-Object System.Collections.Generic.List[object]          # 解析対象 (エラー・警告・SQL の抽出 + 検索)
     $searchFiles = New-Object System.Collections.Generic.List[object]    # 検索のみ (出力対象外のログ)
     $excludedFiles = New-Object System.Collections.Generic.List[object]  # 調査対象外 (mid 配下の perf フォルダー内)
+    $heapEntries = New-Object System.Collections.Generic.List[object]
     $foundServices = New-Object 'System.Collections.Generic.SortedDictionary[string,int]'
     # ECS サービス名の表記 (大文字・小文字だけが違うフォルダー (API / api) は、zip 内で最初に現れた表記にそろえる。
     # サマリー・グラフと同じく、分析・一覧シートでも同じサービスとして集計するため)
@@ -14060,6 +14073,15 @@ try {
         $logEntry = Get-LogArchiveEntry $entry
         if ($null -eq $logEntry) { continue }
         if ($logEntry.Excluded) {
+            if ($script:optHeapLeak -and $logEntry.HeapLeak) {
+                $heapSvc = $logEntry.Service.ToLowerInvariant()
+                $foundServices[$heapSvc] = 1
+                if (($allContainers -or $selContainers -contains $logEntry.Container) -and
+                        ($allServices -or $selServices -contains $heapSvc)) {
+                    $heapEntries.Add([pscustomobject]@{ Entry = $entry; Log = $logEntry; Service = $heapSvc })
+                    continue
+                }
+            }
             $excludedFiles.Add($logEntry)
             continue
         }
@@ -14149,7 +14171,7 @@ try {
     if ($excludedFiles.Count -gt 0) {
         Write-Host ('      mid 配下の perf フォルダー内の {0:N0} ファイルを調査対象から除外しました。' -f $excludedFiles.Count)
     }
-    if ($files.Count -eq 0) {
+    if ($files.Count -eq 0 -and $heapEntries.Count -eq 0) {
         throw ("対象となるログファイルがありません。zip 内の構造 (<front|back>/logs/<サービス>/...) と -Container / -Service の指定を確認してください。(zip 内のサービス: {0})" -f ($foundServices.Keys -join ', '))
     }
 
@@ -14183,8 +14205,14 @@ try {
         elseif ($f.TaskSrc -eq 'TRACE') { $taskTraceList.Add($f) }
         if ($f.MwAccess) { $mwAccessList.Add($f) }
     }
+    # メタファイルなしの診断専用 ZIP はログ未計測であり、0 件のログとして解析しない。
+    if ($files.Count -eq 0 -and $heapEntries.Count -gt 0) {
+        $script:optCore = $false; $script:optGc = $false; $script:optTask = $false
+        $script:optMwAccess = $false; $script:optSql = $false; $script:optTrace = $false; $script:optAccess = $false
+    }
+    foreach ($h in $heapEntries) { $containerSeen[$h.Log.Container] = $true }
     $scopeContainers = @($KnownContainers | Where-Object { $containerSeen.ContainsKey($_) })
-    $scopeServices = @($files | ForEach-Object { $_.Service } | Sort-Object -Unique)
+    $scopeServices = @((@($files | ForEach-Object { $_.Service }) + @($heapEntries | ForEach-Object { $_.Service })) | Sort-Object -Unique)
     $traceFiles = $traceList.ToArray()
     $traceXmlFiles = $traceXmlList.ToArray()
     $accessFiles = $accessList.ToArray()
@@ -15225,6 +15253,12 @@ try {
         }
     }
     Write-Progress -Activity 'ログ解析中' -Completed
+    if ($script:optHeapLeak -and $heapEntries.Count -gt 0) {
+        Write-Host ('      メモリリーク調査: {0:N0} 採取ファイル (ログの集計期間とは独立)' -f $heapEntries.Count)
+        . (Join-Path $PSScriptRoot 'HeapLeakAnalysis.ps1')
+        . (Join-Path $PSScriptRoot 'LogHeapArchive.ps1')
+        $script:HeapLeakRows = @(Invoke-LogHeapArchiveAnalysis -Entries $heapEntries.ToArray())
+    }
     if ($resumedCount -gt 0) {
         Write-Host ('      解析済みのため読み飛ばしたファイル: {0} / {1}' -f $resumedCount, $nAll)
     }
@@ -15467,7 +15501,8 @@ foreach ($group in $script:Groups.Values) {
 }
 if ($null -eq $periodFirst) {
     # 空のグラフに必要な区間だけを入力ファイルの日付で作る。
-    $periodFirst = $files[0].BaseDate; $periodLast = $periodFirst
+    $periodFirst = if ($files.Length -gt 0) { $files[0].BaseDate } else { $startedAt.Date }
+    $periodLast = $periodFirst
 }
 $lastDayText = '不明'
 $firstDayText = '不明'
@@ -18028,6 +18063,32 @@ function Write-LogWorkbook {
     }
     Write-TableSheet -Zip $xlsx -Name $MwErrRawList -Title 'ミドルウェアログ：エラー一覧 (1 行マージ前・参考)' -Note $note -NoteIsAlert $false -Columns $cols -Rows $items -Gray
     } # end if ($script:optCore) 対象ファイル・マージ前
+
+    if ($script:optHeapLeak -and $script:HeapLeakRows.Count -gt 0) {
+        $heapRows = New-Object 'System.Collections.Generic.List[object[]]'
+        foreach ($hr in $script:HeapLeakRows) {
+            # Normalize script/compiled analyzer results before crossing into the compiled Open XML writer.
+            $heapRow = [object[]]::new(17)
+            $heapFields = @('Service','Container','TaskId','Evidence','Status','Candidate','Program','SourceFile',
+                'BeforeCount','AfterCount','DeltaCount','BeforeBytes','AfterBytes','DeltaBytes','RetainedDeltaBytes','ClassFile','Detail')
+            for ($hi = 0; $hi -lt $heapFields.Length; $hi++) {
+                $heapValue = $hr.($heapFields[$hi])
+                if ($hi -lt 8 -or $hi -ge 15) { $heapRow[$hi] = [string]$heapValue }
+                elseif ($null -ne $heapValue) { $heapRow[$hi] = [long]$heapValue }
+            }
+            $heapRows.Add($heapRow)
+        }
+        $heapHeaders = @('ECSサービス','コンテナ','タスクID','根拠','判定','クラス／保持元','プログラム候補',
+            'ZIP 内の採取ファイル','前 個数','後 個数','差分 個数','前 浅いサイズ (B)','後 浅いサイズ (B)','差分 浅いサイズ (B)','差分 保持サイズ (B, 推定)','クラス／ソースファイル候補','根拠・確認事項')
+        $heapWidths = @(16,11,34,20,18,46,32,58,14,14,14,19,19,20,22,53,66)
+        $heapCols = @(for ($hi = 0; $hi -lt $heapHeaders.Length; $hi++) {
+            @{ H = $heapHeaders[$hi]; W = $heapWidths[$hi]; S = $(if ($hi -ge 8 -and $hi -le 14) { $S_INT } else { $S_WRAP }); I = $hi }
+        })
+        Write-TableSheet -Zip $xlsx -Name 'メモリリーク調査' -Title 'メモリリーク調査 (試験前後のヒープ採取)' `
+            -Note '採取ファイルがある対象だけを記載。ヒストグラムは実測、HPROF のサイズは推定です。空欄は未計測または比較不可。' `
+            -Note2 '採取ファイルの前後比較はログの期間指定とは独立です。同じ JVM・試験・採取条件であることを確認してください。候補はリーク確定ではありません。' `
+            -NoteIsAlert $false -Columns $heapCols -Rows $heapRows
+    }
 
     # 保護: 万一出力されたシートが 0 枚にならないようにする
     if ($script:SheetDefs.Count -eq 0) {
