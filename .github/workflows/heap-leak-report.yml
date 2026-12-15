@@ -2,7 +2,7 @@ name: Heap leak report regressions
 on:
   pull_request:
   push:
-    branches: [main, feature/heap-leak-sheet]
+    branches: [main, feature/heap-leak-sheet, 'fix/heap-gc-*']
 permissions:
   contents: read
 jobs:
