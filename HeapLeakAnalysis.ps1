@@ -14,7 +14,7 @@ function Get-LogHeapCaptureStamp {
     if ($Kind -eq 'HPROF') {
         $header = [JMeterLogHeap.PerfLeakAnalyzer]::ReadHprofHeader([string]$File.Path)
         if ($header.Valid -and $header.TimestampMs -gt 0) {
-            try { $stamp = ([datetime]'1970-01-01').AddMilliseconds($header.TimestampMs); $basis = 'HPROF ヘッダー (UTC)' } catch { }
+            try { $stamp = [DateTimeOffset]::FromUnixTimeMilliseconds($header.TimestampMs).UtcDateTime; $basis = 'HPROF ヘッダー (UTC)' } catch { }
         }
     }
     if ($null -eq $stamp) {
@@ -77,28 +77,13 @@ function Invoke-LogHeapLeakAnalysis {
     }
     foreach ($key in @($targets.Keys | Sort-Object)) {
         $group = $targets[$key]; $kind = [string]$group.Kind; $ex = $group.Files[0]
+        Set-LogHeapCapturePair $ex $kind $null $null '前後ペア未確定'
         if ($group.Files.Count -gt 16) {
             New-LogHeapDiagnosticRow $ex $kind '比較不可' @{ Detail = '同一対象の採取候補が16件を超えています。試験ごとにファイルを分けてください。' }
             continue
         }
         try {
             $stamps = @($group.Files | ForEach-Object { Get-LogHeapCaptureStamp $_ $kind })
-            if ($null -ne $script:LogHeapCaptureTimes) {
-                $taskKey = ([string]$ex.Service + "`t" + [string]$ex.Container + "`t" + [string]$ex.TaskId)
-                if (-not $script:LogHeapCaptureTimes.ContainsKey($taskKey)) {
-                    $script:LogHeapCaptureTimes[$taskKey] = [pscustomobject]@{ Service = [string]$ex.Service; Container = [string]$ex.Container; TaskId = [string]$ex.TaskId; Kinds = @{} }
-                }
-                $kindMap = @{}
-                foreach ($stamp in $stamps) {
-                    if ($stamp.Role -ne 'before' -and $stamp.Role -ne 'after') { continue }
-                    $kindMap[$stamp.Role] = [pscustomobject]@{
-                        FileName = [string]$stamp.File.Name
-                        NameStamp = (Get-LogHeapFileNameStamp $stamp.File)
-                        HeaderStamp = $(if ($stamp.Basis -eq 'HPROF ヘッダー (UTC)') { $stamp.Stamp } else { $null })
-                    }
-                }
-                $script:LogHeapCaptureTimes[$taskKey].Kinds[$kind] = $kindMap
-            }
             $be = @($stamps | Where-Object Role -eq before); $af = @($stamps | Where-Object Role -eq after)
             $bad = @($stamps | Where-Object Role -eq conflict)
             $before = $null; $after = $null; $reason = ''; $method = ''; $reference = $null
@@ -123,6 +108,7 @@ function Invoke-LogHeapLeakAnalysis {
                 $filesText = ($group.Files | ForEach-Object { [string]$_.Source }) -join ' / '
                 $status = if ($reference) { '単一時点' } else { '比較不可' }
                 New-LogHeapDiagnosticRow $ex $kind $status @{ SourceFile = $filesText; Detail = $reason }
+                Set-LogHeapCapturePair $ex $kind $null $null $reason
                 if (-not $reference) { continue }
             }
             $first = $before; $last = $after
@@ -149,6 +135,8 @@ function Invoke-LogHeapLeakAnalysis {
                 }
             }
             $pair = $null -ne $a -and $null -ne $b -and -not $invalid
+            if ($pair) { Set-LogHeapCapturePair $ex $kind $first $last '' }
+            elseif ($invalid) { Set-LogHeapCapturePair $ex $kind $null $null '読込不可の採取ファイルを比較から除外しました。' }
             if ($null -eq $a -and $null -eq $b) { continue }
             $source = (@($first,$last) | Where-Object { $null -ne $_ } | ForEach-Object { [string]$_.File.Source }) -join ' → '
             $graphPair = $kind -eq 'HPROF' -and $pair -and $a.IsDetailedGraph -and $b.IsDetailedGraph
@@ -223,93 +211,165 @@ function Invoke-LogHeapLeakAnalysis {
     }
 }
 
+function Get-LogHeapGcKey {
+    param([string]$Service,[string]$Container,[string]$Task)
+    return ($Service.ToLowerInvariant() + "`t" + $Container.ToLowerInvariant() + "`t" + $Task)
+}
+
+function Set-LogHeapCapturePair {
+    param($GroupFile,[string]$Kind,$Before,$After,[string]$Issue)
+    if ($null -eq $script:LogHeapCaptureTimes) { return }
+    $key = Get-LogHeapGcKey $GroupFile.Service $GroupFile.Container $GroupFile.TaskId
+    if (-not $script:LogHeapCaptureTimes.ContainsKey($key)) {
+        $script:LogHeapCaptureTimes[$key] = [pscustomobject]@{
+            Service = $GroupFile.Service; Container = $GroupFile.Container; TaskId = $GroupFile.TaskId; Kinds = @{}
+        }
+    }
+    $parts = @{ Issue = $Issue }
+    foreach ($role in 'before','after') {
+        $capture = if ($role -eq 'before') { $Before } else { $After }
+        if ($null -eq $capture) { continue }
+        $parts[$role] = [pscustomobject]@{
+            FileName = [string]$capture.File.Name
+            NameStamp = (Get-LogHeapFileNameStamp $capture.File)
+            HeaderStamp = $(if ($capture.Basis -eq 'HPROF ヘッダー (UTC)') { $capture.Stamp } else { $null })
+        }
+    }
+    $script:LogHeapCaptureTimes[$key].Kinds[$Kind] = $parts
+}
+
+function Convert-LogHeapGcCapture {
+    param($Entry,$Window)
+    if ($Window.Utc) {
+        if ($null -ne $Entry.HeaderStamp) { return ([datetime]$Entry.HeaderStamp).Ticks }
+        if ($null -ne $Entry.NameStamp -and $null -ne $Window.LocalOffset) {
+            return (([datetime]$Entry.NameStamp).Ticks - [long]$Window.LocalOffset * [TimeSpan]::TicksPerMinute)
+        }
+        return $null
+    }
+    # Without an offset, a filename and the log's displayed clock can only be
+    # compared provisionally; an HPROF UTC header is not a wall-clock value.
+    if ($null -ne $Entry.NameStamp) { return ([datetime]$Entry.NameStamp).Ticks }
+    return $null
+}
+
 function Add-LogHeapGcConsistencyRows {
-    # 採取ファイルのタイムスタンプと、同じタスクの gc.log の記録期間 (時刻のある GC イベントの最初と最後) を突き合わせ、
-    # タスクごとに 1 行の照合結果を出す。ファイル名の時刻はコンテナの現地時刻であり、GC ログの時刻と同じ基準で比較できる。
-    # HPROF ヘッダーの時刻は UTC のため、ファイル名の時刻がない場合だけ使い、その場合は「要確認」どまりとする。
-    # GC イベントが 1 件もない実行 (GC 分析の対象外・単体テスト等) では行を出さない。
+    param($WindowsByTask)
     if ($null -eq $script:LogHeapCaptureTimes -or $script:LogHeapCaptureTimes.Count -eq 0) { return }
-    if (-not (Get-Variable -Name GcJvms -Scope Script -ErrorAction SilentlyContinue)) { return }
-    $jvms = $script:GcJvms
-    if ($null -eq $jvms -or $jvms.Count -eq 0) { return }
-    $windows = @{}
-    foreach ($jvm in $jvms) {
-        $first = [long]::MaxValue; $last = [long]0
-        foreach ($ev in $jvm.Events) {
-            $tk = [long]$ev.Ticks
-            if ($tk -gt 0) { if ($tk -lt $first) { $first = $tk }; if ($tk -gt $last) { $last = $tk } }
-        }
-        if ($last -le 0) { continue }
-        $wkey = ([string]$jvm.Container + "`t" + [string]$jvm.Service + "`t" + [string]$jvm.Task)
-        if (-not $windows.ContainsKey($wkey)) { $windows[$wkey] = @{ First = $first; Last = $last } }
-        else {
-            if ($first -lt $windows[$wkey].First) { $windows[$wkey].First = $first }
-            if ($last -gt $windows[$wkey].Last) { $windows[$wkey].Last = $last }
-        }
-    }
-    $fmt = 'MM/dd HH:mm:ss'
-    $gapLimit = [timespan]::FromMinutes(30)
-    foreach ($taskKey in @($script:LogHeapCaptureTimes.Keys | Sort-Object)) {
-        $cap = $script:LogHeapCaptureTimes[$taskKey]
-        $id = [pscustomobject]@{ Service = $cap.Service; Container = $cap.Container; TaskId = $cap.TaskId }
+    foreach ($key in @($script:LogHeapCaptureTimes.Keys | Sort-Object)) {
+        $cap = $script:LogHeapCaptureTimes[$key]
         $names = [Collections.Generic.List[string]]::new()
-        $eff = @{}; $basisIssue = $false; $anyStamp = $false
-        foreach ($kindName in @('ヒストグラム','HPROF')) {
-            $eff[$kindName] = @{}
-            if (-not $cap.Kinds.ContainsKey($kindName)) { continue }
-            foreach ($role in @('before','after')) {
-                if (-not $cap.Kinds[$kindName].ContainsKey($role)) { continue }
-                $entry = $cap.Kinds[$kindName][$role]
-                $names.Add([string]$entry.FileName)
-                $value = $null
-                if ($null -ne $entry.NameStamp) { $value = [datetime]$entry.NameStamp }
-                elseif ($null -ne $entry.HeaderStamp) { $value = [datetime]$entry.HeaderStamp; $basisIssue = $true }
-                $eff[$kindName][$role] = $value
-                if ($null -ne $value) { $anyStamp = $true }
+        $notes = [Collections.Generic.List[string]]::new()
+        $hard = $false; $soft = $false; $valid = 0; $evaluated = 0
+        $taskEvidence = $null
+        if ($null -ne $WindowsByTask -and $WindowsByTask.ContainsKey($key)) { $taskEvidence = $WindowsByTask[$key] }
+        $windows = @()
+        if ($null -ne $taskEvidence) {
+            $windows = @(Join-LogHeapGcWindows $taskEvidence.Windows)
+            if ($taskEvidence.Incomplete) { $soft = $true; $notes.Add('GC 記録の一部は読込エラーまたは処理上限のため確認できません') }
+        }
+        if ($windows.Count -eq 0) { $notes.Add('同じコンテナ・サービス・タスクの比較可能な時刻付き GC 記録がありません') }
+        else {
+            foreach ($w in @($windows | Select-Object -First 4)) {
+                $fmt = 'yyyy/MM/dd HH:mm:ss'
+                $notes.Add(('gc.log {0} ～ {1} ({2})' -f [datetime]::new($w.First).ToString($fmt),
+                    [datetime]::new($w.Last).ToString($fmt), $(if ($w.Utc) { 'UTC' } else { 'ログ表記・オフセット不明' })))
+            }
+            if ($windows.Count -gt 4) { $notes.Add("GC 記録区間は計 $($windows.Count) 件です") }
+            if ($windows.Count -gt 1) { $soft = $true; $notes.Add('複数の GC 記録区間があります。未記録の区間・JVM 再起動をまたいで連続とはみなしません') }
+        }
+        foreach ($kind in @('ヒストグラム','HPROF')) {
+            if (-not $cap.Kinds.ContainsKey($kind)) { continue }
+            $pair = $cap.Kinds[$kind]
+            foreach ($role in 'before','after') {
+                if (-not $pair.ContainsKey($role)) { continue }
+                $entry = $pair[$role]
+                if ($entry.FileName) { $names.Add([string]$entry.FileName) }
+                $label = $kind + ' ' + $role
+                if ($null -ne $entry.HeaderStamp) { $notes.Add($label + ': ' + ([datetime]$entry.HeaderStamp).ToString('yyyy/MM/dd HH:mm:ss.fff') + ' (HPROF ヘッダー UTC)') }
+                elseif ($null -ne $entry.NameStamp) { $notes.Add($label + ': ' + ([datetime]$entry.NameStamp).ToString('yyyy/MM/dd HH:mm:ss') + ' (ファイル名)') }
+            }
+            if ($pair.Issue -or -not $pair.ContainsKey('before') -or -not $pair.ContainsKey('after')) {
+                $soft = $true
+                $notes.Add($kind + ' の有効な前後ペアが確定していません' + $(if ($pair.Issue) { ': ' + $pair.Issue } else { '' }))
+                continue
+            }
+            $valid++
+            $before = $pair.before; $after = $pair.after
+            $comparable = 0; $matches = 0; $reversed = 0; $seenBefore = $false; $seenAfter = $false; $wallReference = $false
+            foreach ($w in $windows) {
+                $bt = Convert-LogHeapGcCapture $before $w
+                $at = Convert-LogHeapGcCapture $after $w
+                if ($null -eq $bt -or $null -eq $at) { continue }
+                if (-not $w.Utc) {
+                    $soft = $true
+                    $wallReference = $true
+                    continue
+                }
+                $comparable++
+                if ($bt -ge $at) { $reversed++; continue }
+                if ($bt -gt $w.Last) { $seenBefore = $true; continue }
+                if ($at -lt $w.First) { $seenAfter = $true; continue }
+                if ($w.First -lt $w.Last) { $matches++ }
+            }
+            if ($wallReference) { $notes.Add($kind + ': GC ログの UTC オフセットがないため、ファイル名とログ表記の時刻は参考です') }
+            if ($comparable -eq 0) {
+                $soft = $true
+                if ($windows.Count -gt 0) { $notes.Add($kind + ': 採取と GC 記録を同じ時刻基準にできないか、採取時刻を取得できません') }
+                continue
+            }
+            $evaluated++
+            if ($reversed -eq $comparable) {
+                $hard = $true; $notes.Add($kind + ' の Before が After 以後です')
+            } elseif ($matches -eq 0) {
+                if (-not $taskEvidence.Incomplete -and $comparable -eq $windows.Count -and
+                    $reversed -eq 0 -and ($seenBefore -xor $seenAfter)) {
+                    # A single GC timestamp can establish disjoint order, but not a strong match.
+                    if (($windows | Where-Object { $_.First -eq $_.Last } | Select-Object -First 1)) { $soft = $true }
+                    else { $hard = $true }
+                    $notes.Add($kind + ' の前後区間は観測できた GC 記録と重なりません')
+                } else { $soft = $true; $notes.Add($kind + ': 重複する連続 GC 記録を確認できません') }
+            } elseif ($comparable -lt $windows.Count -or $reversed -gt 0) { $soft = $true }
+        }
+        # Check different acquisition methods only in a proven shared clock.
+        if ($cap.Kinds.ContainsKey('HPROF') -and $cap.Kinds.ContainsKey('ヒストグラム')) {
+            $h = $cap.Kinds['HPROF']; $c = $cap.Kinds['ヒストグラム']
+            $offsets = @($windows | ForEach-Object { if ($_.Utc -and $null -ne $_.LocalOffset) { $_.LocalOffset } } | Select-Object -Unique)
+            if (-not $h.Issue -and -not $c.Issue -and $offsets.Count -eq 1) {
+                $basis = [pscustomobject]@{ Utc = $true; LocalOffset = $offsets[0] }
+                foreach ($role in 'before','after') {
+                    if (-not $h.ContainsKey($role) -or -not $c.ContainsKey($role)) { continue }
+                    $a = Convert-LogHeapGcCapture $h[$role] $basis
+                    $b = Convert-LogHeapGcCapture $c[$role] $basis
+                    if ($null -ne $a -and $null -ne $b -and [Math]::Abs($a - $b) -ge [TimeSpan]::FromMinutes(30).Ticks) {
+                        $soft = $true; $notes.Add($role + ' のヒストグラムと HPROF が30分以上離れています')
+                    }
+                }
             }
         }
-        $capText = @()
-        foreach ($kindName in @('ヒストグラム','HPROF')) {
-            $b = $eff[$kindName]['before']; $a = $eff[$kindName]['after']
-            if ($null -eq $b -and $null -eq $a) { continue }
-            $capText += ('{0} {1} → {2}' -f $kindName,
-                $(if ($null -eq $b) { '時刻不明' } else { $b.ToString($fmt) }),
-                $(if ($null -eq $a) { '時刻不明' } else { $a.ToString($fmt) }))
-        }
-        $wkey = ($cap.Container + "`t" + $cap.Service + "`t" + $cap.TaskId)
-        $source = ($names.ToArray() -join ' / ')
-        if (-not $windows.ContainsKey($wkey)) {
-            New-LogHeapDiagnosticRow $id '照合' 'GC照合: 照合不可' @{ SourceFile = $source
-                Detail = ('同じタスクの gc.log (時刻のある GC イベント) が見つからないため、採取時刻と突き合わせできません。採取: ' + ($capText -join ' / ') + '。') }
-            continue
-        }
-        $gcFirst = [datetime]::new([long]$windows[$wkey].First); $gcLast = [datetime]::new([long]$windows[$wkey].Last)
-        $gcText = ('gc.log 期間 {0} ～ {1}' -f $gcFirst.ToString($fmt), $gcLast.ToString($fmt))
-        if (-not $anyStamp) {
-            New-LogHeapDiagnosticRow $id '照合' 'GC照合: 照合不可' @{ SourceFile = $source
-                Detail = ($gcText + '。採取ファイルの時刻がファイル名・HPROF ヘッダーから取得できないため、突き合わせできません。') }
-            continue
-        }
-        $hard = [Collections.Generic.List[string]]::new(); $soft = [Collections.Generic.List[string]]::new()
-        foreach ($kindName in @('ヒストグラム','HPROF')) {
-            $b = $eff[$kindName]['before']; $a = $eff[$kindName]['after']
-            if ($null -ne $b -and $null -ne $a -and $b -ge $a) { $hard.Add($kindName + ' の Before が After 以後の時刻です') }
-            if ($null -ne $b -and $b -gt $gcLast) { $hard.Add($kindName + ' の Before が gc.log の最終記録より後です') }
-            if ($null -ne $a -and $a -lt $gcFirst) { $hard.Add($kindName + ' の After が gc.log の先頭記録より前です') }
-        }
-        foreach ($role in @('before','after')) {
-            $h = $eff['ヒストグラム'][$role]; $p = $eff['HPROF'][$role]
-            if ($null -ne $h -and $null -ne $p -and [Math]::Abs(($h - $p).Ticks) -gt $gapLimit.Ticks) {
-                $soft.Add(('テスト{0}のヒストグラムと HPROF の採取時刻が30分以上離れています' -f $(if ($role -eq 'before') { '前' } else { '後' })))
-            }
-        }
-        if ($basisIssue) { $soft.Add('ファイル名に時刻のない HPROF はヘッダー (UTC) の時刻で照合しており、現地時刻との基準の差は未確認です') }
-        $verdict = if ($hard.Count -gt 0) { '不一致' } elseif ($soft.Count -gt 0) { '要確認' } else { '一致' }
-        $reasons = @($hard.ToArray()) + @($soft.ToArray())
-        $detail = $gcText + '。採取: ' + ($capText -join ' / ') + '。' +
-            $(if ($reasons.Count -gt 0) { ($reasons -join '。') + '。' } else { '採取時刻は gc.log の記録期間と整合しています。' }) +
-            'ファイル名の時刻はコンテナの現地時刻として GC ログの時刻と照合しています。'
+        $verdict = if ($hard) { '不一致' } elseif ($windows.Count -eq 0 -or $valid -eq 0) { '照合不可' }
+            elseif ($soft -or $evaluated -lt $valid) { '要確認' } else { '一致' }
+        $notes.Add('記録時刻の照合です。同一 JVM・同一試験やダンプ取得時の GC の発生、メモリリークを証明するものではありません')
         Write-Host ('      GC照合 [{0} / {1} / {2}]: {3}' -f $cap.Service, $cap.Container, $cap.TaskId, $verdict)
-        New-LogHeapDiagnosticRow $id '照合' ('GC照合: ' + $verdict) @{ SourceFile = $source; Detail = $detail }
+        New-LogHeapDiagnosticRow $cap '照合' ('GC照合: ' + $verdict) @{
+            SourceFile = ($names.ToArray() -join ' / '); Detail = ($notes.ToArray() -join '。') + '。'
+        }
     }
+}
+
+function Join-LogHeapGcWindows {
+    param($Windows)
+    # Merge overlapping rotations only if timestamps and inferred JVM boot agree.
+    $last = $null
+    foreach ($w in @($Windows | Sort-Object First,Last)) {
+        if ($null -ne $last -and $last.Utc -eq $w.Utc -and $last.LocalOffset -eq $w.LocalOffset -and
+            $null -ne $last.Boot -and $null -ne $w.Boot -and
+            [Math]::Abs($w.Boot - $last.Boot) -le [TimeSpan]::FromSeconds(3).Ticks -and $w.First -le $last.Last) {
+            $last.Last = [Math]::Max($last.Last,$w.Last)
+            continue
+        }
+        if ($null -ne $last) { $last }
+        $last = [pscustomobject]@{ First = $w.First; Last = $w.Last; Utc = $w.Utc; LocalOffset = $w.LocalOffset; Boot = $w.Boot }
+    }
+    if ($null -ne $last) { $last }
 }

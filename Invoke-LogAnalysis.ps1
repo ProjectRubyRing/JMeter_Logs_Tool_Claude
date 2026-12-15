@@ -14155,7 +14155,7 @@ try {
             Access = $fAccess; AccessRows = 0; AccessFlagErr = 0
             HttpKnown = 0; Http4xx = 0; Http5xx = 0
             # GC ログの解析の対象か (出力対象のミドルウェアログのうち、ファイル名が gc.log で始まるもの)
-            Gc = $fGc; GcEvents = 0
+            Gc = $fGc; GcEvents = 0; HeapGcSource = ($analyze -and $logEntry.Gc -and $logEntry.Task -ne '-' -and $logEntry.Task -cne 'current')
             # タスク負荷分散・MW アクセスログ集計
             TaskSrc = $taskSrc; TaskKey = $taskKey; TaskIp = $taskIp; TaskLoad = $null; TaskCounts = $null; TaskReq = $null
             MwAccess = $fMwAccess; MwAccessCounts = [long[]]@(0L, 0L, 0L)
@@ -15259,7 +15259,8 @@ try {
         Write-Host ('      メモリリーク調査: {0:N0} 採取ファイル (ログの集計期間とは独立)' -f $heapEntries.Count)
         . (Join-Path $PSScriptRoot 'HeapLeakAnalysis.ps1')
         . (Join-Path $PSScriptRoot 'LogHeapArchive.ps1')
-        $script:HeapLeakRows = @(Invoke-LogHeapArchiveAnalysis -Entries $heapEntries.ToArray())
+        $clockSources = @($files | Where-Object { $_.HeapGcSource })
+        $script:HeapLeakRows = @(Invoke-LogHeapArchiveAnalysis -Entries $heapEntries.ToArray() -GcEntries $clockSources)
     }
     if ($resumedCount -gt 0) {
         Write-Host ('      解析済みのため読み飛ばしたファイル: {0} / {1}' -f $resumedCount, $nAll)

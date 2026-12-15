@@ -45,27 +45,78 @@ try {
     if ($owner.Count -lt 1 -or $owner[0].RetainedDeltaBytes -ne 31744) { throw ('Unexpected HPROF baseline or owner: ' + ($rows | ConvertTo-Json -Compress)) }
     'HeapLeakAnalysis engine tests OK'
 
-    # GC consistency: capture timestamps vs the same task's gc.log window.
-    $script:GcJvms = [Collections.Generic.List[object]]::new()
-    $script:GcJvms.Add(@{ Container = 'back'; Service = 'intra-api'; Task = 'one'
-        Events = @([pscustomobject]@{ Ticks = ([datetime]'2026-12-16 13:00:00').Ticks }, [pscustomobject]@{ Ticks = ([datetime]'2026-12-16 16:00:00').Ticks }) })
+    # A complete HPROF followed by another heap segment is not one snapshot.
+    $mem = [IO.MemoryStream]::new()
+    $gzTest = [IO.Compression.GZipStream]::new([IO.File]::OpenRead($dumpFiles[0].Path),[IO.Compression.CompressionMode]::Decompress)
+    try { $gzTest.CopyTo($mem); $image = $mem.ToArray() }
+    finally { $gzTest.Dispose(); $mem.Dispose() }
+    $seg = [Array]::IndexOf($image, [byte]0) + 13
+    while ($seg -lt $image.Length -and $image[$seg] -ne 0x1c) {
+        $length = [byte[]]$image[($seg + 5)..($seg + 8)]
+        if ([BitConverter]::IsLittleEndian) { [Array]::Reverse($length) }
+        $seg += 9 + [BitConverter]::ToUInt32($length, 0)
+    }
+    if ($seg -ge $image.Length) { throw 'Expected one complete HPROF fixture segment' }
+    $doublePath = Join-Path $tmp 'duplicate-segments.hprof'
+    [IO.File]::WriteAllBytes($doublePath, [byte[]]($image + $image[$seg..($image.Length - 1)]))
+    if ([JMeterLogHeap.PerfLeakAnalyzer]::AnalyzeHprof($doublePath,[string[]]@(),100000).Valid) {
+        throw 'Two heap snapshots accepted as one GC evidence source'
+    }
+
+    # Exercise the production clock parser, selected pairs and inference (never a mock of GcJvms).
     $script:LogHeapCaptureTimes = [Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
-    $capKinds = @{ 'ヒストグラム' = @{
-        before = [pscustomobject]@{ FileName = 'heap_histogram_before_20261216_140000.txt'; NameStamp = [datetime]'2026-12-16 14:00:00'; HeaderStamp = $null }
-        after  = [pscustomobject]@{ FileName = 'heap_histogram_after_20261216_150000.txt';  NameStamp = [datetime]'2026-12-16 15:00:00'; HeaderStamp = $null } } }
-    $script:LogHeapCaptureTimes[('intra-api' + "`t" + 'back' + "`t" + 'one')] =
-        [pscustomobject]@{ Service = 'intra-api'; Container = 'back'; TaskId = 'one'; Kinds = $capKinds }
-    $script:LogHeapCaptureTimes[('intra-api' + "`t" + 'back' + "`t" + 'nogc')] =
-        [pscustomobject]@{ Service = 'intra-api'; Container = 'back'; TaskId = 'nogc'; Kinds = $capKinds }
-    $gcRows = @(Add-LogHeapGcConsistencyRows)
-    $matchRow = @($gcRows | Where-Object { $_.TaskId -eq 'one' })
-    if ($matchRow.Count -ne 1 -or $matchRow[0].Status -ne 'GC照合: 一致') { throw ('GC consistency (match) failed: ' + ($gcRows | ConvertTo-Json -Compress)) }
-    $noGcRow = @($gcRows | Where-Object { $_.TaskId -eq 'nogc' })
-    if ($noGcRow.Count -ne 1 -or $noGcRow[0].Status -ne 'GC照合: 照合不可') { throw 'GC consistency (no gc.log) failed' }
-    $capKinds['ヒストグラム'].after.NameStamp = [datetime]'2026-12-16 12:30:00'
-    $gcRows2 = @(Add-LogHeapGcConsistencyRows)
-    $badRow = @($gcRows2 | Where-Object { $_.TaskId -eq 'one' })
-    if ($badRow.Count -ne 1 -or $badRow[0].Status -ne 'GC照合: 不一致') { throw 'GC consistency (order violation) failed' }
+    $extra = @(
+        (New-Hist 'capture_20261216_135000.txt' 'inferred' 10 100)
+        (New-Hist 'capture_20261216_151000.txt' 'inferred' 20 200)
+        (New-Hist 'capture_before_20261216_135000.txt' 'single' 10 100)
+    )
+    $null = @(Invoke-LogHeapLeakAnalysis -Files @($files + $extra))
+    function Clock-Read([string]$text) {
+        $stream = [IO.MemoryStream]::new([Text.Encoding]::UTF8.GetBytes($text))
+        try { [JMeterLogHeap.HeapGcClockEvidence]::Read($stream, 1048576) }
+        finally { $stream.Dispose() }
+    }
+    $tail = '[info][gc] GC(0) Pause Young (Normal) (G1 Evacuation Pause) 20M->10M(512M) 1.000ms'
+    $good = Clock-Read ("[2026-12-16T14:00:00.000+0900][1.000s]$tail`n[2026-12-16T15:00:00.000+09:00][3601.000s]$tail")
+    $restart = Clock-Read ("[2026-12-16T14:00:00.000+0900][110.000s]$tail`n[2026-12-16T14:10:00.000+0900][1.000s]$tail")
+    if ($good.Windows.Count -ne 1 -or $good.Windows[0].LocalOffset -ne 540 -or $restart.Windows.Count -ne 2) { throw 'Clock parsing / JVM boundary failed' }
+    $forTask = [Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
+    foreach ($id in 'inferred','ambiguous','single','broken','reverse') { $forTask[(Get-LogHeapGcKey 'intra-api' 'back' $id)] = $good }
+    $gcRows = @(Add-LogHeapGcConsistencyRows $forTask)
+    function Assert-Status($source,$task,$expected) {
+        $m = @($source | Where-Object TaskId -CEQ $task)
+        if ($m.Count -ne 1 -or $m[0].Status -ne "GC照合: $expected") { throw ("GC $task expected $expected, got " + ($m | ConvertTo-Json -Compress)) }
+    }
+    Assert-Status $gcRows 'inferred' '一致'
+    foreach ($task in 'ambiguous','single','broken','reverse','one') { Assert-Status $gcRows $task '照合不可' }
+    $forTask[(Get-LogHeapGcKey 'intra-api' 'back' 'inferred')] = $restart
+    Assert-Status @(Add-LogHeapGcConsistencyRows $forTask) 'inferred' '要確認'
+    $forTask[(Get-LogHeapGcKey 'intra-api' 'back' 'inferred')] = (Clock-Read ("[2026-12-15T14:00:00.000+0900][1.000s]$tail`n[2026-12-15T15:00:00.000+0900][3601.000s]$tail"))
+    Assert-Status @(Add-LogHeapGcConsistencyRows $forTask) 'inferred' '不一致'
+    $forTask[(Get-LogHeapGcKey 'intra-api' 'back' 'inferred')] = (Clock-Read ("[2026-12-16T05:00:00.000Z][1.000s]$tail`n[2026-12-16T06:00:00.000Z][3601.000s]$tail"))
+    Assert-Status @(Add-LogHeapGcConsistencyRows $forTask) 'inferred' '要確認'
+    # HPROF without a timestamped filename is comparable in UTC when the log carries a zone.
+    $cap = [pscustomobject]@{ Service='intra-api'; Container='back'; TaskId='UTC-only'; Kinds=@{'HPROF'=@{
+        Issue=''
+        before=[pscustomobject]@{ FileName='before.hprof'; NameStamp=$null; HeaderStamp=[datetime]'2026-12-16 04:59:00' }
+        after=[pscustomobject]@{ FileName='after.hprof'; NameStamp=$null; HeaderStamp=[datetime]'2026-12-16 06:01:00' }
+    }} }
+    $utcKey = Get-LogHeapGcKey 'intra-api' 'back' 'UTC-only'
+    $script:LogHeapCaptureTimes[$utcKey] = $cap
+    $forTask[$utcKey] = $good
+    Assert-Status @(Add-LogHeapGcConsistencyRows $forTask) 'UTC-only' '一致'
+    $forTask[$utcKey] = (Clock-Read ("[2026-12-16T14:00:00.000][1.000s]$tail`n[2026-12-16T15:00:00.000][3601.000s]$tail"))
+    Assert-Status @(Add-LogHeapGcConsistencyRows $forTask) 'UTC-only' '要確認'
+    $forTask.Remove($utcKey) | Out-Null
+    $forTask[(Get-LogHeapGcKey 'intra-api' 'back' 'utc-only')] = $good
+    Assert-Status @(Add-LogHeapGcConsistencyRows $forTask) 'UTC-only' '照合不可'
+    $epoch = Clock-Read ("[1797397200000ms][1000ms]$tail`n[1797397201000000000ns][2000ms]$tail")
+    if ($epoch.Windows.Count -ne 1 -or -not $epoch.Windows[0].Utc -or $epoch.Windows[0].Last - $epoch.Windows[0].First -ne [TimeSpan]::TicksPerSecond) { throw 'GC epoch milliseconds/nanoseconds must not use the report host timezone' }
+    $capTest = [IO.MemoryStream]::new([Text.Encoding]::UTF8.GetBytes(("[2026-12-16T14:00:00.000+0900][1.000s]$tail`n" * 64)))
+    try {
+        $partial = [JMeterLogHeap.HeapGcClockEvidence]::Read($capTest,512)
+        if (-not $partial.Incomplete -or $partial.Chars -ne 512) { throw 'GC evidence read limit was ignored' }
+    } finally { $capTest.Dispose() }
     'HeapLeakAnalysis GC consistency tests OK'
 
     # End-to-end: ZIP map -> selected container/task -> diagnostics -> typed XLSX cells.
@@ -155,5 +206,50 @@ try {
     $reportParts = Read-WorkbookXml $mixed
     $xml = $reportParts['xl/workbook.xml']
     if ($xml -notlike '*メモリリーク調査*' -or $xml -notlike '*サマリー*') { throw '-MemoryLeakAnalysis did not append the sheet to ordinary logs.' }
+
+    # Same inputs with an adjacent same-task GC log: this must appear in the
+    # actual CLI-generated workbook, even with GC worksheets turned off.
+    $gcZip = Join-Path $tmp 'gc-and-heap.zip'
+    [IO.File]::Copy($diagZip,$gcZip)
+    $z = [IO.Compression.ZipFile]::Open($gcZip, [IO.Compression.ZipArchiveMode]::Update)
+    try {
+        foreach ($path in @('logs-copy/back/logs/intra-api/mid/one/gc.log','front/logs/intra-api/mid/one/gc.log')) {
+            $w = [IO.StreamWriter]::new($z.CreateEntry($path).Open())
+            try {
+                $day = if ($path.StartsWith('front/')) { '2026-12-17' } else { '2026-12-16' }
+                $w.WriteLine("[$day" + "T14:15:00.000+0900][1.000s]$tail")
+                $w.WriteLine("[$day" + "T14:45:00.000+0900][1801.000s]$tail")
+            } finally { $w.Dispose() }
+        }
+        # Dated historic fixture renamed without a timestamp; only HPROF UTC is available.
+        [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($z, $dumpFiles[0].Path, 'back/logs/intra-api/mid/header-utc/perf/heap_before.hprof.gz')
+        [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($z, $dumpFiles[1].Path, 'back/logs/intra-api/mid/header-utc/perf/heap_after.hprof.gz')
+        $gzRaw = $z.CreateEntry('back/logs/intra-api/mid/header-utc/gc.log.1.gz').Open()
+        $gz = [IO.Compression.GZipStream]::new($gzRaw,[IO.Compression.CompressionMode]::Compress)
+        $gwWriter = [IO.StreamWriter]::new($gz)
+        try {
+            $gwWriter.WriteLine("[2023-11-15T07:13:21.000+0900][31.000s]$tail")
+            $gwWriter.WriteLine("[2023-11-15T07:13:25.000+0900][35.000s]$tail")
+        } finally { $gwWriter.Dispose() }
+    } finally { $z.Dispose() }
+    $gw = Join-Path $tmp 'gc-heap-work'
+    foreach ($mode in @('gc,heapleak','gc,heapleak','heapleak')) {
+        $gbook = Join-Path $tmp ('gc-test-' + [Guid]::NewGuid().ToString('N') + '.xlsx')
+        $cliArgs = @{ ZipPath=$gcZip; OutputPath=$gbook; WorkPath=$gw; KeepWork=$true; Container='back'; Service='intra-api'; Section=($mode -split ',') }
+        if ($mode -eq 'heapleak') { $cliArgs.WorkPath = Join-Path $tmp 'gc-heap-only-work' }
+        & $cli @cliArgs
+        $rbook = Read-WorkbookXml $gbook
+        $raw = ($rbook.Values -join "`n")
+        if ($raw -notmatch 'GC照合: 一致' -or $raw -notmatch '2023/11/14 22:13:21') {
+            throw ('HPROF header and gzip GC timestamps did not match in UTC (mode ' + $mode + ')')
+        }
+        if ($raw -notmatch 'GC照合:' -or $raw -notmatch '2026/12/16 05:15:00' -or $raw -notmatch '2026/12/16 05:45:00' -or $raw -match '2026/12/17 05:15:00') {
+            throw ('GC evidence missing or incorrect ZIP scope (mode ' + $mode + ')')
+        }
+        if ($mode -eq 'heapleak') {
+            $wb = [xml]$rbook['xl/workbook.xml']
+            if (@($wb.workbook.sheets.sheet).Count -ne 1) { throw 'Heap-only GC evidence must not enable GC worksheets' }
+        }
+    }
     'HeapLeakAnalysis ZIP/XLSX tests OK'
 } finally { Remove-Item -LiteralPath $tmp -Recurse -Force }

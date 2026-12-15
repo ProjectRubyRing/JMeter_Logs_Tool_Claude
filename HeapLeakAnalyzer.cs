@@ -957,6 +957,8 @@ public static class PerfLeakAnalyzer {
                             loadClassNameId[cid] = nameId;
                         } else if (tag == 0x0C || tag == 0x1C) { // HEAP_DUMP / HEAP_DUMP_SEGMENT
                             if (tag == 0x0C && openSegmentedDump) throw new InvalidDataException("HPROF セグメントの終端がありません");
+                            if (sawDump && !openSegmentedDump)
+                                throw new InvalidDataException("HPROF に複数のヒープダンプが含まれています");
                             sawDump = true;
                             if (tag == 0x1C) openSegmentedDump = true;
                             long endPos = recordEnd;
@@ -1017,8 +1019,10 @@ public static class PerfLeakAnalyzer {
                                     cd.ClassLoaderId = loaderId;
                                     cd.RawInstanceSize = instSize;
                                     cd.OwnFields = flds;
-                                    if (!classDefs.ContainsKey(cid)) res.TotalClasses++;
-                                    classDefs[cid] = cd;
+                                    if (cid == 0 || classDefs.ContainsKey(cid))
+                                        throw new InvalidDataException("CLASS_DUMP のオブジェクト ID が不正または重複しています");
+                                    res.TotalClasses++;
+                                    classDefs.Add(cid, cd);
                                     if (canGraph) {
                                         nodeObjIds.Add(cid);
                                         nodeClassRaw.Add(cid);
@@ -1124,6 +1128,8 @@ public static class PerfLeakAnalyzer {
                     }
                     if (!sawDump || openSegmentedDump)
                         throw new InvalidDataException("HPROF のヒープレコードまたは終端 0x2C がありません");
+                    if (res.TotalObjects == 0 && res.TotalClasses == 0)
+                        throw new InvalidDataException("HPROF に解析対象オブジェクトがありません");
                     r.CheckGzipTrailer();
                 } catch (EndOfStreamException) {
                     throw new InvalidDataException("HPROF レコードまたはセグメントが途中で切れています");
@@ -1348,7 +1354,8 @@ public static class PerfLeakAnalyzer {
                 int[] nodeColSize = new int[nNodes + 1];
                 for (int i = 0; i < nNodes; i++) {
                     int ni = i + 1;
-                    idToNode.TryAdd(nodeObjIds[i], ni);
+                    if (nodeObjIds[i] == 0 || !idToNode.TryAdd(nodeObjIds[i], ni))
+                        throw new InvalidDataException("HPROF のオブジェクト ID が不正または重複しています");
                     byte nk = nodeKind[i];
                     nodeK[ni] = nk;
                     if (nk == 1) {
@@ -2223,6 +2230,140 @@ public static class PerfLeakAnalyzer {
             return fallback;
         } catch (Exception ex) {
             res.Warning = "ヒープダンプの解析に失敗しました: " + ex.Message;
+        }
+        return res;
+    }
+}
+
+public sealed class HeapGcClockWindow {
+    public long First, Last;
+    public bool Utc;
+    public int? LocalOffset;
+    public long? Boot;
+}
+
+public sealed class HeapGcClockEvidence {
+    public readonly List<HeapGcClockWindow> Windows = new List<HeapGcClockWindow>();
+    public long Chars;
+    public bool Incomplete;
+    private const long Epoch = 621355968000000000L;
+    private static readonly Regex Unified = new Regex(@"^(?<d>(?:\[[^\]\r\n]{1,96}\]){1,16})\s*GC\([0-9]+\)", RegexOptions.CultureInvariant);
+    private static readonly Regex Token = new Regex(@"\[([^\]]+)\]", RegexOptions.CultureInvariant);
+    private static readonly Regex Iso = new Regex(@"^(?<wall>[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})(?:[.,](?<frac>[0-9]{1,9}))?(?<zone>Z|[+-][0-9]{2}:?[0-9]{2})?$", RegexOptions.CultureInvariant);
+    private static readonly Regex TimeNum = new Regex(@"^(?<n>[0-9]+(?:[.,][0-9]+)?)(?<unit>ms|ns|s)$", RegexOptions.CultureInvariant);
+
+    private static bool ReadTime(string line, out long ticks, out bool utc, out int? localOffset, out long? boot) {
+        ticks = 0; utc = false; localOffset = null; boot = null;
+        Match h = Unified.Match(line);
+        if (!h.Success) return false;
+        long wall = 0, isoUtc = 0, epochUtc = 0;
+        double uptimeMs = -1;
+        bool gc = false;
+        foreach (Match d in Token.Matches(h.Groups["d"].Value)) {
+            string text = d.Groups[1].Value.Trim();
+            if (text == "gc" || text.StartsWith("gc,", StringComparison.Ordinal)) { gc = true; continue; }
+            Match t = Iso.Match(text);
+            if (t.Success) {
+                DateTime ts;
+                if (!DateTime.TryParseExact(t.Groups["wall"].Value, "yyyy-MM-dd'T'HH:mm:ss", CultureInfo.InvariantCulture, DateTimeStyles.None, out ts)) continue;
+                string frac = t.Groups["frac"].Value;
+                if (frac.Length > 0) ts = ts.AddTicks(int.Parse(frac.PadRight(7, '0').Substring(0, 7), CultureInfo.InvariantCulture));
+                string zone = t.Groups["zone"].Value;
+                if (zone.Length == 0) { if (wall == 0) wall = ts.Ticks; continue; }
+                int mins = 0;
+                if (zone != "Z") {
+                    string z = zone.Replace(":", "");
+                    int hh = int.Parse(z.Substring(1, 2), CultureInfo.InvariantCulture);
+                    int mm = int.Parse(z.Substring(3, 2), CultureInfo.InvariantCulture);
+                    if (hh > 14 || mm > 59 || (hh == 14 && mm != 0)) continue;
+                    mins = (z[0] == '-' ? -1 : 1) * (hh * 60 + mm);
+                }
+                long v = ts.Ticks - (long)mins * TimeSpan.TicksPerMinute;
+                if (v <= 0 || v > DateTime.MaxValue.Ticks) continue;
+                if (isoUtc != 0 && Math.Abs(isoUtc - v) > TimeSpan.TicksPerMillisecond) return false;
+                isoUtc = v;
+                // A Z / zero-offset log may use utctime independently of the container TZ.
+                if (mins != 0) {
+                    if (localOffset.HasValue && localOffset.Value != mins) return false;
+                    localOffset = mins;
+                }
+                continue;
+            }
+            Match n = TimeNum.Match(text);
+            if (!n.Success) continue;
+            string unit = n.Groups["unit"].Value;
+            string num = n.Groups["n"].Value.Replace(',', '.');
+            long l;
+            if (long.TryParse(num, NumberStyles.None, CultureInfo.InvariantCulture, out l)) {
+                long v = 0;
+                if (unit == "ms" && l >= 100000000000L && l <= 253402300799999L) v = Epoch + l * TimeSpan.TicksPerMillisecond;
+                if (unit == "ns" && l >= 100000000000000000L) v = Epoch + l / 100;
+                if (v > 0) {
+                    if (epochUtc != 0 && Math.Abs(epochUtc - v) > TimeSpan.TicksPerMillisecond) return false;
+                    epochUtc = v; continue;
+                }
+            }
+            double u;
+            if (double.TryParse(num, NumberStyles.AllowDecimalPoint, CultureInfo.InvariantCulture, out u)) {
+                u *= unit == "s" ? 1000 : (unit == "ns" ? 0.000001 : 1);
+                if (u >= 0 && u <= 3153600000000d && (uptimeMs < 0 || unit == "s")) uptimeMs = u;
+            }
+        }
+        if (!gc) return false;
+        if (isoUtc != 0 && epochUtc != 0 && Math.Abs(isoUtc - epochUtc) > TimeSpan.TicksPerSecond) return false;
+        ticks = isoUtc != 0 ? isoUtc : (epochUtc != 0 ? epochUtc : wall);
+        utc = isoUtc != 0 || epochUtc != 0;
+        if (ticks <= 0) return false;
+        if (uptimeMs >= 0) boot = ticks - (long)(uptimeMs * TimeSpan.TicksPerMillisecond);
+        return true;
+    }
+
+    private void Observe(string line) {
+        long ticks;
+        bool utc;
+        int? offset;
+        long? boot;
+        if (!ReadTime(line, out ticks, out utc, out offset, out boot)) return;
+        HeapGcClockWindow w = Windows.Count == 0 ? null : Windows[Windows.Count - 1];
+        // Do not join observations across JVM restarts, changed clocks or a backwards wall clock.
+        if (w == null || w.Utc != utc || w.LocalOffset != offset || ticks < w.Last ||
+                (w.Boot.HasValue && boot.HasValue && Math.Abs(w.Boot.Value - boot.Value) > 3 * TimeSpan.TicksPerSecond)) {
+            if (Windows.Count >= 128) { Incomplete = true; return; }
+            Windows.Add(new HeapGcClockWindow { First = ticks, Last = ticks, Utc = utc, LocalOffset = offset, Boot = boot });
+        } else {
+            w.Last = ticks;
+            if (!w.Boot.HasValue) w.Boot = boot;
+        }
+    }
+
+    public static HeapGcClockEvidence Read(Stream stream, long charLimit) {
+        var res = new HeapGcClockEvidence();
+        // Bound decompressed input and retained line prefix even on malformed/compressed files.
+        using (var reader = new StreamReader(stream, new UTF8Encoding(false, true), true, 16384, true)) {
+            var buffer = new char[16384];
+            var line = new StringBuilder(512);
+            while (!res.Incomplete) {
+                if (res.Chars >= charLimit) {
+                    res.Incomplete = reader.Peek() >= 0;
+                    break;
+                }
+                int n = reader.Read(buffer, 0, (int)Math.Min(buffer.Length, charLimit - res.Chars));
+                if (n == 0) break;
+                res.Chars += n;
+                int pos = 0;
+                while (pos < n && !res.Incomplete) {
+                    int newline = Array.IndexOf(buffer, '\n', pos, n - pos);
+                    int end = newline < 0 ? n : newline;
+                    int keep = Math.Min(end - pos, 768 - line.Length);
+                    if (keep > 0) line.Append(buffer, pos, keep);
+                    if (newline >= 0) {
+                        if (line.Length > 0 && line[0] == '[') res.Observe(line.ToString());
+                        line.Length = 0;
+                    }
+                    pos = newline < 0 ? n : newline + 1;
+                }
+            }
+            if (!res.Incomplete && line.Length > 0 && line[0] == '[') res.Observe(line.ToString());
         }
         return res;
     }

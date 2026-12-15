@@ -49,7 +49,7 @@ function Copy-LogHeapEntry {
 }
 
 function Invoke-LogHeapArchiveAnalysis {
-    param([AllowEmptyCollection()][object[]]$Entries)
+    param([AllowEmptyCollection()][object[]]$Entries, [AllowEmptyCollection()][object[]]$GcEntries = @())
     if ($Entries.Length -eq 0) { return }
     # GC 照合用に、タスクごとの採取時刻の記録をこの実行分だけに初期化する
     $script:LogHeapCaptureTimes = [Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
@@ -80,6 +80,7 @@ function Invoke-LogHeapArchiveAnalysis {
             if ($total -gt 24GB) { $reason = '同じ対象・種類の展開合計が 24 GiB を超えています。採取ファイルを試験ごとに分けてください。' }
         }
         if ($reason) {
+            Set-LogHeapCapturePair $id $kind $null $null $reason
             New-LogHeapDiagnosticRow $id $kind '比較不可' @{ SourceFile = $source; Detail = $reason }
             continue
         }
@@ -102,6 +103,7 @@ function Invoke-LogHeapArchiveAnalysis {
             }
             Invoke-LogHeapLeakAnalysis -Files $staged.ToArray()
         } catch {
+            Set-LogHeapCapturePair $id $kind $null $null '採取ファイルを展開できません。'
             New-LogHeapDiagnosticRow $id $kind '読込不可' @{ SourceFile = $source; Detail = ('ヒープ診断を完了できません: ' + $_.Exception.GetBaseException().Message) }
         } finally {
             if ($null -ne $tmp) {
@@ -110,6 +112,50 @@ function Invoke-LogHeapArchiveAnalysis {
             }
         }
     }
-    # 全対象の解析が終わった時点で、採取時刻と gc.log の記録期間の照合行を追加する
-    if (Get-Command Add-LogHeapGcConsistencyRows -ErrorAction SilentlyContinue) { Add-LogHeapGcConsistencyRows }
+    # Use the original archived GC lines, independent of display filters and cache replay.
+    $gcClock = Read-LogHeapGcWindows -GcEntries $GcEntries
+    Add-LogHeapGcConsistencyRows -WindowsByTask $gcClock
+}
+
+function Read-LogHeapGcWindows {
+    param([AllowEmptyCollection()][object[]]$GcEntries)
+    $map = [Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
+    if (-not ('JMeterLogHeap.HeapGcClockEvidence' -as [type])) { return ,$map }
+    $total = 0L
+    foreach ($file in $GcEntries) {
+        $key = Get-LogHeapGcKey $file.Service $file.Container $file.Task
+        if (-not $script:LogHeapCaptureTimes.ContainsKey($key)) { continue }
+        if (-not $map.ContainsKey($key)) {
+            $map[$key] = [pscustomobject]@{
+                Windows = [Collections.Generic.List[object]]::new(); Chars = 0L; Incomplete = $false; Files = 0
+            }
+        }
+        $task = $map[$key]
+        $task.Files++
+        $limit = [Math]::Min(64MB, [Math]::Min(128MB - $task.Chars, 512MB - $total))
+        if ($task.Files -gt 32 -or $task.Windows.Count -ge 256 -or $limit -le 0) { $task.Incomplete = $true; continue }
+        $raw = $null; $stream = $null
+        try {
+            $raw = $file.Entry.Open()
+            $stream = $raw
+            if ($file.ZipPath.EndsWith('.gz',[StringComparison]::OrdinalIgnoreCase)) {
+                $stream = [IO.Compression.GZipStream]::new($raw,[IO.Compression.CompressionMode]::Decompress,$true)
+            }
+            $evidence = [JMeterLogHeap.HeapGcClockEvidence]::Read($stream,[long]$limit)
+            $task.Chars += $evidence.Chars; $total += $evidence.Chars
+            if ($evidence.Incomplete) { $task.Incomplete = $true }
+            foreach ($w in $evidence.Windows) {
+                if ($task.Windows.Count -ge 256) { $task.Incomplete = $true; break }
+                $task.Windows.Add($w)
+            }
+        } catch {
+            $task.Incomplete = $true
+            # A failed decode may already have consumed up to its limit.
+            $task.Chars += $limit; $total += $limit
+        } finally {
+            if ($null -ne $stream -and -not [object]::ReferenceEquals($stream,$raw)) { $stream.Dispose() }
+            if ($null -ne $raw) { $raw.Dispose() }
+        }
+    }
+    return ,$map
 }
