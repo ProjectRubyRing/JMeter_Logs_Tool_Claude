@@ -108,7 +108,7 @@ function Invoke-LogHeapLeakAnalysis {
                     $parsed = [JMeterLogHeap.PerfLeakAnalyzer]::ParseHistogram($path)
                 } else {
                     if ($fileSize -gt 12GB) { throw 'HPROF ファイルの処理上限 (12 GiB) を超えました。' }
-                    $parsed = [JMeterLogHeap.PerfLeakAnalyzer]::AnalyzeHprof($path,[string[]]@(),1000000)
+                    $parsed = [JMeterLogHeap.PerfLeakAnalyzer]::AnalyzeHprof($path,[string[]]@(),2500000)
                 }
                 $phase = if ($stamp -eq $first) { 'Before' } else { 'After' }
                 if (-not $parsed.Valid) {
