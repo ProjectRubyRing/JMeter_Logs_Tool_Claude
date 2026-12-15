@@ -4092,7 +4092,8 @@ function Read-GcLine {
                             else {
                                 $v = [double]::Parse($cap.Value, $inv)
                                 if ($v -ge 100000000000) {
-                                    if ($ticks -le 0) { $ticks = Convert-GcEpochTicks ($script:EpochTicks + [long]$v * 10000L) }
+                                    # timemillis (整数で読めた場合と同じ上限でガードする)
+                                    if ($ticks -le 0 -and $v -le 253402300799999) { $ticks = Convert-GcEpochTicks ($script:EpochTicks + [long]$v * 10000L) }
                                 }
                                 elseif ($up -lt 0) { $up = $v }
                             }
@@ -4114,7 +4115,8 @@ function Read-GcLine {
                             else {
                                 $v = [double]::Parse($cap.Value, $inv)
                                 if ($v -ge 1e17) {
-                                    if ($ticks -le 0) { $ticks = Convert-GcEpochTicks ($script:EpochTicks + [long]($v / 100)) }
+                                    # timenanos (整数で読めた場合の範囲 (long の最大値) を超える値は時刻として扱わない)
+                                    if ($ticks -le 0 -and $v -le 9223372036854775808) { $ticks = Convert-GcEpochTicks ($script:EpochTicks + [long]($v / 100)) }
                                 }
                                 elseif ($up -lt 0) { $up = $v / 1000000 }
                             }
@@ -13445,7 +13447,7 @@ namespace LogAnalysisFast
                         else
                         {
                             double v = P(cap.Value);
-                            if (v >= 100000000000) { if (ticks <= 0) ticks = EpochToLocal(EpochTicks + (long)Math.Round(v, MidpointRounding.ToEven) * 10000L); }
+                            if (v >= 100000000000) { if (ticks <= 0 && v <= 253402300799999.0) ticks = EpochToLocal(EpochTicks + (long)Math.Round(v, MidpointRounding.ToEven) * 10000L); }
                             else if (up < 0) up = v;
                         }
                     }
@@ -13463,7 +13465,7 @@ namespace LogAnalysisFast
                         else
                         {
                             double v = P(cap.Value);
-                            if (v >= 1e17) { if (ticks <= 0) ticks = EpochToLocal(EpochTicks + (long)Math.Round(v / 100, MidpointRounding.ToEven)); }
+                            if (v >= 1e17) { if (ticks <= 0 && v <= 9223372036854775808.0) ticks = EpochToLocal(EpochTicks + (long)Math.Round(v / 100, MidpointRounding.ToEven)); }
                             else if (up < 0) up = v / 1000000;
                         }
                     }

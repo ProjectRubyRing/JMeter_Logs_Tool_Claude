@@ -646,6 +646,10 @@ function Read-ListCalibrationInternal {
         foreach ($p in $obj.PSObject.Properties) {
             $v = $p.Value
             if ($null -eq $v) { throw ("校正項目 '{0}' が空です。" -f $p.Name) }
+            $propNames = @($v.PSObject.Properties | ForEach-Object { $_.Name })
+            if ($propNames -notcontains 'Parse' -or $propNames -notcontains 'Out' -or $propNames -notcontains 'Rows') {
+                throw ("校正項目 '{0}' のプロパティ (Parse / Out / Rows) が不足しています。" -f $p.Name)
+            }
             $parse = [double]$v.Parse
             $out = [double]$v.Out
             $rows = [long]$v.Rows
