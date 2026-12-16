@@ -416,9 +416,11 @@ function Get-LogHeapReportSummary {
         $isStatic = $row.Status -like 'Static 保持元*' -and $row.Evidence -eq 'HPROF'
         $metric = ''; $value = 0L; $strength = 0
         if ($isStatic -and [long]$row.RetainedDeltaBytes -gt 0) {
-            $metric = '保持サイズ（推定）'; $value = [long]$row.RetainedDeltaBytes; $strength = 3
+            $metric = '保持サイズ（推定）'; $value = [long]$row.RetainedDeltaBytes; $strength = 4
         } elseif ($row.Status -eq '増加候補') {
-            if ([long]$row.DeltaBytes -gt 0) {
+            if ($row.Evidence -eq 'HPROF' -and [long]$row.RetainedDeltaBytes -gt 0) {
+                $metric = '保持サイズ（推定）'; $value = [long]$row.RetainedDeltaBytes; $strength = 3
+            } elseif ([long]$row.DeltaBytes -gt 0) {
                 $metric = if ($row.Evidence -eq 'HPROF') { '浅いサイズ（推定）' } else { '浅いサイズ（実測）' }
                 $value = [long]$row.DeltaBytes; $strength = 2
             } elseif ([long]$row.DeltaCount -gt 0) {

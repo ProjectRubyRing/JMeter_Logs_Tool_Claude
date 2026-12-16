@@ -55,6 +55,7 @@ try {
         (New-LogHeapDiagnosticRow $scope 'HPROF' 'Static 保持元（参考）' @{ Program='app.Cache'; Candidate='app.Cache.alias'; RetainedDeltaBytes=200 })
         (New-LogHeapDiagnosticRow $scope 'HPROF' '増加候補' @{ Program='app.Cache'; Candidate='app.Cache'; DeltaBytes=700 })
         (New-LogHeapDiagnosticRow $scope 'ヒストグラム' '増加候補' @{ Program='app.Cache'; Candidate='app.Cache'; DeltaBytes=800 })
+        (New-LogHeapDiagnosticRow $scope 'HPROF' '増加候補' @{ Program='app.Retainer'; Candidate='app.Retainer'; DeltaBytes=0; DeltaCount=0; RetainedDeltaBytes=250 })
         (New-LogHeapDiagnosticRow $scope 'ヒストグラム' '増加候補' @{ Program='app.CountOnly'; Candidate='app.CountOnly'; DeltaCount=5 })
         (New-LogHeapDiagnosticRow $wrong 'HPROF' '前後比較（取得元未照合）')
         (New-LogHeapDiagnosticRow $wrong '照合' 'GC照合: 不一致')
@@ -64,9 +65,10 @@ try {
         (New-LogHeapDiagnosticRow $noPair 'HPROF' 'Static 保持元（参考）' @{ Program='app.Partial'; Candidate='app.Partial.cached'; RetainedDeltaBytes=300000 })
     )
     if ($review.TargetCount -ne 4 -or $review.Pairs -ne 3 -or $review.Single -ne 1 -or $review.Unavailable -ne 0) { throw 'Overview double-counted a partially readable pair' }
-    if ($review.Gc['一致'] -ne 1 -or $review.Gc['不一致'] -ne 1 -or $review.Held -ne 1 -or $review.ProgramCount -ne 2) { throw 'Wrong GC gating or target keys' }
+    if ($review.Gc['一致'] -ne 1 -or $review.Gc['不一致'] -ne 1 -or $review.Held -ne 1 -or $review.ProgramCount -ne 3) { throw 'Wrong GC gating or target keys' }
     if ($review.Programs[0].Row.Candidate -ne 'app.Cache.store' -or $review.Programs[0].Value -ne 300 -or $review.Programs[0].Sources.Count -ne 2) { throw 'Overview must not sum representation or alias deltas' }
-    if ($review.Programs[1].Metric -ne '個数' -or $review.Programs[1].Value -ne 5) { throw 'Count-only growth lost' }
+    if ($review.Programs[1].Row.Program -ne 'app.Retainer' -or $review.Programs[1].Value -ne 250) { throw 'A class retaining more with unchanged count and shallow size must be visible' }
+    if ($review.Programs[2].Metric -ne '個数' -or $review.Programs[2].Value -ne 5) { throw 'Count-only growth lost' }
     $emptySummary = Get-LogHeapReportSummary -Rows @((New-LogHeapDiagnosticRow $noPair 'HPROF' '読込不可'))
     if ($emptySummary.Programs.Count -ne 0 -or $emptySummary.Unavailable -ne 1) { throw 'Missing no-comparison overview state' }
     'HeapLeakAnalysis engine tests OK'

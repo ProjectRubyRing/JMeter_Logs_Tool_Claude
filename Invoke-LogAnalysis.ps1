@@ -16251,7 +16251,7 @@ function Write-LogWorkbook {
             $heapSummary.Add(@{ Text = $label; Style = $S_LABEL })
             $unit = if ($entry.Metric -eq '個数') { ' 個' } else { ' B' }
             $scope = if ($entry.Sources.Count -gt 1) { ' ／ 複数の採取方法に候補あり（合算なし）' } else { '' }
-            $type = if ($entry.Strength -eq 3) { 'Static 保持元' } else { '増加クラス' }
+            $type = if ($entry.Strength -eq 4) { 'Static 保持元' } else { '増加クラス' }
             $why = '{0}: {1} ／ {2} {3} +{4:N0}{5} ／ GC 照合: {6}{7}' -f $type, $row.Candidate, $row.Evidence, $entry.Metric, $entry.Value, $unit, $entry.Gc, $scope
             $heapSummary.Add(@{ Text = $why; Style = $S_WRAP })
         }
