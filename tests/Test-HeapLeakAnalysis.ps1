@@ -167,6 +167,7 @@ try {
     }
     $table = [xml]$parts['xl/worksheets/sheet1.xml']
     $data = @($table.worksheet.sheetData.row | Where-Object { [int]$_.GetAttribute('r') -ge 5 })
+    if ($parts['xl/worksheets/sheet1.xml'] -notlike '*調査結果の概要と所感*') { throw 'Heap sheet is missing the summary section at the top.' }
     $delta = $null; $retained = $null
     foreach ($rr in $data) {
         $cells = @{}
@@ -206,6 +207,11 @@ try {
     $reportParts = Read-WorkbookXml $mixed
     $xml = $reportParts['xl/workbook.xml']
     if ($xml -notlike '*メモリリーク調査*' -or $xml -notlike '*サマリー*') { throw '-MemoryLeakAnalysis did not append the sheet to ordinary logs.' }
+    $mixedBook = [xml]$reportParts['xl/workbook.xml']
+    $mixedSheets = @($mixedBook.workbook.sheets.sheet | ForEach-Object { $_.GetAttribute('name') })
+    if ($mixedSheets.Count -lt 2 -or $mixedSheets[0] -ne 'サマリー' -or $mixedSheets[1] -ne 'メモリリーク調査') {
+        throw 'Heap sheet must be placed immediately after the summary sheet.'
+    }
 
     # Same inputs with an adjacent same-task GC log: this must appear in the
     # actual CLI-generated workbook, even with GC worksheets turned off.

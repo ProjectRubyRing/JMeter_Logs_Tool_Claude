@@ -8591,7 +8591,8 @@ function Write-TableSheet {
     # Columns: @{ H = 見出し; W = 列幅; S = スタイル番号; I = 行データ内の位置 (-1 は連番); SI = 行データ内のスタイル番号の位置 (省略可。セルごとにスタイルを変える場合) }
     # Gray: シートをグレーアウトする (見出しの色・文字色をグレーにする。参考として残すシート用)
     # Note2: 3 行目に出力する注記 (省略可)
-    param($Zip, [string]$Name, [string]$Title, [string]$Note, [bool]$NoteIsAlert, [object[]]$Columns, $Rows, [switch]$Gray, [string]$Note2)
+    # SummaryLines: タイトルの直下に出力する概要欄 (省略可)。先頭行は見出しとして全列をセクション色にし、以降は 1 行ずつ注記として出力する。見出し行・データ開始行はその分だけ下がる
+    param($Zip, [string]$Name, [string]$Title, [string]$Note, [bool]$NoteIsAlert, [object[]]$Columns, $Rows, [switch]$Gray, [string]$Note2, [string[]]$SummaryLines)
 
     $n = $Columns.Length
     $widths = New-Object double[] $n
@@ -8628,13 +8629,30 @@ function Write-TableSheet {
         $tab = $script:GrayTabColor
     }
 
-    $sheet = Open-XlsxSheet -Zip $Zip -Name $Name -ColWidths $widths -FreezeRow 4 -TabColor $tab
+    $summaryCount = 0
+    if ($null -ne $SummaryLines) { $summaryCount = $SummaryLines.Length }
+    $headerRow = 4 + $summaryCount
+    $sheet = Open-XlsxSheet -Zip $Zip -Name $Name -ColWidths $widths -FreezeRow $headerRow -TabColor $tab
     Write-XlsxRow $sheet 1 @($Title) @($titleStyle) 27
-    Write-XlsxRow $sheet 2 @($Note) @($noteStyle)
-    if ($Note2) { Write-XlsxRow $sheet 3 @($Note2) @($noteStyle) }
-    Write-XlsxRow $sheet 4 $headers $hStyles 30
+    $wr = 1
+    if ($summaryCount -gt 0) {
+        $secValues = [object[]]::new($n)
+        $secStyles = [int[]]::new($n)
+        for ($si = 0; $si -lt $n; $si++) { $secStyles[$si] = $script:S_SECTION }
+        $secValues[0] = $SummaryLines[0]
+        $wr++
+        Write-XlsxRow $sheet $wr $secValues $secStyles 22
+        for ($si = 1; $si -lt $summaryCount; $si++) {
+            $wr++
+            Write-XlsxRow $sheet $wr @($SummaryLines[$si]) @($noteStyle)
+        }
+    }
+    $wr++
+    Write-XlsxRow $sheet $wr @($Note) @($noteStyle)
+    if ($Note2) { $wr++; Write-XlsxRow $sheet $wr @($Note2) @($noteStyle) }
+    Write-XlsxRow $sheet $headerRow $headers $hStyles 30
 
-    $r = 4
+    $r = $headerRow
     $maxSheetRows = $script:MaxSheetRows
     $sheetName = $sheet.Def.Name
     $writer = $sheet.Writer
@@ -8653,7 +8671,7 @@ function Write-TableSheet {
     }
     if ($script:Fast) {
         # 高速化の処理 (C#): 下の PowerShell の処理と同じ XML を書き出す (戻り値は最後の行の番号。Excel の行数の上限を超える場合は -1)
-        $r = $script:FastSheet::WriteRows($writer, $Rows, 4, $maxSheetRows, $colHead, $styleMid, $styles, $index, $styleIdx, $hasSi, $maxChars, $xmlSpec, $xmlInv, $reXmlInv, $script:TruncSuffix)
+        $r = $script:FastSheet::WriteRows($writer, $Rows, $headerRow, $maxSheetRows, $colHead, $styleMid, $styles, $index, $styleIdx, $hasSi, $maxChars, $xmlSpec, $xmlInv, $reXmlInv, $script:TruncSuffix)
         if ($r -lt 0) { throw ('「{0}」が Excel の行数上限を超えます。解析対象を絞り込んでください。' -f $sheetName) }
         $Rows = @()         # (書き出し済みのため、下の PowerShell の処理は行わない)
     }
@@ -8676,7 +8694,7 @@ function Write-TableSheet {
             }
             $idx = $index[$i]
             if ($idx -lt 0) {
-                [void]$sb.Append('><v>').Append(($r - 4).ToString($inv)).Append('</v></c>')
+                [void]$sb.Append('><v>').Append(($r - $headerRow).ToString($inv)).Append('</v></c>')
                 continue
             }
             $v = $row[$idx]
@@ -8734,13 +8752,13 @@ function Write-TableSheet {
         $writer.Write($sb.ToString())
         [void]$sb.Clear()
     }
-    if ($r -eq 4) {
+    if ($r -eq $headerRow) {
         $r++
         Write-XlsxRow $sheet $r @('該当するデータはありません。') @($noteStyle)
         Close-XlsxSheet $sheet $null $null
     }
     else {
-        Close-XlsxSheet $sheet ('A4:' + $colNames[$n - 1] + $r) $null
+        Close-XlsxSheet $sheet (('A{0}:' -f $headerRow) + $colNames[$n - 1] + $r) $null
     }
 }
 
@@ -16200,6 +16218,105 @@ function Expand-XmlSheetData {
 
 function Write-LogWorkbook {
     param([IO.Compression.ZipArchive]$Xlsx)
+    # メモリリーク調査シートの書き出し。サマリーの直後で呼び、サマリーを出力しない構成 (heapleak のみ等) では従来の位置の呼び出しで書く (二重出力はしない)
+    $script:HeapLeakSheetWritten = $false
+    function Write-HeapLeakSheet {
+        if ($script:HeapLeakSheetWritten) { return }
+        if (-not $script:optHeapLeak -or $script:HeapLeakRows.Count -eq 0) { return }
+        $script:HeapLeakSheetWritten = $true
+
+        # 一覧 (このシートに出す行) から、シート上部の「調査結果の概要と所感」を組み立てる
+        $hlRows = $script:HeapLeakRows
+        $pairTargets = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+        $singleTargets = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+        $badTargets = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+        $gcCounts = @{ '一致' = 0; '要確認' = 0; '不一致' = 0; '照合不可' = 0 }
+        $candTotal = 0
+        $suspectMap = [Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
+        foreach ($hr in $hlRows) {
+            $tkey = ([string]$hr.Service + "`t" + [string]$hr.Container + "`t" + [string]$hr.TaskId + "`t" + [string]$hr.Evidence)
+            if ($hr.Status -eq '前後比較（取得元未照合）') { [void]$pairTargets.Add($tkey) }
+            elseif ($hr.Status -eq '単一時点の参考') { [void]$singleTargets.Add($tkey) }
+            elseif ($hr.Status -eq '比較不可' -or $hr.Status -eq '読込不可' -or $hr.Status -eq '処理不可') { [void]$badTargets.Add($tkey) }
+            if ($hr.Evidence -eq '照合') {
+                $verdict = ([string]$hr.Status) -replace '^GC照合: ', ''
+                if ($gcCounts.ContainsKey($verdict)) { $gcCounts[$verdict]++ }
+            }
+            $isCand = ($hr.Status -eq '増加候補')
+            if ($isCand) { $candTotal++ }
+            $prog = [string]$hr.Program
+            if (-not $prog) { continue }
+            $isStaticGrowth = ($hr.Status -like 'Static 保持元*' -and $null -ne $hr.RetainedDeltaBytes -and [long]$hr.RetainedDeltaBytes -gt 0)
+            if (-not $isCand -and -not $isStaticGrowth) { continue }
+            $skey = $prog + "`t" + [string]$hr.Service + "`t" + [string]$hr.Container + "`t" + [string]$hr.TaskId
+            $acc = $null
+            if (-not $suspectMap.TryGetValue($skey, [ref]$acc)) {
+                $acc = [pscustomobject]@{ Program = $prog; Service = [string]$hr.Service; Container = [string]$hr.Container; TaskId = [string]$hr.TaskId
+                    Count = 0; DeltaBytes = 0L; RetainedDelta = 0L; TopClass = ''; TopDelta = 0L }
+                $suspectMap[$skey] = $acc
+            }
+            $acc.Count++
+            if ($null -ne $hr.DeltaBytes) { $acc.DeltaBytes += [long]$hr.DeltaBytes }
+            if ($null -ne $hr.RetainedDeltaBytes) { $acc.RetainedDelta += [long]$hr.RetainedDeltaBytes }
+            if ($isCand -and $null -ne $hr.DeltaBytes -and [long]$hr.DeltaBytes -gt $acc.TopDelta) {
+                $acc.TopDelta = [long]$hr.DeltaBytes; $acc.TopClass = [string]$hr.Candidate
+            }
+        }
+        $targetTotal = $pairTargets.Count + $singleTargets.Count + $badTargets.Count
+        $heapSummary = New-Object 'System.Collections.Generic.List[string]'
+        $heapSummary.Add('■ 調査結果の概要と所感')
+        $heapSummary.Add(('概要: 調査対象 {0} 件 (サービス / コンテナ / タスク × 根拠) のうち、前後比較 {1} 件、単一時点の参考 {2} 件、比較・読込・処理ができなかったもの {3} 件。増加候補は {4} 件です。' -f $targetTotal, $pairTargets.Count, $singleTargets.Count, $badTargets.Count, $candTotal))
+        $gcTotal = $gcCounts['一致'] + $gcCounts['要確認'] + $gcCounts['不一致'] + $gcCounts['照合不可']
+        if ($gcTotal -gt 0) {
+            $heapSummary.Add(('GC 照合 (タスク単位): 一致 {0} 件 / 要確認 {1} 件 / 不一致 {2} 件 / 照合不可 {3} 件。' -f $gcCounts['一致'], $gcCounts['要確認'], $gcCounts['不一致'], $gcCounts['照合不可']))
+        }
+        $suspects = @($suspectMap.Values | Where-Object { [Math]::Max($_.DeltaBytes, $_.RetainedDelta) -gt 0 } |
+            Sort-Object -Property @{ Expression = { [Math]::Max($_.DeltaBytes, $_.RetainedDelta) }; Descending = $true } | Select-Object -First 5)
+        if ($suspects.Count -gt 0) {
+            $heapSummary.Add('疑いが強いプログラム (一覧の増加候補・Static 保持元の増加分を、プログラム候補ごとに集計):')
+            foreach ($sp in $suspects) {
+                $line = ('・{0} ({1} / {2} / タスク {3}): 候補 {4} 件、浅いサイズ差分 {5} B、保持サイズ差分 {6} B。' -f $sp.Program, $sp.Service, $sp.Container, $sp.TaskId, $sp.Count, ('{0:N0}' -f $sp.DeltaBytes), ('{0:N0}' -f $sp.RetainedDelta))
+                if ($sp.TopClass) { $line += ('最も増えたクラスは {0} ({1} B)。' -f $sp.TopClass, ('{0:N0}' -f $sp.TopDelta)) }
+                $heapSummary.Add($line)
+            }
+            $heapSummary.Add('所感: 増加は上記のプログラムに集中しています。まず該当プログラムについて、下表の Static 保持元・参照経路の行と、増加候補クラスの使われ方を確認してください。')
+        }
+        else {
+            $heapSummary.Add('疑いが強いプログラム: 一覧から判断できる範囲では、増加が目立つプログラム候補はありませんでした。')
+        }
+        if ($gcCounts['不一致'] -gt 0) {
+            $heapSummary.Add('所感: GC 照合が不一致のタスクは、採取時刻と GC ログの記録期間が整合していません。前後比較の前提が崩れている可能性があるため、該当タスクの候補は割り引いて見てください。')
+        }
+        if ($gcCounts['要確認'] -gt 0) {
+            $heapSummary.Add('所感: GC 照合が要確認のタスクは、採取時刻の基準 (ファイル名の現地時刻 / HPROF ヘッダーの UTC) と、種類の違う採取ファイル同士の時刻の離れを確認してください。')
+        }
+        $heapSummary.Add('所感: 候補はリークの確定ではありません。同じ試験を繰り返して増加が再現するか、採取間隔を変えて増加の速さが一定かで判断してください。')
+
+        $heapRows = New-Object 'System.Collections.Generic.List[object[]]'
+        foreach ($hr in $script:HeapLeakRows) {
+            # Normalize script/compiled analyzer results before crossing into the compiled Open XML writer.
+            $heapRow = [object[]]::new(17)
+            $heapFields = @('Service','Container','TaskId','Evidence','Status','Candidate','Program','SourceFile',
+                'BeforeCount','AfterCount','DeltaCount','BeforeBytes','AfterBytes','DeltaBytes','RetainedDeltaBytes','ClassFile','Detail')
+            for ($hi = 0; $hi -lt $heapFields.Length; $hi++) {
+                $heapValue = $hr.($heapFields[$hi])
+                if ($hi -lt 8 -or $hi -ge 15) { $heapRow[$hi] = [string]$heapValue }
+                elseif ($null -ne $heapValue) { $heapRow[$hi] = [long]$heapValue }
+            }
+            $heapRows.Add($heapRow)
+        }
+        $heapHeaders = @('ECSサービス','コンテナ','タスクID','根拠','判定','クラス／保持元','プログラム候補',
+            'ZIP 内の採取ファイル','前 個数','後 個数','差分 個数','前 浅いサイズ (B)','後 浅いサイズ (B)','差分 浅いサイズ (B)','差分 保持サイズ (B, 推定)','クラス／ソースファイル候補','根拠・確認事項')
+        $heapWidths = @(16,11,34,20,18,46,32,58,14,14,14,19,19,20,22,53,66)
+        $heapCols = @(for ($hi = 0; $hi -lt $heapHeaders.Length; $hi++) {
+            @{ H = $heapHeaders[$hi]; W = $heapWidths[$hi]; S = $(if ($hi -ge 8 -and $hi -le 14) { $S_INT } else { $S_WRAP }); I = $hi }
+        })
+        Write-TableSheet -Zip $xlsx -Name 'メモリリーク調査' -Title 'メモリリーク調査 (試験前後のヒープ採取)' `
+            -Note '採取ファイルがある対象だけを記載。ヒストグラムは実測、HPROF のサイズは推定です。空欄は未計測または比較不可。' `
+            -Note2 '採取ファイルの前後比較はログの期間指定とは独立です。同じ JVM・試験・採取条件であることを確認してください。候補はリーク確定ではありません。' `
+            -NoteIsAlert $false -Columns $heapCols -Rows $heapRows -SummaryLines $heapSummary.ToArray()
+    }
+
     $graphNames = New-Object System.Collections.Generic.List[object]
     $chartSheetNo = 0
     $anchors = $null
@@ -16641,6 +16758,9 @@ function Write-LogWorkbook {
         Write-XlsxRow $sheet $r @(('※ 注意: {0} ファイルで読み込みエラーが発生しました。「対象ファイル」シートの備考を確認してください。' -f $partialFiles.Length)) @($S_ALERT_NOTE)
     }
     Close-XlsxSheet $sheet $null $merges.ToArray()
+
+    # メモリリーク調査シートはサマリーの次に置く
+    Write-HeapLeakSheet
 
     # ===== グラフ =====
     $nC = $scopeContainers.Length
@@ -18071,31 +18191,8 @@ function Write-LogWorkbook {
     Write-TableSheet -Zip $xlsx -Name $MwErrRawList -Title 'ミドルウェアログ：エラー一覧 (1 行マージ前・参考)' -Note $note -NoteIsAlert $false -Columns $cols -Rows $items -Gray
     } # end if ($script:optCore) 対象ファイル・マージ前
 
-    if ($script:optHeapLeak -and $script:HeapLeakRows.Count -gt 0) {
-        $heapRows = New-Object 'System.Collections.Generic.List[object[]]'
-        foreach ($hr in $script:HeapLeakRows) {
-            # Normalize script/compiled analyzer results before crossing into the compiled Open XML writer.
-            $heapRow = [object[]]::new(17)
-            $heapFields = @('Service','Container','TaskId','Evidence','Status','Candidate','Program','SourceFile',
-                'BeforeCount','AfterCount','DeltaCount','BeforeBytes','AfterBytes','DeltaBytes','RetainedDeltaBytes','ClassFile','Detail')
-            for ($hi = 0; $hi -lt $heapFields.Length; $hi++) {
-                $heapValue = $hr.($heapFields[$hi])
-                if ($hi -lt 8 -or $hi -ge 15) { $heapRow[$hi] = [string]$heapValue }
-                elseif ($null -ne $heapValue) { $heapRow[$hi] = [long]$heapValue }
-            }
-            $heapRows.Add($heapRow)
-        }
-        $heapHeaders = @('ECSサービス','コンテナ','タスクID','根拠','判定','クラス／保持元','プログラム候補',
-            'ZIP 内の採取ファイル','前 個数','後 個数','差分 個数','前 浅いサイズ (B)','後 浅いサイズ (B)','差分 浅いサイズ (B)','差分 保持サイズ (B, 推定)','クラス／ソースファイル候補','根拠・確認事項')
-        $heapWidths = @(16,11,34,20,18,46,32,58,14,14,14,19,19,20,22,53,66)
-        $heapCols = @(for ($hi = 0; $hi -lt $heapHeaders.Length; $hi++) {
-            @{ H = $heapHeaders[$hi]; W = $heapWidths[$hi]; S = $(if ($hi -ge 8 -and $hi -le 14) { $S_INT } else { $S_WRAP }); I = $hi }
-        })
-        Write-TableSheet -Zip $xlsx -Name 'メモリリーク調査' -Title 'メモリリーク調査 (試験前後のヒープ採取)' `
-            -Note '採取ファイルがある対象だけを記載。ヒストグラムは実測、HPROF のサイズは推定です。空欄は未計測または比較不可。' `
-            -Note2 '採取ファイルの前後比較はログの期間指定とは独立です。同じ JVM・試験・採取条件であることを確認してください。候補はリーク確定ではありません。' `
-            -NoteIsAlert $false -Columns $heapCols -Rows $heapRows
-    }
+    # メモリリーク調査シート (サマリーを出力する構成ではサマリーの直後で出力済み。ここはそれ以外の構成用)
+    Write-HeapLeakSheet
 
     # 保護: 万一出力されたシートが 0 枚にならないようにする
     if ($script:SheetDefs.Count -eq 0) {
