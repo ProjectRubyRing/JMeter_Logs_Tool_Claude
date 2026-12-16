@@ -2240,6 +2240,14 @@ public sealed class HeapGcClockWindow {
     public bool Utc;
     public int? LocalOffset;
     public long? Boot;
+    public int GcCount;
+    public int FullGcCount;
+    public int EvacFailCount;
+    public double FirstHeapAfterMb = double.NaN;
+    public double LastHeapAfterMb = double.NaN;
+    public double MinHeapAfterMb = double.NaN;
+    public double MaxHeapAfterMb = double.NaN;
+    public double HeapCapacityMb = double.NaN;
 }
 
 public sealed class HeapGcClockEvidence {
@@ -2251,6 +2259,17 @@ public sealed class HeapGcClockEvidence {
     private static readonly Regex Token = new Regex(@"\[([^\]]+)\]", RegexOptions.CultureInvariant);
     private static readonly Regex Iso = new Regex(@"^(?<wall>[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})(?:[.,](?<frac>[0-9]{1,9}))?(?<zone>Z|[+-][0-9]{2}:?[0-9]{2})?$", RegexOptions.CultureInvariant);
     private static readonly Regex TimeNum = new Regex(@"^(?<n>[0-9]+(?:[.,][0-9]+)?)(?<unit>ms|ns|s)$", RegexOptions.CultureInvariant);
+    private static readonly Regex HeapTransition = new Regex(@"(?<before>[0-9]+(?:\.[0-9]+)?)(?<bu>[BKMG])->(?<after>[0-9]+(?:\.[0-9]+)?)(?<au>[BKMG])\((?<cap>[0-9]+(?:\.[0-9]+)?)(?<cu>[BKMG])\)", RegexOptions.CultureInvariant);
+
+    private static double ToMb(string val, string unit) {
+        double v;
+        if (!double.TryParse(val, NumberStyles.AllowDecimalPoint, CultureInfo.InvariantCulture, out v)) return double.NaN;
+        if (unit == "G") return v * 1024.0;
+        if (unit == "M") return v;
+        if (unit == "K") return v / 1024.0;
+        if (unit == "B") return v / (1024.0 * 1024.0);
+        return double.NaN;
+    }
 
     private static bool ReadTime(string line, out long ticks, out bool utc, out int? localOffset, out long? boot) {
         ticks = 0; utc = false; localOffset = null; boot = null;
@@ -2329,10 +2348,34 @@ public sealed class HeapGcClockEvidence {
         if (w == null || w.Utc != utc || w.LocalOffset != offset || ticks < w.Last ||
                 (w.Boot.HasValue && boot.HasValue && Math.Abs(w.Boot.Value - boot.Value) > 3 * TimeSpan.TicksPerSecond)) {
             if (Windows.Count >= 128) { Incomplete = true; return; }
-            Windows.Add(new HeapGcClockWindow { First = ticks, Last = ticks, Utc = utc, LocalOffset = offset, Boot = boot });
+            w = new HeapGcClockWindow { First = ticks, Last = ticks, Utc = utc, LocalOffset = offset, Boot = boot };
+            Windows.Add(w);
         } else {
             w.Last = ticks;
             if (!w.Boot.HasValue) w.Boot = boot;
+        }
+        // Lightweight GC behavior summary on the same pass (no extra memory or I/O).
+        if (line.IndexOf("Evacuation Failure", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                line.IndexOf("to-space exhausted", StringComparison.OrdinalIgnoreCase) >= 0) {
+            w.EvacFailCount++;
+        }
+        Match hm = HeapTransition.Match(line);
+        if (hm.Success) {
+            w.GcCount++;
+            if (line.IndexOf("Pause Full", StringComparison.OrdinalIgnoreCase) >= 0) {
+                w.FullGcCount++;
+            }
+            double afterMb = ToMb(hm.Groups["after"].Value, hm.Groups["au"].Value);
+            double capMb = ToMb(hm.Groups["cap"].Value, hm.Groups["cu"].Value);
+            if (!double.IsNaN(afterMb)) {
+                if (double.IsNaN(w.FirstHeapAfterMb)) w.FirstHeapAfterMb = afterMb;
+                w.LastHeapAfterMb = afterMb;
+                if (double.IsNaN(w.MinHeapAfterMb) || afterMb < w.MinHeapAfterMb) w.MinHeapAfterMb = afterMb;
+                if (double.IsNaN(w.MaxHeapAfterMb) || afterMb > w.MaxHeapAfterMb) w.MaxHeapAfterMb = afterMb;
+            }
+            if (!double.IsNaN(capMb)) {
+                if (double.IsNaN(w.HeapCapacityMb) || capMb > w.HeapCapacityMb) w.HeapCapacityMb = capMb;
+            }
         }
     }
 

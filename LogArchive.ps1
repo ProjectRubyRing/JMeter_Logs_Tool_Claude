@@ -176,7 +176,7 @@ function Get-LogArchiveEntry {
     $excluded = $ReExcludePath.IsMatch($path)
     $match = $ReZipPath.Match($path)
     $heapLeak = $false
-    if ($excluded -and $leaf -match '(?i)\.hprof(?:\.gz)?$|^(?=.*(?:^|[^a-z0-9])(?:heap|class_histogram|histogram|histo)(?:$|[^a-z0-9])).+\.txt$') {
+    if ($excluded -and $leaf -match '(?i)\.hprof(?:\.gz)?$|^(?=.*(?:^|[^a-z])(?:heap|class_histogram|histogram|histo)(?:$|[^a-z])).+\.txt$') {
         # No traversal or empty segments. ZIP names are interpreted as logical paths only.
         if ($path -notmatch '(?:^|/)(?:\.{1,2})(?:/|$)|//|[\x00-\x1F\x7F]' -and
                 $match.Success -and $match.Groups['rest'].Value -match '(?i)^mid/(?!current/)[^/]+/perf/(?:leak/)?[^/]+$') {

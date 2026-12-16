@@ -107,7 +107,7 @@ try {
     $tail = '[info][gc] GC(0) Pause Young (Normal) (G1 Evacuation Pause) 20M->10M(512M) 1.000ms'
     $good = Clock-Read ("[2026-12-16T14:00:00.000+0900][1.000s]$tail`n[2026-12-16T15:00:00.000+09:00][3601.000s]$tail")
     $restart = Clock-Read ("[2026-12-16T14:00:00.000+0900][110.000s]$tail`n[2026-12-16T14:10:00.000+0900][1.000s]$tail")
-    if ($good.Windows.Count -ne 1 -or $good.Windows[0].LocalOffset -ne 540 -or $restart.Windows.Count -ne 2) { throw 'Clock parsing / JVM boundary failed' }
+    if ($good.Windows.Count -ne 1 -or $good.Windows[0].LocalOffset -ne 540 -or $good.Windows[0].GcCount -ne 2 -or $good.Windows[0].FirstHeapAfterMb -ne 10.0 -or $restart.Windows.Count -ne 2) { throw 'Clock parsing / GC heap stats / JVM boundary failed' }
     $forTask = [Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
     foreach ($id in 'inferred','ambiguous','single','broken','reverse') { $forTask[(Get-LogHeapGcKey 'intra-api' 'back' $id)] = $good }
     $gcRows = @(Add-LogHeapGcConsistencyRows $forTask)
@@ -194,36 +194,47 @@ try {
         throw 'Heap-only ZIP must create the optional sheet without empty log worksheets.'
     }
     $table = [xml]$parts['xl/worksheets/sheet1.xml']
-    $data = @($table.worksheet.sheetData.row | Where-Object { [int]$_.GetAttribute('r') -ge 5 })
-    if ($parts['xl/worksheets/sheet1.xml'] -notlike '*調査結果の概要と所感*') { throw 'Heap sheet is missing the summary section at the top.' }
-    $filter = $table.worksheet.autoFilter.GetAttribute('ref')
-    $headerIndex = [int]($filter -replace '^A([0-9]+):.*$','$1')
-    $top = @($table.worksheet.sheetData.row | Where-Object { [int]$_.GetAttribute('r') -lt $headerIndex })
-    $text = ($top | ForEach-Object { $_.InnerText }) -join "`n"
-    foreach ($phrase in @('メモリリークの優先調査候補','fixture.RootHolder','com.example.Cache','所感・次の確認','リークの確定ではありません')) {
-        if (-not $text.Contains($phrase)) { throw "Missing overview text: $phrase" }
+    $allRows = @($table.worksheet.sheetData.row)
+    $sheetText = ($allRows | ForEach-Object { $_.InnerText }) -join "`n"
+    foreach ($phrase in @(
+        '■ 1. 調査結果の概況と所感',
+        '■ 2. メモリリーク疑い 優先調査プログラム・クラスファイル一覧',
+        '■ 3. gc.log との突き合わせ結果',
+        '■ 4. HPROF 保持元・参照経路・大規模コレクション分析',
+        '■ 5. 採取データ・クラス増加 詳細一覧',
+        'fixture.RootHolder',
+        'com.example.Cache',
+        '所感・推奨される次の確認',
+        'リークの確定ではありません'
+    )) {
+        if (-not $sheetText.Contains($phrase)) { throw "Missing redesigned section/text: $phrase" }
     }
-    if (@($table.worksheet.mergeCells.mergeCell | Where-Object { $_.GetAttribute('ref') -eq 'A2:E2' }).Count -ne 1) { throw 'Overview does not merge its left-side text area' }
+    if (@($table.worksheet.mergeCells.mergeCell | Where-Object { $_.GetAttribute('ref') -eq 'A1:L1' }).Count -ne 1) { throw 'Title should merge across A1:L1' }
+    if (@($table.worksheet.mergeCells.mergeCell | Where-Object { $_.GetAttribute('ref') -eq 'C5:L5' }).Count -ne 1) { throw 'Overview body should merge across C5:L5' }
+    $filter = $table.worksheet.autoFilter.GetAttribute('ref')
+    if (-not $filter -or $filter -notmatch '^A[0-9]+:L[0-9]+$') { throw "Detail table autoFilter should cover A:L, got: $filter" }
     $pane = $table.worksheet.sheetViews.sheetView.pane
     if ($pane.GetAttribute('ySplit') -ne '1') { throw 'Overview should scroll, only the title is frozen' }
     $stylesDoc = [xml]$parts['xl/styles.xml']
-    $overviewCell = $top[2].c
-    $overviewStyle = $stylesDoc.styleSheet.cellXfs.xf[[int]$overviewCell.GetAttribute('s')]
-    if ($overviewStyle.GetAttribute('fontId') -ne '0' -or $overviewStyle.alignment.GetAttribute('wrapText') -ne '1') { throw 'Overview body should use readable normal text with wrapping' }
+    $overviewRow = @($allRows | Where-Object { [int]$_.GetAttribute('r') -eq 5 })[0]
+    $overviewBodyCell = @($overviewRow.c | Where-Object { $_.GetAttribute('r') -eq 'C5' })[0]
+    $overviewStyle = $stylesDoc.styleSheet.cellXfs.xf[[int]$overviewBodyCell.GetAttribute('s')]
+    if ($overviewStyle.alignment.GetAttribute('wrapText') -ne '1') { throw 'Overview body should wrap text' }
     $delta = $null; $retained = $null
-    foreach ($rr in $data) {
+    foreach ($rr in $allRows) {
         $cells = @{}
         foreach ($cell in $rr.c) { $cells[$cell.GetAttribute('r') -replace '[0-9]+$',''] = $cell.InnerText }
-        if ($cells['B'] -eq 'front' -or $cells['C'] -in @('unsafe','noise')) { throw 'Incorrect container/path filter.' }
-        if ($cells['C'] -eq 'one' -and $cells['D'] -eq 'ヒストグラム' -and $cells['F'] -eq 'com.example.Cache') {
-            $delta = [long]$cells['N']
-            if ($cells['P'] -ne 'com/example/Cache.class / com/example/Cache.java') { throw 'Missing class/source path hint.' }
+        if ($cells.ContainsKey('D') -and $cells['D'] -eq 'front') { throw 'Incorrect container filter.' }
+        if ($cells.ContainsKey('E') -and $cells['E'] -in @('unsafe','noise')) { throw 'Incorrect path filter.' }
+        if ($cells.ContainsKey('E') -and $cells['E'] -eq 'one' -and $cells.ContainsKey('H') -and $cells['H'] -eq 'ヒストグラム' -and $cells.ContainsKey('F') -and $cells['F'] -eq 'com.example.Cache') {
+            $delta = [long]$cells['J']
+            if ($cells['G'] -notlike '*com/example/Cache.class / com/example/Cache.java*') { throw 'Missing class/source path hint in detail table.' }
         }
-        if ($cells['C'] -eq 'one' -and $cells['D'] -eq 'HPROF' -and $cells['E'] -like 'Static 保持元*' -and $cells['F'] -like '*fixture.RootHolder.payloadA*') {
-            $retained = [long]$cells['O']
+        if ($cells.ContainsKey('E') -and $cells['E'] -eq 'one' -and $cells.ContainsKey('B') -and $cells['B'] -eq 'Static 保持元' -and $cells.ContainsKey('F') -and $cells['F'] -like '*fixture.RootHolder.payloadA*') {
+            $retained = [long]$cells['I']
         }
     }
-    if ($delta -ne 1000 -or $retained -ne 31744) { throw ("Wrong Excel measurements: histogram=$delta; static=$retained. Sheet=" + ($data | ForEach-Object { $_.InnerText }) -join " | ") }
+    if ($delta -ne 1000 -or $retained -ne 31744) { throw ("Wrong Excel measurements: histogram=$delta; static=$retained.") }
     if (@(Get-ChildItem -LiteralPath $work -Force | Where-Object Name -ne 'signature.txt').Count -gt 0) { throw 'Raw evidence or per-file work left behind.' }
 
     # Both default settings and -Section all preserve the ordinary categories without opting into heap analysis.
@@ -291,7 +302,7 @@ try {
         if ($raw -notmatch 'GC照合: 一致' -or $raw -notmatch '2023/11/14 22:13:21') {
             throw ('HPROF header and gzip GC timestamps did not match in UTC (mode ' + $mode + ')')
         }
-        if ($raw -notmatch 'GC照合:' -or $raw -notmatch '2026/12/16 05:15:00' -or $raw -notmatch '2026/12/16 05:45:00' -or $raw -match '2026/12/17 05:15:00') {
+        if ($raw -notmatch 'GC照合:' -or $raw -notmatch '2026/12/16 14:15:00' -or $raw -notmatch '2026/12/16 05:15:00' -or $raw -notmatch '2026/12/16 05:45:00' -or $raw -match '2026/12/17 05:15:00') {
             throw ('GC evidence missing or incorrect ZIP scope (mode ' + $mode + ')')
         }
         if ($mode -eq 'heapleak') {
