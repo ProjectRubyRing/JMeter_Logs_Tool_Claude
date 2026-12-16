@@ -180,7 +180,7 @@ try {
         try {
             $parts = @{}
             foreach ($entry in $bookZip.Entries) {
-                if ($entry.FullName -notmatch '^xl/(?:workbook.xml|worksheets/sheet[0-9]+.xml)$') { continue }
+                if ($entry.FullName -notmatch '^xl/(?:workbook\.xml|styles\.xml|worksheets/sheet[0-9]+\.xml)$') { continue }
                 $reader = [IO.StreamReader]::new($entry.Open())
                 try { $parts[$entry.FullName] = $reader.ReadToEnd() } finally { $reader.Dispose() }
             }
