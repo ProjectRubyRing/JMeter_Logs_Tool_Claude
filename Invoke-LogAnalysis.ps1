@@ -8591,8 +8591,8 @@ function Write-TableSheet {
     # Columns: @{ H = 見出し; W = 列幅; S = スタイル番号; I = 行データ内の位置 (-1 は連番); SI = 行データ内のスタイル番号の位置 (省略可。セルごとにスタイルを変える場合) }
     # Gray: シートをグレーアウトする (見出しの色・文字色をグレーにする。参考として残すシート用)
     # Note2: 3 行目に出力する注記 (省略可)
-    # SummaryLines: タイトルの直下に出力する概要欄 (省略可)。先頭行は見出しとして全列をセクション色にし、以降は 1 行ずつ注記として出力する。見出し行・データ開始行はその分だけ下がる
-    param($Zip, [string]$Name, [string]$Title, [string]$Note, [bool]$NoteIsAlert, [object[]]$Columns, $Rows, [switch]$Gray, [string]$Note2, [string[]]$SummaryLines)
+    # SummaryRows: タイトルの下の概要欄 (省略可) 。各要素は @{ Text; Style }。
+    param($Zip, [string]$Name, [string]$Title, [string]$Note, [bool]$NoteIsAlert, [object[]]$Columns, $Rows, [switch]$Gray, [string]$Note2, [object[]]$SummaryRows)
 
     $n = $Columns.Length
     $widths = New-Object double[] $n
@@ -8629,27 +8629,38 @@ function Write-TableSheet {
         $tab = $script:GrayTabColor
     }
 
-    $summaryCount = 0
-    if ($null -ne $SummaryLines) { $summaryCount = $SummaryLines.Length }
+    $summaryCount = if ($null -ne $SummaryRows) { $SummaryRows.Length } else { 0 }
     $headerRow = 4 + $summaryCount
-    $sheet = Open-XlsxSheet -Zip $Zip -Name $Name -ColWidths $widths -FreezeRow $headerRow -TabColor $tab
+    $freeze = if ($summaryCount -gt 0) { 1 } else { $headerRow }
+    $sheet = Open-XlsxSheet -Zip $Zip -Name $Name -ColWidths $widths -FreezeRow $freeze -TabColor $tab
     Write-XlsxRow $sheet 1 @($Title) @($titleStyle) 27
     $wr = 1
+    $merges = [Collections.Generic.List[string]]::new()
     if ($summaryCount -gt 0) {
-        $secValues = [object[]]::new($n)
-        $secStyles = [int[]]::new($n)
-        for ($si = 0; $si -lt $n; $si++) { $secStyles[$si] = $script:S_SECTION }
-        $secValues[0] = $SummaryLines[0]
-        $wr++
-        Write-XlsxRow $sheet $wr $secValues $secStyles 22
-        for ($si = 1; $si -lt $summaryCount; $si++) {
+        # Merge only the left-hand columns: the overview fits without scrolling right.
+        $lastCol = $script:ColNames[[Math]::Min(4, $n - 1)]
+        $merges.Add(('A1:{0}1' -f $lastCol))
+        foreach ($item in $SummaryRows) {
             $wr++
-            Write-XlsxRow $sheet $wr @($SummaryLines[$si]) @($noteStyle)
+            $label = [string]$item.Text
+            # Excel does not auto-fit merged cells. Allow space for East Asian text and long identifiers.
+            $wide = [regex]::Matches($label, '[^\x00-\x7F]').Count
+            $height = [Math]::Min(240, [Math]::Max(24, 7 + 16 * [Math]::Ceiling(($label.Length + $wide) / 78.0)))
+            Write-XlsxRow $sheet $wr @($label) @([int]$item.Style) $height
+            $merges.Add(('A{0}:{1}{0}' -f $wr, $lastCol))
+        }
+        foreach ($noteText in @($Note, $Note2)) {
+            $wr++
+            if (-not $noteText) { continue }
+            Write-XlsxRow $sheet $wr @($noteText) @($script:S_WRAP) 42
+            $merges.Add(('A{0}:{1}{0}' -f $wr, $lastCol))
         }
     }
-    $wr++
-    Write-XlsxRow $sheet $wr @($Note) @($noteStyle)
-    if ($Note2) { $wr++; Write-XlsxRow $sheet $wr @($Note2) @($noteStyle) }
+    else {
+        $wr++
+        Write-XlsxRow $sheet $wr @($Note) @($noteStyle)
+        if ($Note2) { $wr++; Write-XlsxRow $sheet $wr @($Note2) @($noteStyle) }
+    }
     Write-XlsxRow $sheet $headerRow $headers $hStyles 30
 
     $r = $headerRow
@@ -8755,10 +8766,10 @@ function Write-TableSheet {
     if ($r -eq $headerRow) {
         $r++
         Write-XlsxRow $sheet $r @('該当するデータはありません。') @($noteStyle)
-        Close-XlsxSheet $sheet $null $null
+        Close-XlsxSheet $sheet $null $merges.ToArray()
     }
     else {
-        Close-XlsxSheet $sheet (('A{0}:' -f $headerRow) + $colNames[$n - 1] + $r) $null
+        Close-XlsxSheet $sheet (('A{0}:' -f $headerRow) + $colNames[$n - 1] + $r) $merges.ToArray()
     }
 }
 
@@ -16225,83 +16236,60 @@ function Write-LogWorkbook {
         if (-not $script:optHeapLeak -or $script:HeapLeakRows.Count -eq 0) { return }
         $script:HeapLeakSheetWritten = $true
 
-        # 一覧 (このシートに出す行) から、シート上部の「調査結果の概要と所感」を組み立てる
-        $hlRows = $script:HeapLeakRows
-        $pairTargets = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
-        $singleTargets = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
-        $badTargets = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
-        $gcCounts = @{ '一致' = 0; '要確認' = 0; '不一致' = 0; '照合不可' = 0 }
-        $candTotal = 0
-        $suspectMap = [Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
-        foreach ($hr in $hlRows) {
-            $tkey = ([string]$hr.Service + "`t" + [string]$hr.Container + "`t" + [string]$hr.TaskId + "`t" + [string]$hr.Evidence)
-            if ($hr.Status -eq '前後比較（取得元未照合）') { [void]$pairTargets.Add($tkey) }
-            elseif ($hr.Status -eq '単一時点の参考') { [void]$singleTargets.Add($tkey) }
-            elseif ($hr.Status -eq '比較不可' -or $hr.Status -eq '読込不可' -or $hr.Status -eq '処理不可') { [void]$badTargets.Add($tkey) }
-            if ($hr.Evidence -eq '照合') {
-                $verdict = ([string]$hr.Status) -replace '^GC照合: ', ''
-                if ($gcCounts.ContainsKey($verdict)) { $gcCounts[$verdict]++ }
-            }
-            $isCand = ($hr.Status -eq '増加候補')
-            if ($isCand) { $candTotal++ }
-            $prog = [string]$hr.Program
-            if (-not $prog) { continue }
-            $isStaticGrowth = ($hr.Status -like 'Static 保持元*' -and $null -ne $hr.RetainedDeltaBytes -and [long]$hr.RetainedDeltaBytes -gt 0)
-            if (-not $isCand -and -not $isStaticGrowth) { continue }
-            $skey = $prog + "`t" + [string]$hr.Service + "`t" + [string]$hr.Container + "`t" + [string]$hr.TaskId
-            $acc = $null
-            if (-not $suspectMap.TryGetValue($skey, [ref]$acc)) {
-                $acc = [pscustomobject]@{ Program = $prog; Service = [string]$hr.Service; Container = [string]$hr.Container; TaskId = [string]$hr.TaskId
-                    Count = 0; DeltaBytes = 0L; RetainedDelta = 0L; TopClass = ''; TopDelta = 0L }
-                $suspectMap[$skey] = $acc
-            }
-            $acc.Count++
-            if ($null -ne $hr.DeltaBytes) { $acc.DeltaBytes += [long]$hr.DeltaBytes }
-            if ($null -ne $hr.RetainedDeltaBytes) { $acc.RetainedDelta += [long]$hr.RetainedDeltaBytes }
-            if ($isCand -and $null -ne $hr.DeltaBytes -and [long]$hr.DeltaBytes -gt $acc.TopDelta) {
-                $acc.TopDelta = [long]$hr.DeltaBytes; $acc.TopClass = [string]$hr.Candidate
-            }
+        $summary = Get-LogHeapReportSummary -Rows $script:HeapLeakRows
+        $heapSummary = [Collections.Generic.List[object]]::new()
+        $heapSummary.Add(@{ Text = '調査結果の概要と所感'; Style = $S_SECTION })
+        $heapSummary.Add(@{ Text = ('採取データ（タスク × 採取方法）: {0} 件 ／ 前後比較 {1} 件・片側のみ {2} 件・比較できるデータなし {3} 件' -f $summary.TargetCount, $summary.Pairs, $summary.Single, $summary.Unavailable); Style = $S_WRAP })
+        $heapSummary.Add(@{ Text = ('GC 照合（タスク単位）: 一致 {0} ／ 要確認 {1} ／ 不一致 {2} ／ 照合不可 {3}。一致は時刻の整合を示すだけです。' -f $summary.Gc['一致'], $summary.Gc['要確認'], $summary.Gc['不一致'], $summary.Gc['照合不可']); Style = $S_WRAP })
+        $heapSummary.Add(@{ Text = ('メモリリークの優先調査候補（{0} 件中 上位 {1} 件）' -f $summary.ProgramCount, $summary.Programs.Count); Style = $S_SECTION })
+        $rank = 0
+        foreach ($entry in $summary.Programs) {
+            $rank++
+            $row = $entry.Row
+            $where = ('{0} / {1} / タスク {2}' -f $row.Service, $row.Container, $row.TaskId)
+            $label = '{0}. {1}  ｜  {2}' -f $rank, $row.Program, $where
+            $heapSummary.Add(@{ Text = $label; Style = $S_LABEL })
+            $unit = if ($entry.Metric -eq '個数') { ' 個' } else { ' B' }
+            $scope = if ($entry.Sources.Count -gt 1) { ' ／ 複数の採取方法に候補あり（合算なし）' } else { '' }
+            $type = if ($entry.Strength -eq 4) { 'Static 保持元' } else { '増加クラス' }
+            $why = '{0}: {1} ／ {2} {3} +{4:N0}{5} ／ GC 照合: {6}{7}' -f $type, $row.Candidate, $row.Evidence, $entry.Metric, $entry.Value, $unit, $entry.Gc, $scope
+            $heapSummary.Add(@{ Text = $why; Style = $S_WRAP })
         }
-        $targetTotal = $pairTargets.Count + $singleTargets.Count + $badTargets.Count
-        $heapSummary = New-Object 'System.Collections.Generic.List[string]'
-        $heapSummary.Add('■ 調査結果の概要と所感')
-        $heapSummary.Add(('概要: 調査対象 {0} 件 (サービス / コンテナ / タスク × 根拠) のうち、前後比較 {1} 件、単一時点の参考 {2} 件、比較・読込・処理ができなかったもの {3} 件。増加候補は {4} 件です。' -f $targetTotal, $pairTargets.Count, $singleTargets.Count, $badTargets.Count, $candTotal))
-        $gcTotal = $gcCounts['一致'] + $gcCounts['要確認'] + $gcCounts['不一致'] + $gcCounts['照合不可']
-        if ($gcTotal -gt 0) {
-            $heapSummary.Add(('GC 照合 (タスク単位): 一致 {0} 件 / 要確認 {1} 件 / 不一致 {2} 件 / 照合不可 {3} 件。' -f $gcCounts['一致'], $gcCounts['要確認'], $gcCounts['不一致'], $gcCounts['照合不可']))
+        if ($summary.Held -gt 0) {
+            $heapSummary.Add(@{ Text = ('判定保留: GC 照合が不一致のプログラム候補 {0} 件は順位から外しました。値は下の一覧に残し、採取時刻と対象 JVM を先に確認してください。' -f $summary.Held); Style = $S_ALERT_B })
         }
-        $suspects = @($suspectMap.Values | Where-Object { [Math]::Max($_.DeltaBytes, $_.RetainedDelta) -gt 0 } |
-            Sort-Object -Property @{ Expression = { [Math]::Max($_.DeltaBytes, $_.RetainedDelta) }; Descending = $true } | Select-Object -First 5)
-        if ($suspects.Count -gt 0) {
-            $heapSummary.Add('疑いが強いプログラム (一覧の増加候補・Static 保持元の増加分を、プログラム候補ごとに集計):')
-            foreach ($sp in $suspects) {
-                $line = ('・{0} ({1} / {2} / タスク {3}): 候補 {4} 件、浅いサイズ差分 {5} B、保持サイズ差分 {6} B。' -f $sp.Program, $sp.Service, $sp.Container, $sp.TaskId, $sp.Count, ('{0:N0}' -f $sp.DeltaBytes), ('{0:N0}' -f $sp.RetainedDelta))
-                if ($sp.TopClass) { $line += ('最も増えたクラスは {0} ({1} B)。' -f $sp.TopClass, ('{0:N0}' -f $sp.TopDelta)) }
-                $heapSummary.Add($line)
-            }
-            $heapSummary.Add('所感: 増加は上記のプログラムに集中しています。まず該当プログラムについて、下表の Static 保持元・参照経路の行と、増加候補クラスの使われ方を確認してください。')
+        if ($summary.Programs.Count -eq 0) {
+            $message = if ($summary.Pairs -eq 0) { '前後比較できる採取データがないため、候補を判定できません。' }
+                       elseif ($summary.Held -gt 0) { '順位を付けられる候補はありません。保留した対象は、採取条件を確認してください。' }
+                       else { '一覧から優先調査に挙げられるアプリの増加は見つかりませんでした。リークがないという意味ではありません。' }
+            $heapSummary.Add(@{ Text = $message; Style = $S_WRAP })
         }
-        else {
-            $heapSummary.Add('疑いが強いプログラム: 一覧から判断できる範囲では、増加が目立つプログラム候補はありませんでした。')
+        $heapSummary.Add(@{ Text = '所感・次の確認'; Style = $S_SECTION })
+        if ($rank -gt 0) {
+            $heapSummary.Add(@{ Text = 'Static 保持元の増加を優先しました。下の一覧で該当クラスと参照経路を確認し、同じ JVM・試験条件で増加が再現するかを見てください。'; Style = $S_WRAP })
         }
-        if ($gcCounts['不一致'] -gt 0) {
-            $heapSummary.Add('所感: GC 照合が不一致のタスクは、採取時刻と GC ログの記録期間が整合していません。前後比較の前提が崩れている可能性があるため、該当タスクの候補は割り引いて見てください。')
-        }
-        if ($gcCounts['要確認'] -gt 0) {
-            $heapSummary.Add('所感: GC 照合が要確認のタスクは、採取時刻の基準 (ファイル名の現地時刻 / HPROF ヘッダーの UTC) と、種類の違う採取ファイル同士の時刻の離れを確認してください。')
-        }
-        $heapSummary.Add('所感: 候補はリークの確定ではありません。同じ試験を繰り返して増加が再現するか、採取間隔を変えて増加の速さが一定かで判断してください。')
+        $heapSummary.Add(@{ Text = '候補はリークの確定ではありません。GC 照合が要確認・照合不可の場合は、採取元と時刻を確認してください。'; Style = $S_WRAP })
+        $heapSummary.Add(@{ Text = ('採取データと根拠の一覧（クラス増加候補 {0} 行）' -f $summary.CandidateRows); Style = $S_SECTION })
 
         $heapRows = New-Object 'System.Collections.Generic.List[object[]]'
         foreach ($hr in $script:HeapLeakRows) {
             # Normalize script/compiled analyzer results before crossing into the compiled Open XML writer.
-            $heapRow = [object[]]::new(17)
+            $heapRow = [object[]]::new(18)
             $heapFields = @('Service','Container','TaskId','Evidence','Status','Candidate','Program','SourceFile',
                 'BeforeCount','AfterCount','DeltaCount','BeforeBytes','AfterBytes','DeltaBytes','RetainedDeltaBytes','ClassFile','Detail')
             for ($hi = 0; $hi -lt $heapFields.Length; $hi++) {
                 $heapValue = $hr.($heapFields[$hi])
                 if ($hi -lt 8 -or $hi -ge 15) { $heapRow[$hi] = [string]$heapValue }
                 elseif ($null -ne $heapValue) { $heapRow[$hi] = [long]$heapValue }
+            }
+            $heapRow[17] = switch -Wildcard ([string]$hr.Status) {
+                'GC照合: 不一致' { $S_ALERT_B }
+                'GC照合: 要確認' { $S_FLAG_NORM }
+                '読込不可' { $S_ALERT_B }
+                '比較不可' { $S_ALERT_B }
+                '処理不可' { $S_ALERT_B }
+                '増加候補' { if ($hr.Program) { $S_LABEL } else { $S_WRAP } }
+                default { $S_WRAP }
             }
             $heapRows.Add($heapRow)
         }
@@ -16311,10 +16299,11 @@ function Write-LogWorkbook {
         $heapCols = @(for ($hi = 0; $hi -lt $heapHeaders.Length; $hi++) {
             @{ H = $heapHeaders[$hi]; W = $heapWidths[$hi]; S = $(if ($hi -ge 8 -and $hi -le 14) { $S_INT } else { $S_WRAP }); I = $hi }
         })
+        $heapCols[4].SI = 17
         Write-TableSheet -Zip $xlsx -Name 'メモリリーク調査' -Title 'メモリリーク調査 (試験前後のヒープ採取)' `
             -Note '採取ファイルがある対象だけを記載。ヒストグラムは実測、HPROF のサイズは推定です。空欄は未計測または比較不可。' `
             -Note2 '採取ファイルの前後比較はログの期間指定とは独立です。同じ JVM・試験・採取条件であることを確認してください。候補はリーク確定ではありません。' `
-            -NoteIsAlert $false -Columns $heapCols -Rows $heapRows -SummaryLines $heapSummary.ToArray()
+            -NoteIsAlert $false -Columns $heapCols -Rows $heapRows -SummaryRows $heapSummary.ToArray()
     }
 
     $graphNames = New-Object System.Collections.Generic.List[object]

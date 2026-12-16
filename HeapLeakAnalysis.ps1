@@ -373,3 +373,81 @@ function Join-LogHeapGcWindows {
     }
     if ($null -ne $last) { $last }
 }
+
+# Presentation only: keep acquisition, pair selection and GC clock verdicts unchanged.
+function Get-LogHeapReportSummary {
+    param([object[]]$Rows)
+    $gc = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
+    $targets = [Collections.Generic.Dictionary[string,int]]::new([StringComparer]::Ordinal)
+    foreach ($row in $Rows) {
+        $key = Get-LogHeapGcKey $row.Service $row.Container $row.TaskId
+        if ($row.Evidence -eq '照合') {
+            $gc[$key] = ([string]$row.Status) -replace '^GC照合: ', ''
+            continue
+        }
+        $state = switch ($row.Status) {
+            '前後比較（取得元未照合）' { 3 }
+            '単一時点の参考' { 2 }
+            { $_ -in @('比較不可','読込不可','処理不可') } { 1 }
+        }
+        if ($null -eq $state) { continue }
+        $kindKey = $key + "`t" + $row.Evidence
+        if (-not $targets.ContainsKey($kindKey) -or $targets[$kindKey] -lt $state) { $targets[$kindKey] = $state }
+    }
+    $pairs = 0; $single = 0; $unavailable = 0
+    foreach ($state in $targets.Values) {
+        switch ($state) { 3 { $pairs++ } 2 { $single++ } 1 { $unavailable++ } }
+    }
+    $gcCounts = @{ '一致' = 0; '要確認' = 0; '不一致' = 0; '照合不可' = 0 }
+    foreach ($status in $gc.Values) {
+        if ($gcCounts.ContainsKey($status)) { $gcCounts[$status]++ }
+    }
+
+    $programs = [Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
+    $held = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    $candidateRows = 0
+    foreach ($row in $Rows) {
+        if ($row.Status -eq '増加候補') { $candidateRows++ }
+        if (-not $row.Program) { continue }
+        $key = Get-LogHeapGcKey $row.Service $row.Container $row.TaskId
+        $pairKey = $key + "`t" + $row.Evidence
+        if (-not $targets.ContainsKey($pairKey) -or $targets[$pairKey] -ne 3) { continue }
+        $gcStatus = if ($gc.ContainsKey($key)) { $gc[$key] } else { '照合不可' }
+        $isStatic = $row.Status -like 'Static 保持元*' -and $row.Evidence -eq 'HPROF'
+        $metric = ''; $value = 0L; $strength = 0
+        if ($isStatic -and [long]$row.RetainedDeltaBytes -gt 0) {
+            $metric = '保持サイズ（推定）'; $value = [long]$row.RetainedDeltaBytes; $strength = 4
+        } elseif ($row.Status -eq '増加候補') {
+            if ($row.Evidence -eq 'HPROF' -and [long]$row.RetainedDeltaBytes -gt 0) {
+                $metric = '保持サイズ（推定）'; $value = [long]$row.RetainedDeltaBytes; $strength = 3
+            } elseif ([long]$row.DeltaBytes -gt 0) {
+                $metric = if ($row.Evidence -eq 'HPROF') { '浅いサイズ（推定）' } else { '浅いサイズ（実測）' }
+                $value = [long]$row.DeltaBytes; $strength = 2
+            } elseif ([long]$row.DeltaCount -gt 0) {
+                $metric = '個数'; $value = [long]$row.DeltaCount; $strength = 1
+            }
+        }
+        if ($strength -eq 0) { continue }
+        $programKey = $key + "`t" + $row.Program
+        if ($gcStatus -eq '不一致') { [void]$held.Add($programKey); continue }
+        $group = $null
+        if (-not $programs.TryGetValue($programKey, [ref]$group)) {
+            $group = [pscustomobject]@{ Row = $row; Strength = 0; Value = 0L; Metric = ''; Gc = $gcStatus
+                Sources = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal) }
+            $programs.Add($programKey, $group)
+        }
+        [void]$group.Sources.Add([string]$row.Evidence)
+        if ($strength -gt $group.Strength -or ($strength -eq $group.Strength -and (
+            $value -gt $group.Value -or ($value -eq $group.Value -and
+                [StringComparer]::Ordinal.Compare(($row.Evidence + $row.Candidate), ($group.Row.Evidence + $group.Row.Candidate)) -lt 0)))) {
+            $group.Row = $row; $group.Strength = $strength; $group.Value = $value; $group.Metric = $metric
+        }
+    }
+
+    $ranked = @($programs.Values | Sort-Object -Property @{ Expression = { $_.Strength }; Descending = $true },
+        @{ Expression = { $_.Gc -eq '一致' }; Descending = $true }, @{ Expression = { $_.Value }; Descending = $true },
+        @{ Expression = { $_.Row.Program } }, @{ Expression = { $_.Row.Service } }, @{ Expression = { $_.Row.Container } }, @{ Expression = { $_.Row.TaskId } })
+    [pscustomobject]@{ TargetCount = $targets.Count; Pairs = $pairs; Single = $single; Unavailable = $unavailable
+        CandidateRows = $candidateRows; Gc = $gcCounts; Held = $held.Count; ProgramCount = $ranked.Count
+        Programs = @($ranked | Select-Object -First 5) }
+}

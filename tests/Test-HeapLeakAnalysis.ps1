@@ -43,6 +43,34 @@ try {
     if (@($rows | Where-Object { $_.TaskId -eq 'broken' -and $_.Status -eq '読込不可' }).Count -ne 1) { throw 'Missing integrity warning' }
     $owner = @($rows | Where-Object { $_.Evidence -eq 'HPROF' -and $_.Candidate -match 'fixture.RootHolder.payloadA' })
     if ($owner.Count -lt 1 -or $owner[0].RetainedDeltaBytes -ne 31744) { throw ('Unexpected HPROF baseline or owner: ' + ($rows | ConvertTo-Json -Compress)) }
+    # The overview groups the same program only inside the same ECS target, and never sums overlapping signals.
+    $scope = [pscustomobject]@{ Service='intra-api'; Container='back'; TaskId='summary' }
+    $wrong = [pscustomobject]@{ Service='intra-api'; Container='front'; TaskId='summary' }
+    $noPair = [pscustomobject]@{ Service='intra-api'; Container='back'; TaskId='partial' }
+    $review = Get-LogHeapReportSummary -Rows @(
+        (New-LogHeapDiagnosticRow $scope 'HPROF' '前後比較（取得元未照合）')
+        (New-LogHeapDiagnosticRow $scope 'ヒストグラム' '前後比較（取得元未照合）')
+        (New-LogHeapDiagnosticRow $scope '照合' 'GC照合: 一致')
+        (New-LogHeapDiagnosticRow $scope 'HPROF' 'Static 保持元（参考）' @{ Program='app.Cache'; Candidate='app.Cache.store'; RetainedDeltaBytes=300 })
+        (New-LogHeapDiagnosticRow $scope 'HPROF' 'Static 保持元（参考）' @{ Program='app.Cache'; Candidate='app.Cache.alias'; RetainedDeltaBytes=200 })
+        (New-LogHeapDiagnosticRow $scope 'HPROF' '増加候補' @{ Program='app.Cache'; Candidate='app.Cache'; DeltaBytes=700 })
+        (New-LogHeapDiagnosticRow $scope 'ヒストグラム' '増加候補' @{ Program='app.Cache'; Candidate='app.Cache'; DeltaBytes=800 })
+        (New-LogHeapDiagnosticRow $scope 'HPROF' '増加候補' @{ Program='app.Retainer'; Candidate='app.Retainer'; DeltaBytes=0; DeltaCount=0; RetainedDeltaBytes=250 })
+        (New-LogHeapDiagnosticRow $scope 'ヒストグラム' '増加候補' @{ Program='app.CountOnly'; Candidate='app.CountOnly'; DeltaCount=5 })
+        (New-LogHeapDiagnosticRow $wrong 'HPROF' '前後比較（取得元未照合）')
+        (New-LogHeapDiagnosticRow $wrong '照合' 'GC照合: 不一致')
+        (New-LogHeapDiagnosticRow $wrong 'HPROF' 'Static 保持元（参考）' @{ Program='app.Cache'; Candidate='app.Cache.store'; RetainedDeltaBytes=300000 })
+        (New-LogHeapDiagnosticRow $noPair 'HPROF' '読込不可')
+        (New-LogHeapDiagnosticRow $noPair 'HPROF' '単一時点の参考')
+        (New-LogHeapDiagnosticRow $noPair 'HPROF' 'Static 保持元（参考）' @{ Program='app.Partial'; Candidate='app.Partial.cached'; RetainedDeltaBytes=300000 })
+    )
+    if ($review.TargetCount -ne 4 -or $review.Pairs -ne 3 -or $review.Single -ne 1 -or $review.Unavailable -ne 0) { throw 'Overview double-counted a partially readable pair' }
+    if ($review.Gc['一致'] -ne 1 -or $review.Gc['不一致'] -ne 1 -or $review.Held -ne 1 -or $review.ProgramCount -ne 3) { throw 'Wrong GC gating or target keys' }
+    if ($review.Programs[0].Row.Candidate -ne 'app.Cache.store' -or $review.Programs[0].Value -ne 300 -or $review.Programs[0].Sources.Count -ne 2) { throw 'Overview must not sum representation or alias deltas' }
+    if ($review.Programs[1].Row.Program -ne 'app.Retainer' -or $review.Programs[1].Value -ne 250) { throw 'A class retaining more with unchanged count and shallow size must be visible' }
+    if ($review.Programs[2].Metric -ne '個数' -or $review.Programs[2].Value -ne 5) { throw 'Count-only growth lost' }
+    $emptySummary = Get-LogHeapReportSummary -Rows @((New-LogHeapDiagnosticRow $noPair 'HPROF' '読込不可'))
+    if ($emptySummary.Programs.Count -ne 0 -or $emptySummary.Unavailable -ne 1) { throw 'Missing no-comparison overview state' }
     'HeapLeakAnalysis engine tests OK'
 
     # A complete HPROF followed by another heap segment is not one snapshot.
@@ -152,7 +180,7 @@ try {
         try {
             $parts = @{}
             foreach ($entry in $bookZip.Entries) {
-                if ($entry.FullName -notmatch '^xl/(?:workbook.xml|worksheets/sheet[0-9]+.xml)$') { continue }
+                if ($entry.FullName -notmatch '^xl/(?:workbook\.xml|styles\.xml|worksheets/sheet[0-9]+\.xml)$') { continue }
                 $reader = [IO.StreamReader]::new($entry.Open())
                 try { $parts[$entry.FullName] = $reader.ReadToEnd() } finally { $reader.Dispose() }
             }
@@ -168,6 +196,20 @@ try {
     $table = [xml]$parts['xl/worksheets/sheet1.xml']
     $data = @($table.worksheet.sheetData.row | Where-Object { [int]$_.GetAttribute('r') -ge 5 })
     if ($parts['xl/worksheets/sheet1.xml'] -notlike '*調査結果の概要と所感*') { throw 'Heap sheet is missing the summary section at the top.' }
+    $filter = $table.worksheet.autoFilter.GetAttribute('ref')
+    $headerIndex = [int]($filter -replace '^A([0-9]+):.*$','$1')
+    $top = @($table.worksheet.sheetData.row | Where-Object { [int]$_.GetAttribute('r') -lt $headerIndex })
+    $text = ($top | ForEach-Object { $_.InnerText }) -join "`n"
+    foreach ($phrase in @('メモリリークの優先調査候補','fixture.RootHolder','com.example.Cache','所感・次の確認','リークの確定ではありません')) {
+        if (-not $text.Contains($phrase)) { throw "Missing overview text: $phrase" }
+    }
+    if (@($table.worksheet.mergeCells.mergeCell | Where-Object { $_.GetAttribute('ref') -eq 'A2:E2' }).Count -ne 1) { throw 'Overview does not merge its left-side text area' }
+    $pane = $table.worksheet.sheetViews.sheetView.pane
+    if ($pane.GetAttribute('ySplit') -ne '1') { throw 'Overview should scroll, only the title is frozen' }
+    $stylesDoc = [xml]$parts['xl/styles.xml']
+    $overviewCell = $top[2].c
+    $overviewStyle = $stylesDoc.styleSheet.cellXfs.xf[[int]$overviewCell.GetAttribute('s')]
+    if ($overviewStyle.GetAttribute('fontId') -ne '0' -or $overviewStyle.alignment.GetAttribute('wrapText') -ne '1') { throw 'Overview body should use readable normal text with wrapping' }
     $delta = $null; $retained = $null
     foreach ($rr in $data) {
         $cells = @{}
