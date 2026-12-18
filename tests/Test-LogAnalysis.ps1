@@ -2213,8 +2213,11 @@ continuation NEEDLE
     $i1Cal = Join-Path $i1Dir 'cal.json'
     $psExe = (Get-Process -Id $PID).Path
     $laPath = Join-Path $toolRoot 'LogArchive.ps1'
-    $j1 = Start-Process -FilePath $psExe -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', ". '$laPath'; for (`$i=0; `$i -lt 5; `$i++) { Save-ListCalibration '$i1Cal' ('kA|' + `$i) 0.1 0.02 1000 }") -PassThru -WindowStyle Hidden
-    $j2 = Start-Process -FilePath $psExe -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', ". '$laPath'; for (`$i=0; `$i -lt 5; `$i++) { Save-ListCalibration '$i1Cal' ('kB|' + `$i) 0.2 0.03 2000 }") -PassThru -WindowStyle Hidden
+    # -WindowStyle は Windows でだけ使える (Linux / macOS の PowerShell 7 では指定するとエラーになる)
+    $i1Sp = @{}
+    if ($PSVersionTable.PSVersion.Major -le 5 -or $IsWindows) { $i1Sp.WindowStyle = 'Hidden' }
+    $j1 = Start-Process -FilePath $psExe -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', ". '$laPath'; for (`$i=0; `$i -lt 5; `$i++) { Save-ListCalibration '$i1Cal' ('kA|' + `$i) 0.1 0.02 1000 }") -PassThru @i1Sp
+    $j2 = Start-Process -FilePath $psExe -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', ". '$laPath'; for (`$i=0; `$i -lt 5; `$i++) { Save-ListCalibration '$i1Cal' ('kB|' + `$i) 0.2 0.03 2000 }") -PassThru @i1Sp
     $j1.WaitForExit(); $j2.WaitForExit()
     Assert-Equal 0 $j1.ExitCode 'I1: 子プロセス 1 正常終了'
     Assert-Equal 0 $j2.ExitCode 'I1: 子プロセス 2 正常終了'
@@ -2319,7 +2322,7 @@ continuation NEEDLE
     Assert-Equal $false $r1Http.Contains('すべて 2xx / 3xx で応答しています') "R1: 1xx/不明混在時に全成功と断定しない ($r1Http)"
     Assert-Equal $true ($r1Http.Contains('1xx 1 件') -and $r1Http.Contains('ステータス不明 1 件')) "R1: 1xx とステータス不明の内訳 ($r1Http)"
     Assert-Equal $false $r1Http.Contains('ELB がタスクを異常と判定した可能性') "R8: curl /healthcheck のみの 503 で ELB 異常判定と書かない ($r1Http)"
-    Assert-Equal $true $r1Http.Contains('ELB-HealthChecker による応答ではありません') "R8: 非 ELB の明示 ($r1Http)"
+    Assert-Equal $true $r1Http.Contains('送信元は ELB-HealthChecker ではありません') "R8: 非 ELB の明示 ($r1Http)"
     Assert-Equal $true $r1Sum.InnerText.Contains('その他・不明 (1xx・ステータス不明) が 2 件') 'R1: サマリー MW 表にその他・不明の脚注'
     Invoke-BothModes $r1Zip 'R1/R8 C#/PS 一致' @{ Section = @('core', 'mwaccess') }
 

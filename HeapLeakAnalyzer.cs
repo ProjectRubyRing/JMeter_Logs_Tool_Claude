@@ -2271,8 +2271,8 @@ public sealed class HeapGcClockEvidence {
         return double.NaN;
     }
 
-    private static bool ReadTime(string line, out long ticks, out bool utc, out int? localOffset, out long? boot) {
-        ticks = 0; utc = false; localOffset = null; boot = null;
+    private static bool ReadTime(string line, out long ticks, out bool utc, out int? localOffset, out long? boot, out bool summary) {
+        ticks = 0; utc = false; localOffset = null; boot = null; summary = false;
         Match h = Unified.Match(line);
         if (!h.Success) return false;
         long wall = 0, isoUtc = 0, epochUtc = 0;
@@ -2280,7 +2280,7 @@ public sealed class HeapGcClockEvidence {
         bool gc = false;
         foreach (Match d in Token.Matches(h.Groups["d"].Value)) {
             string text = d.Groups[1].Value.Trim();
-            if (text == "gc" || text.StartsWith("gc,", StringComparison.Ordinal)) { gc = true; continue; }
+            if (text == "gc" || text.StartsWith("gc,", StringComparison.Ordinal)) { gc = true; summary = text == "gc"; continue; }
             Match t = Iso.Match(text);
             if (t.Success) {
                 DateTime ts;
@@ -2342,7 +2342,8 @@ public sealed class HeapGcClockEvidence {
         bool utc;
         int? offset;
         long? boot;
-        if (!ReadTime(line, out ticks, out utc, out offset, out boot)) return;
+        bool summary;
+        if (!ReadTime(line, out ticks, out utc, out offset, out boot, out summary)) return;
         HeapGcClockWindow w = Windows.Count == 0 ? null : Windows[Windows.Count - 1];
         // Do not join observations across JVM restarts, changed clocks or a backwards wall clock.
         if (w == null || w.Utc != utc || w.LocalOffset != offset || ticks < w.Last ||
@@ -2359,7 +2360,9 @@ public sealed class HeapGcClockEvidence {
                 line.IndexOf("to-space exhausted", StringComparison.OrdinalIgnoreCase) >= 0) {
             w.EvacFailCount++;
         }
-        Match hm = HeapTransition.Match(line);
+        // Only the [gc] summary line carries the whole-heap transition; [gc,metaspace] / [gc,heap]
+        // (JDK 11: "Metaspace: 6K->6K(1056768K)", "PSYoungGen: ...") would double count and skew the trend.
+        Match hm = summary ? HeapTransition.Match(line) : Match.Empty;
         if (hm.Success) {
             w.GcCount++;
             if (line.IndexOf("Pause Full", StringComparison.OrdinalIgnoreCase) >= 0) {
@@ -2382,7 +2385,7 @@ public sealed class HeapGcClockEvidence {
     public static HeapGcClockEvidence Read(Stream stream, long charLimit) {
         var res = new HeapGcClockEvidence();
         // Bound decompressed input and retained line prefix even on malformed/compressed files.
-        using (var reader = new StreamReader(stream, new UTF8Encoding(false, true), true, 16384, true)) {
+        using (var reader = new StreamReader(stream, new UTF8Encoding(false, false), true, 16384, true)) {
             var buffer = new char[16384];
             var line = new StringBuilder(512);
             while (!res.Incomplete) {
