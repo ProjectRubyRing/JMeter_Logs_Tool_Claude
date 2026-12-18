@@ -266,7 +266,15 @@ function Invoke-LogHeapLeakAnalysis {
                 if ($null -ne $graph) {
                     $baseline = [Collections.Generic.Dictionary[string,long]]::new([StringComparer]::Ordinal)
                     if ($graphPair) { foreach ($ret in $a.StaticRetainers) { $baseline[$ret.Key] = $ret.RetainedBytes } }
-                    foreach ($ret in @($graph.StaticRetainers | Where-Object { $_.RetainedBytes -ge 16384 } | Select-Object -First 20)) {
+                    $staticRows = @($graph.StaticRetainers | Where-Object { $_.RetainedBytes -ge 16384 } | Select-Object -First 20)
+                    if ($graphPair) {
+                        # 前後比較では、絶対量の上位 20 件に入らない「増えている Static 保持元」を先に拾う
+                        $grown = @($graph.StaticRetainers | Where-Object { $baseline.ContainsKey($_.Key) -and $_.RetainedBytes - $baseline[$_.Key] -gt 0 } |
+                            Sort-Object @{ Expression = { $_.RetainedBytes - $baseline[$_.Key] }; Descending = $true } | Select-Object -First 20)
+                        $seenStatic = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+                        $staticRows = @(@($grown) + @($staticRows) | Where-Object { $seenStatic.Add([string]$_.Key) } | Select-Object -First 20)
+                    }
+                    foreach ($ret in $staticRows) {
                         $delta = if ($graphPair -and $baseline.ContainsKey($ret.Key)) { $ret.RetainedBytes - $baseline[$ret.Key] }
                         $classHint = ''
                         $dot = $ret.Key.LastIndexOf('.')
@@ -538,7 +546,7 @@ function Join-LogHeapGcWindows {
 
         if ($null -ne $last -and $last.Utc -eq $w.Utc -and $last.LocalOffset -eq $w.LocalOffset -and
             $null -ne $last.Boot -and $null -ne $w.Boot -and
-            [Math]::Abs($w.Boot - $last.Boot) -le [TimeSpan]::FromSeconds(3).Ticks -and $w.First -le $last.Last) {
+            [Math]::Abs($w.Boot - $last.Boot) -le [TimeSpan]::FromSeconds(3).Ticks) {
             $last.Last = [Math]::Max($last.Last,$w.Last)
             $last.GcCount += $gcCnt
             $last.FullGcCount += $fullCnt
@@ -1056,14 +1064,15 @@ function Build-LogHeapReportModel {
     $actionBullets = [Collections.Generic.List[string]]::new()
     if ($staticHitCount -gt 0) {
         $sTop = @($sortedActive | Where-Object { $_.Strength -eq 4 } | Select-Object -First 1)[0]
-        $actionBullets.Add(('1. 【最優先】Static 保持元（{0}）の保持サイズが増加しています。セクション 2 の `.class` / `.java` 候補とセクション 4 の参照経路（Path to Root）から、static コレクション・キャッシュの上限や解放漏れをソースコードで確認してください。' -f $sTop.Row.Candidate))
+        $actionBullets.Add(('【最優先】Static 保持元（{0}）の保持サイズが増加しています。セクション 2 の `.class` / `.java` 候補とセクション 4 の参照経路（Path to Root）から、static コレクション・キャッシュの上限や解放漏れをソースコードで確認してください。' -f $sTop.Row.Candidate))
     } elseif ($activeCount -gt 0) {
-        $actionBullets.Add('1. セクション 2 の優先調査プログラム・クラスファイル一覧の上位から順に、キャッシュ・セッション・ThreadLocal・コレクション等の保持ロジックを確認してください。')
+        $actionBullets.Add('セクション 2 の優先調査プログラム・クラスファイル一覧の上位から順に、キャッシュ・セッション・ThreadLocal・コレクション等の保持ロジックを確認してください。')
     }
     if ($summary.Held -gt 0 -or $summary.Gc['不一致'] -gt 0 -or $summary.Gc['要確認'] -gt 0) {
-        $actionBullets.Add('2. gc.log 照合で「不一致」または「要確認」のタスクがあります。セクション 3 で採取ファイルの時刻と gc.log の観測期間（現地時刻）を見比べ、別試験・JVM再起動を跨いだ採取でないか確認してください。')
+        $actionBullets.Add('gc.log 照合で「不一致」または「要確認」のタスクがあります。セクション 3 で採取ファイルの時刻と gc.log の観測期間（現地時刻）を見比べ、別試験・JVM再起動を跨いだ採取でないか確認してください。')
     }
-    $actionBullets.Add(('{0}. 増加候補は一時的なウォームアップやキャッシュ充填でも発生します。同一タスク・同一条件で試験時間を延ばした際に単調増加し続けるか（および GC分析の増加傾向と一致するか）を確認してください。' -f ($actionBullets.Count + 1)))
+    $actionBullets.Add('増加候補は一時的なウォームアップやキャッシュ充填でも発生します。同一タスク・同一条件で試験時間を延ばした際に単調増加し続けるか（および GC分析の増加傾向と一致するか）を確認してください。')
+    $actionText = @(for ($i = 0; $i -lt $actionBullets.Count; $i++) { '{0}. {1}' -f ($i + 1), $actionBullets[$i] }) -join "`n"
 
     $premiseText = '・本シートの前後比較はログの集計期間指定とは独立して、perf フォルダ内の採取ファイル（jcmd GC.class_histogram / GC.heap_dump）を同一タスク単位で突き合わせています。' + "`n" +
         '・ヒストグラムのサイズは JVM 実測値、HPROF の浅いサイズ・保持サイズ（Retained）は 64bit HotSpot（圧縮参照・8B境界）仮定の推定値です。増加候補はリークの確定ではありません。'
@@ -1072,7 +1081,7 @@ function Build-LogHeapReportModel {
         @('総合判定・概況', $overallText, $overallAlert),
         @('採取・比較の状況', $captureStatusText, ($summary.Unavailable -gt 0)),
         @('gc.log 突き合わせ概況', $gcOverviewText, ($summary.Gc['不一致'] -gt 0)),
-        @('所感・推奨される次の確認', ($actionBullets.ToArray() -join "`n"), $false),
+        @('所感・推奨される次の確認', $actionText, $false),
         @('評価の前提・制約', $premiseText, $false)
     )
 

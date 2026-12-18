@@ -166,7 +166,7 @@ foreach ($sec in $OutputSections) { $SectionById[$sec.Id] = $sec }
 $archiveRegexOptions = [System.Text.RegularExpressions.RegexOptions]'IgnoreCase, CultureInvariant, Compiled'
 $ReZipPath = [regex]::new('(?:^|/)(?<c>front|back)/logs/(?<s>[^/]+)/(?<rest>.+)$', $archiveRegexOptions)
 $ReExcludePath = [regex]::new('(?:^|/)mid/(?:[^/]+/)*?perf/', $archiveRegexOptions)
-$ReSkipExt = [regex]::new('\.(?:zip|jar|war|ear|class|hprof|png|jpe?g|gif|pdf|bin|exe|dll|so|7z|tar|tgz|bz2|xz|jfr)$', $archiveRegexOptions)
+$ReSkipExt = [regex]::new('\.(?:zip|jar|war|ear|class|hprof(?:\.gz)?|png|jpe?g|gif|pdf|bin|exe|dll|so|7z|tar|tgz|bz2|xz|jfr)$', $archiveRegexOptions)
 
 function Get-LogArchiveEntry {
     param([System.IO.Compression.ZipArchiveEntry]$Entry)
