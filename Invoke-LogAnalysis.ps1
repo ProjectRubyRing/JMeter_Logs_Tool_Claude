@@ -9,7 +9,7 @@
       アプリケーションログ : <front|back>/logs/<ECSサービス>/<ログファイル>
       ミドルウェアログ     : <front|back>/logs/<ECSサービス>/mid/<ECSタスクID|current>/<ログファイル>
 
-    mid フォルダー配下にある perf フォルダー内のファイルは調査対象から除外します (解析・検索とも行いません)。
+    mid フォルダー配下にある perf フォルダー内のファイルは調査対象から除外します。メモリリーク調査を指定した場合のみ、該当する採取ファイルを別途解析します。
 
     出力する Excel ブック(Meiryo UI・モノトーン基調)の構成:
       サマリー / グラフ / AP_エラー分析 / AP_エラー一覧 / AP_警告分析 / AP_警告一覧 /
@@ -81,7 +81,7 @@
     GC ログなどで確認できた値を優先し、設定のないサービスに他サービスの割り当ては適用しません。
 
 .PARAMETER Section
-    出力する Excel ブックの内容 (シート群のカテゴリ)。all / core / gc / task / mwaccess / sql / trace / access (複数指定可)。
+    出力する Excel ブックの内容 (シート群のカテゴリ)。all / core / gc / task / mwaccess / sql / trace / access / heapleak (複数指定可)。
       core     : 基本レポート (サマリー / グラフ / AP・MW エラー・警告の分析と一覧 / グラフデータ / 対象ファイル)
       gc       : GC 分析 (GC分析 / GC所見 / GCグラフ / GC時系列 / GC一覧 / GC原因別 / GC解説)
       task     : タスク負荷分散 (タスク負荷分散 / タスク負荷グラフ / タスク負荷時間帯 / ECS突合せ / タスク負荷データ)
@@ -89,7 +89,9 @@
       sql      : SQL クエリ (SQL一覧 / SQL集計)
       trace    : tracelog 抽出・XML (tracelog抽出 / tracelog_XML一覧)
       access   : accesslog 一覧 (accesslog一覧 / accesslog概要。HTTP 応答状況は accesslog概要に出力し、core 選択時はサマリーにも出力)
-    省略時は gc 以外の全カテゴリを出力し (-GcLog 指定時は gc も出力)、all 指定時は全 7 カテゴリを出力します。
+      heapleak : メモリリーク調査 (試験前後のヒープ採取ファイルの比較)
+    省略時は gc と heapleak を除く 6 カテゴリを出力します。all は gc を含む通常の 7 カテゴリです。
+    メモリリーク調査は heapleak または -MemoryLeakAnalysis を明示した場合だけ実行します。
     未選択のカテゴリは解析処理も省略します。
 
 .PARAMETER SearchText
@@ -123,7 +125,7 @@
     (互換のため受け付けますが、使用しません。) グラフ・グラフデータ・タスク負荷グラフ・タスク負荷データの時間軸は、
     対象期間の開始時刻 (既定はログの終了日 (最終時刻の日付) の 0:00。-AnalysisStart / 画面で変更可) から、
     ログの最終時刻を含む区間までに固定です。
-    すべての分析・一覧シートとサマリーの件数も、同じ対象期間 (開始時刻 ～ 終了時刻) の記録だけを集計します。
+    通常ログの分析・一覧シートとサマリーの件数も、同じ対象期間 (開始時刻 ～ 終了時刻) の記録だけを集計します。
     終了時刻 = 読み込んだ出力対象のログ (検索のみのファイルは除く) のタイムスタンプの最大値。期間外として除いた件数は
     サマリーの解析条件「対象期間外 (集計から除外)」と、対象ファイルシートの「対象期間外 (除外件数)」に出力します。
 
@@ -131,7 +133,7 @@
     対象期間の開始時刻 (例: '2026-12-03 09:00')。省略時は、ログの終了日 (終了時刻の日付) の 0:00 です。
     終了時刻 (読み込んだ出力対象のログのタイムスタンプの最大値) は変更できません。開始時刻は分単位に切り捨てます。
     終了日より前の日付も指定できます (複数日にわたる期間になり、グラフの時間軸は MM/dd HH:mm 形式になります)。
-    終了時刻以降の時刻を指定した場合はエラーにします。すべての分析・一覧シート・サマリーの件数と、各種グラフの時間軸が、
+    終了時刻以降の時刻を指定した場合はエラーにします。通常ログの分析・一覧シート・サマリーの件数と、各種グラフの時間軸が、
     この開始時刻に従います。グラフの集計単位の区切りは 0:00 を起点とし、最初の区間は開始時刻を含む区間
     (開始時刻より前の記録は期間外のため集計しません) から始めます。サマリーの解析条件に、指定した開始時刻と既定値を出力します。
     画面 (Invoke-LogAnalysisGui.ps1) から実行した場合は、ログを読み込んだあとに表示するダイアログで指定できます。
@@ -2631,12 +2633,17 @@ function Get-TimeSortedRows {
     }
     $items = $List.ToArray()
     $keys = [long[]]::new($n)
-    $order = [int[]]::new($n)
+    # 同時刻に別の並び順を要求された場合だけ、同値でも並べ替えが必要になる。
+    $ordered = $true
     for ($i = 0; $i -lt $n; $i++) {
         $t = $items[$i][0]
         if ($null -eq $t) { $keys[$i] = [long]::MaxValue } else { $keys[$i] = $t.Ticks }
-        $order[$i] = $i
+        if ($ordered -and $i -gt 0 -and ($keys[$i] -lt $keys[$i-1] -or
+            ($TieIndex -ge 0 -and $keys[$i] -eq $keys[$i-1]))) { $ordered = $false }
     }
+    if ($ordered) { return , $items }
+    $order = [int[]]::new($n)
+    for ($i = 0; $i -lt $n; $i++) { $order[$i] = $i }
     [Array]::Sort($keys, $order)
     $i = 0
     while ($i -lt $n) {
@@ -2779,8 +2786,12 @@ function Read-CheckpointSpan {
     if (-not [IO.File]::Exists($p)) { return $null }
     try {
         $parts = [IO.File]::ReadAllText($p, $script:Utf8NoBom).Trim().Split(' ')
-        if ($parts.Length -lt 3) { return $null }
-        return @([long]$parts[0], [long]$parts[1], [long]$parts[2])
+        if ($parts.Length -ne 3) { return $null }
+        $first = [long]$parts[0]; $last = [long]$parts[1]; $length = [long]$parts[2]
+        # 時刻がない場合は両方とも 0。壊れた期間で対象日を決めず、このファイルだけを解析し直す。
+        if ($first -lt 0 -or $first -gt $last -or $last -gt [datetime]::MaxValue.Ticks -or
+            ($first -eq 0 -and $last -ne 0) -or $length -le 0) { return $null }
+        return @($first, $last, $length)
     }
     catch { return $null }
 }
@@ -11084,7 +11095,7 @@ function Write-TaskDataSheet {
     $sheet = Open-XlsxSheet -Zip $Xlsx -Name $script:TaskSheetData -ColWidths $widths
     $sheet.Def.TitleRow = 0
     Write-XlsxRow $sheet 1 @('タスク負荷データ (タスク負荷グラフの元データ)') @($script:S_TITLE) 27
-    Write-XlsxRow $sheet 2 @(('{0} ／ 時系列は {1}ごとに集計 ({2} から、ログの最終時刻を含む区間まで。グラフシートと同じ時間帯。すべてのシートが同じ対象期間)' -f $script:scopeNote, $script:taskUnitText, $script:WinStartPhrase)) @($script:S_NOTE)
+    Write-XlsxRow $sheet 2 @(('{0} ／ 時系列は {1}ごとに集計 ({2} から、ログの最終時刻を含む区間まで。グラフシートと同じ時間帯。通常ログは同じ対象期間で集計)' -f $script:scopeNote, $script:taskUnitText, $script:WinStartPhrase)) @($script:S_NOTE)
     Write-XlsxRow $sheet 3 @(('※「{0}」シートのグラフがこの表を行・列の位置で参照しています。行・列の挿入・削除・並べ替えはしないでください (絞り込みは可能)。' -f $script:TaskSheetChart)) @($script:S_NOTE)
     Write-TaskSection $sheet 4 '■ 全サービスの比較 (ピーク 1 分・タスクごとの割合)' 7
     $hdr = $script:S_HEADER
@@ -14105,7 +14116,7 @@ namespace LogAnalysisFast
             for (int i = 0; i < n; i++) { items[i] = Ps.Unwrap(list[i]); }
             if (n < 2) { return items; }
             long[] keys = new long[n];
-            int[] order = new int[n];
+            bool ordered = true;
             for (int i = 0; i < n; i++)
             {
                 object[] row = items[i] as object[];
@@ -14114,8 +14125,11 @@ namespace LogAnalysisFast
                 if (t == null) { keys[i] = long.MaxValue; }
                 else if (t is DateTime) { keys[i] = ((DateTime)t).Ticks; }
                 else { return null; }
-                order[i] = i;
+                if (i > 0 && (keys[i] < keys[i-1] || (tieIndex >= 0 && keys[i] == keys[i-1]))) { ordered = false; }
             }
+            if (ordered) { return items; }
+            int[] order = new int[n];
+            for (int i = 0; i < n; i++) { order[i] = i; }
             Array.Sort(keys, order);
             int a = 0;
             while (a < n)
@@ -14691,10 +14705,16 @@ try {
     if (-not $allServices) { $sigServices = (@($selServices | Sort-Object -Unique) -join ',') }
     $sigTraceXml = $(if ($script:optTrace) { $TraceXmlMode } else { '-' })
     $sigAccessXml = $(if ($script:optAccess) { $AccessXmlMode } else { '-' })
+    $sigSearch = 'search='
+    if ($hasSearch) {
+        # 語の中の改行・区切り文字と、複数の語の境界を区別する。
+        $signatureWords = foreach ($word in $searchWords) { [string]$word.Length + ':' + $word }
+        $sigSearch = 'searchWords=' + ($signatureWords -join '')
+    }
     $signature = [string]::Join("`n", @(
             $CkptMagic, $zipFull.ToLowerInvariant(), [string]$zipInfo.Length, [string]$zipInfo.LastWriteTimeUtc.Ticks,
             $encoding.WebName, ('container=' + $sigContainers), ('service=' + $sigServices),
-            ('search=' + [string]::Join([string][char]1, $searchWords)),
+            $sigSearch,
             ('caseSensitive=' + [bool]$SearchCaseSensitive), ('searchAll=' + $searchAll),
             ('traceXmlMode=' + $sigTraceXml), ('accessXmlMode=' + $sigAccessXml), ('sections=' + $sigSections),
             ('zipSha256=' + $zipSha256)
@@ -14722,7 +14742,7 @@ try {
     if ($checkpoints.Count -gt 0 -and $null -eq $prevSig) {
         throw "識別情報のないチェックポイントと名前が重複します。別の -WorkPath を指定してください: $workDir"
     }
-    $resumable = -not $Restart -and $prevSig -ceq $signature
+    $resumable = -not $Restart -and [string]::Equals($prevSig, $signature, [StringComparison]::Ordinal)
     if (-not $resumable -and $checkpoints.Count -gt 0) { Write-Host '      解析条件の変更または -Restart の指定により、最初から解析します。' }
     foreach ($ck in $checkpoints) {
         if (-not $resumable -or $ck.Name.EndsWith('.tmp', [StringComparison]::OrdinalIgnoreCase)) { $ck.Delete() }
@@ -14799,7 +14819,7 @@ try {
             $span = Read-CheckpointSpan $ckFinal
             # 書き終えたときのバイト数と一致しない (停電・ディスク不足などで途中で切れた) 再開用ファイルは解析し直す
             if ($null -ne $hd -and $null -ne $span -and $span[2] -eq ([IO.FileInfo]::new($ckFinal)).Length -and
-                $hd.ZipPath -ceq $f.ZipPath -and $hd.Size -eq $f.Size -and $hd.Analyze -eq $f.Analyze) {
+                [string]::Equals($hd.ZipPath, $f.ZipPath, [StringComparison]::Ordinal) -and $hd.Size -eq $f.Size -and $hd.Analyze -eq $f.Analyze) {
                 $f.SpanFirst = $span[0]; $f.SpanLast = $span[1]
                 # 形式の判定結果を引き継ぐ
                 if (($hd.FormatBy -eq 'new' -or $hd.FormatBy -eq 'cache') -and -not $formatCache.ContainsKey($f.FormatKey)) {
@@ -15689,6 +15709,9 @@ try {
         }
     }
     Write-Progress -Activity 'ログ解析中' -Completed
+    if ($script:optHeapLeak -and $heapEntries.Count -eq 0) {
+        Write-Warning '選択範囲にヒープ診断用の採取ファイルがありません。mid/<タスクID>/perf/ または perf/leak/ のファイル名を確認してください。'
+    }
     if ($script:optHeapLeak -and $heapEntries.Count -gt 0) {
         Write-Host ('      メモリリーク調査: {0:N0} 採取ファイル (ログの集計期間とは独立)' -f $heapEntries.Count)
         . (Join-Path $PSScriptRoot 'HeapLeakAnalysis.ps1')
@@ -15793,7 +15816,7 @@ $script:TaskLoads = New-Object 'System.Collections.Generic.Dictionary[string,obj
 
 # ----- 対象期間: ログの終了日の 0:00 ～ 終了時刻 -----
 #   終了時刻 = 読み込んだ出力対象のログ (検索のみのファイルは除く) のタイムスタンプの最大値 (各ファイルの最終時刻の最大)。
-#   グラフと同じく、すべての分析・一覧シートとサマリーの件数は、この期間の記録だけを集計する (時刻不明の記録は残す)
+#   グラフと同じく、通常ログの分析・一覧シートとサマリーの件数は、この期間の記録だけを集計する (時刻不明の記録は残す)
 $script:WinOn = $false
 $script:WinStart = [long]0
 $script:WinEnd = [long]0
@@ -15905,6 +15928,11 @@ $skipFileCount = $files.Count - $readFileCount
 $fileCountText = ('{0:N0} ファイル (読み込み {1:N0} ファイル・{2:N0} 行' -f $files.Count, $readFileCount, $totalLines)
 if ($skipFileCount -gt 0) { $fileCountText += ('、選択したカテゴリの対象外のため読み込みを省略 {0:N0} ファイル (処理区分「スキップ」)' -f $skipFileCount) }
 $fileCountText += ')'
+if ($script:optHeapLeak) {
+    $heapCountText = 'ヒープ診断用の採取ファイル {0:N0} 件' -f $heapEntries.Count
+    if ($sigSections) { $fileCountText = '通常ログ ' + $fileCountText + ' ／ ' + $heapCountText }
+    else { $fileCountText = $heapCountText }
+}
 $hasLogPeriod = $null -ne $periodFirst
 $logPeriodText = '不明 (時刻を特定できるログなし)'
 if ($hasLogPeriod) {
@@ -15951,9 +15979,9 @@ $lastDayText = '不明'
 $firstDayText = '不明'
 if ($hasLogPeriod) { $lastDayText = $periodLast.ToString('yyyy/MM/dd'); $firstDayText = $periodFirst.ToString('yyyy/MM/dd') }
 # 表示期間の決め方 (グラフ・グラフデータ・タスク負荷グラフ・タスク負荷データ・サマリーの注記で共通)
-$periodRuleText = ('時間軸は、ログの終了日 ({0}) の 0:00 から、ログの最終時刻を含む区間までです (すべての分析・一覧シートも同じ対象期間で集計しています)' -f $lastDayText)
+$periodRuleText = ('時間軸は、ログの終了日 ({0}) の 0:00 から、ログの最終時刻を含む区間までです (通常ログの分析・一覧シートも同じ対象期間で集計しています)' -f $lastDayText)
 if ($script:WinStartCustom) {
-    $periodRuleText = ('時間軸は、{0} から、ログの最終時刻を含む区間までです (すべての分析・一覧シートも同じ対象期間で集計しています。区間の区切りは 0:00 起点で、最初の区間は開始時刻を含む区間 (開始時刻より前の記録は集計しません))' -f $script:WinStartPhrase)
+    $periodRuleText = ('時間軸は、{0} から、ログの最終時刻を含む区間までです (通常ログの分析・一覧シートも同じ対象期間で集計しています。区間の区切りは 0:00 起点で、最初の区間は開始時刻を含む区間 (開始時刻より前の記録は集計しません))' -f $script:WinStartPhrase)
 }
 
 # グラフ (時間帯別の推移) の集計単位
@@ -16317,9 +16345,13 @@ function Get-LogReportNotes {
 
     $lead = New-Object System.Collections.Generic.List[string]
     if ($gcCrit -gt 0) { $lead.Add(('総合評価が「重大」の JVM が {0:N0} 個あります。優先して GC所見シートの停止時間・ヒープ所見を確認してください。' -f $gcCrit)) }
-    if ($errTotal -gt 0) { $lead.Add(('エラーは {0:N0} 件です。件数の多い原因分類から、分析シートの推奨対応を確認してください。' -f $errTotal)) }
-    else { $lead.Add('アプリケーションとミドルウェアのエラーは 0 件です。') }
-    if (-not $script:optGc) { $lead.Add('GC ログは解析していないため、GC の停止時間とヒープ使用量はこのレポートでは評価していません。') }
+    $eventFiles = 0
+    foreach ($file in $files) { if ($file.NeedEvents) { $eventFiles++ } }
+    if ($partialFiles.Length -gt 0) { $lead.Add('読み込みエラーがあります。以下は読み込めた範囲の集計です。') }
+    if ($eventFiles -eq 0) { $lead.Add('エラーと警告の抽出対象のログがありません。') }
+    elseif ($errTotal -gt 0) { $lead.Add(('エラーを {0:N0} 件検出しました。分析シートで、件数の多い原因分類から推奨対応を確認してください。' -f $errTotal)) }
+    else { $lead.Add('抽出対象のログからエラーは検出されませんでした。') }
+    if (-not $script:optGc) { $lead.Add('「GC 分析」は未選択のため、GC の停止時間やヒープ使用量の総合評価は行っていません。') }
     elseif ($script:GcJvms.Count -eq 0) { $lead.Add('対象の gc.log から、時刻のある GC イベントは得られませんでした。') }
     elseif ($gcCrit -eq 0 -and $gcWarn -gt 0) { $lead.Add(('GC の総合評価が「警告」の JVM が {0:N0} 個あります。' -f $gcWarn)) }
     if ($null -ne $http -and $http[3] -gt 0) { $lead.Add(('accesslog の XML で 5xx と判定された応答が {0:N0} 件あります。' -f $http[3])) }
@@ -16328,7 +16360,7 @@ function Get-LogReportNotes {
     if ($taskSkew.Length -gt 0) { $lead.Add(('タスク負荷分散で「偏りあり」と判定された集計 (サービス × 集計元) が {0:N0} 件あります。' -f $taskSkew.Length)) }
     $overview.Add(@('総合評価', ($lead.ToArray() -join ' '), ($gcCrit -gt 0 -or $partialFiles.Length -gt 0 -or ($script:optTrace -and $script:TraceXmlFlagErr -gt 0) -or ($script:optAccess -and $script:AccessFlagErr -gt 0))))
 
-    $errText = ('アプリケーションのエラー {0:N0} 件、警告 {1:N0} 件、ミドルウェアのエラー {2:N0} 件 (1 行に分かれたスタックトレースを 1 件にまとめた後)、警告 {3:N0} 件です。' -f $apErr, $apWarn, $mwErr, $mwWarn)
+    $errText = ('アプリケーションはエラー {0:N0} 件、警告 {1:N0} 件です。ミドルウェアはエラー {2:N0} 件、警告 {3:N0} 件です。複数行に分かれたミドルウェアのスタックトレースは 1 件にまとめています。' -f $apErr, $apWarn, $mwErr, $mwWarn)
     $svcWithFiles = 0
     $topN = -1; $topLabel = ''
     foreach ($c in $scopeContainers) {
@@ -16340,14 +16372,17 @@ function Get-LogReportNotes {
             if ($n -gt $topN) { $topN = $n; $topLabel = ('{0} / {1}' -f $c, $s) }
         }
     }
-    if ($errTotal -gt 0 -and $svcWithFiles -gt 1 -and $topN -gt 0) {
-        $errText += (' 最もエラー件数が多いのは {0} の {1:N0} 件 (全体の {2:N1}%) です。なお、この割合は発生箇所の多さを示すものであり、該当サービス自体が根本原因とは限りません。' -f $topLabel, $topN, ($topN * 100.0 / $errTotal))
+    if ($eventFiles -eq 0) {
+        $errText = 'ミドルウェアの access_log は HTTP 応答を記録するログのため、エラーと警告の抽出対象外です。アプリケーションログや server.log を含めて再実行してください。'
+    }
+    elseif ($errTotal -gt 0 -and $svcWithFiles -gt 1 -and $topN -gt 0) {
+        $errText += (' エラーが最も多いのは {0} の {1:N0} 件で、全体の {2:N1}% を占めます。記録したサービスが根本原因とは限りません。' -f $topLabel, $topN, ($topN * 100.0 / $errTotal))
     }
     elseif ($svcWithFiles -le 1) { $errText += ' 出力対象のコンテナとサービスが 1 組のため、サービス間の比較はできません。' }
     $overview.Add(@('エラーと警告', $errText, ($errTotal -gt 0)))
 
     if (-not $script:optGc) {
-        $gcText = 'GC ログは出力していません。画面の「GC 分析」または -GcLog / -Section gc を指定すると、JVM ごとの停止時間・スループット・ヒープを評価します。'
+        $gcText = 'GC の総合評価を行うには、画面の「GC 分析」または -GcLog / -Section gc を指定してください。JVM ごとの停止時間・スループット・ヒープ使用量を評価できます。'
     }
     elseif ($script:GcJvms.Count -eq 0) {
         $gcText = '出力対象に gc.log で始まるログファイルが存在しないか、時刻を認識できる GC イベントが記録されていません。'
@@ -16438,14 +16473,14 @@ function Get-LogReportNotes {
             $parts.Add('5xx はサーバー側 (ミドルウェア・アプリケーション) でリクエストを処理できなかった応答です。発生した時間帯は「MWアクセス_時間帯別」シート、エラー・警告のログはエラー一覧・グラフシートと突き合わせてください。')
         }
         elseif ($mb.B[2] -gt 0) {
-            $parts.Add('5xx はありません。4xx はリクエスト側の要因 (URL・パラメーター・認証など) で発生するため、試験シナリオやリクエスト設定を確認してください。')
+            $parts.Add('この区分で確認できた応答に 5xx はありません。4xx については、試験シナリオの URL・パラメーター・認証情報と、サーバー側の設定を確認してください。')
         }
         elseif (($mb.B[0] + $mb.B[1]) -eq $mb.Total) {
-            $parts.Add('4xx / 5xx はなく、すべて 2xx / 3xx で応答しています。')
+            $parts.Add('この区分では 4xx / 5xx はなく、すべて 2xx / 3xx で応答しています。')
         }
         else {
             $odParen = if ($otherDetail.Length -gt 0) { (': ' + $otherDetail) } else { '' }
-            $parts.Add(('読み取れた範囲で 4xx / 5xx は 0 件ですが、その他・不明 ({0:N0} 件{1}) が含まれるため、すべてが 2xx / 3xx で応答したとは言えません。' -f $mb.B[4], $odParen))
+            $parts.Add(('この区分で読み取れた 4xx / 5xx は 0 件ですが、その他・不明 ({0:N0} 件{1}) が含まれるため、すべてが 2xx / 3xx で応答したとは言えません。' -f $mb.B[4], $odParen))
         }
         $hcErr = $mc[1].B[2] + $mc[1].B[3]
         if ($hcErr -gt 0) {
@@ -16484,7 +16519,7 @@ function Get-LogReportNotes {
     $overview.Add(@('HTTP 応答', $httpText, $httpAlert))
 
     if (-not $script:optTask) {
-        $taskText = 'タスク負荷分散は出力対象外のため、タスクへの負荷分散は評価していません。'
+        $taskText = '「タスク負荷分散」は未選択のため、タスクごとの負荷の偏りは評価していません。'
     }
     elseif (($taskAccessFiles.Length + $taskTraceFiles.Length) -eq 0) {
         $taskText = 'tracelog と access_log が出力対象にないため、タスクへの負荷分散は評価していません。'
@@ -16507,11 +16542,9 @@ function Get-LogReportNotes {
     if ($errTotal -gt 0) { $next.Add('エラーの内容・考えられる原因・推奨対応は、AP_エラー分析と MW_エラー分析(マージ後) を件数の多い順に見てください。') }
     if ($gcCrit -gt 0 -or $gcWarn -gt 0 -or $gcNote -gt 0) { $next.Add('GC の数値と時刻は GC所見、推移は GCグラフで確認してください。') }
     if ($null -ne $http -and ($http[2] + $http[3]) -gt 0) {
-        if ($script:optTask -and $taskGroups.Length -gt 0) {
-            $next.Add('4xx / 5xx がどのタスクに寄っているかは、タスク負荷分散と ECS突合せで確認してください。')
-        }
-        else {
-            $next.Add('accesslog で 4xx / 5xx となった応答の詳細は accesslog一覧で確認してください。')
+        $next.Add('4xx / 5xx の集計は「accesslog概要」で確認してください。「accesslog一覧」に載るのは CA_ERRORFLG が異常な行だけです。該当する応答が見つからない場合は元の accesslog を確認してください。')
+        if ($script:optTask -and $taskAccessFiles.Length -gt 0 -and $taskGroups.Length -gt 0) {
+            $next.Add('ミドルウェアの access_log にも 4xx / 5xx がある場合は、「タスク負荷分散」と「ECS突合せ」でタスクごとの件数を確認してください。')
         }
     }
     if ($taskSkew.Length -gt 0) { $next.Add('偏っているタスクの時間帯を、ECS の CPU・メモリと突き合わせてください。ログの偏りだけでは CPU の原因とは断定できません。') }
@@ -16522,10 +16555,15 @@ function Get-LogReportNotes {
     $timed = 0
     foreach ($f in $files) { if ($f.NeedRead -and $null -ne $f.First) { $timed++ } }
     $untimedRead = $readFileCount - $timed
-    $periodNote = ('対象期間は {0} (開始時刻 ～ 終了時刻) です。{1}。すべてのシートの件数はこの期間の記録だけを集計しています (時刻不明の記録は残しています)。対象期間外として除いた件数: {2}。ログの全期間 (参考) は {3}、時刻を特定できたファイルは {4:N0} / {5:N0} です。' -f $winRangeText, $winEndText, $winOutText, $logFullText, $timed, $readFileCount)
+    if ($script:WinOn) {
+        $periodNote = ('通常ログの集計期間は {0} です。{1}。時刻不明の記録も集計に含めています。対象期間外として除いた件数: {2}。ログの全期間 (参考) は {3}、時刻を特定できたファイルは {4:N0} / {5:N0} です。' -f $winRangeText, $winEndText, $winOutText, $logFullText, $timed, $readFileCount)
+    }
+    elseif ($readFileCount -gt 0) { $periodNote = '読み込んだ通常ログの時刻を特定できなかったため、期間で絞り込まずに集計しました。' }
+    else { $periodNote = '読み込み対象の通常ログがないため、集計期間は設定していません。' }
+    if ($script:HeapLeakRows.Count -gt 0) { $periodNote += ' 「メモリリーク調査」では、この期間にかかわらず採取ファイルと同じタスクの GC 記録を照合します。' }
     if ($untimedRead -gt 0) { $periodNote += (' 読み込んだうち時刻のない {0:N0} ファイルはログ期間に含まれません。' -f $untimedRead) }
     if ($skipFileCount -gt 0) { $periodNote += (' このほか、選択したカテゴリの対象外のため読み込みを省略した {0:N0} ファイル (処理区分「スキップ」) があり、未読のため時刻判定の対象外です。' -f $skipFileCount) }
-    $periodNote += ' 時刻のないエラー行に補った日付は、件数には残し、ログ期間からは除いています。'
+    if ($eventFiles -gt 0) { $periodNote += ' 時刻不明のエラーも件数に含めますが、補った日付は集計期間の決定に使いません。' }
     $quality.Add(@('時刻の範囲', $periodNote, $false))
     $partialTarget = @($partialFiles | Where-Object { $_.Analyze }).Length
     $partialSearch = $partialFiles.Length - $partialTarget
@@ -16643,7 +16681,8 @@ function Write-LogWorkbook {
         if (-not $script:optHeapLeak -or $script:HeapLeakRows.Count -eq 0) { return }
         $script:HeapLeakSheetWritten = $true
 
-        $gcArg = if ($script:optGc -and $null -ne $script:GcJvms -and $script:GcJvms.Count -gt 0) { $script:GcJvms.ToArray() } else { $null }
+        # JVM が 1 件でも配列を維持する。単独のハッシュテーブルは JVM の辞書と区別できない。
+        $gcArg = if ($script:optGc) { ,$script:GcJvms.ToArray() } else { $null }
         $model = Build-LogHeapReportModel -Rows $script:HeapLeakRows -GcJvms $gcArg
 
         # 12 列統一グリッド (A〜L): 全セクションでサービス・コンテナ・タスクID列を縦に揃え、横スクロールを最小化する
@@ -16764,6 +16803,7 @@ function Write-LogWorkbook {
                 default { $S_JUDGE0 }
             }
             $h = & $getRowHeight @(
+                @($gx.ConsistencyLabel, 14.0, $true),
                 @($gx.CaptureTimesText, 31.0, $false),
                 @($gx.GcWindowText, 31.0, $false),
                 @($gx.GcHeapTrendText, 14.0, $false),
@@ -16783,7 +16823,7 @@ function Write-LogWorkbook {
         Write-XlsxRow $sheet $r (@(('■ 4. HPROF 保持元・参照経路・大規模コレクション分析（{0} 件）' -f $model.HprofRetainers.Count)) + $secNulls) $secStyles 24
         if ($model.HprofRetainers.Count -eq 0) {
             $r++
-            Write-XlsxRow $sheet $r (@('HPROF の参照グラフ（Static 保持元・主要支配オブジェクト・大規模コレクション）は今回の採取対象に含まれていません。ヒストグラムのみ採取した場合は本セクションは空になります。') + $secNulls) @($S_WRAP, $S_WRAP, $S_WRAP, $S_WRAP, $S_WRAP, $S_WRAP, $S_WRAP, $S_WRAP, $S_WRAP, $S_WRAP, $S_WRAP, $S_WRAP) 24
+            Write-XlsxRow $sheet $r (@('表示できる保持元・参照経路・大規模コレクションはありません。HPROF を採取した場合は、セクション 5 で読み込み結果と解析上限に関する注意を確認してください。') + $secNulls) @($S_WRAP, $S_WRAP, $S_WRAP, $S_WRAP, $S_WRAP, $S_WRAP, $S_WRAP, $S_WRAP, $S_WRAP, $S_WRAP, $S_WRAP, $S_WRAP) 24
             $merges.Add(('A{0}:L{0}' -f $r))
         } else {
             $r++
@@ -16937,7 +16977,7 @@ function Write-LogWorkbook {
         @('対象コンテナ', $scopeContainerText),
         @('対象 ECS サービス', $scopeServiceText),
         @('出力カテゴリ', $selectedSectionText),
-        @('対象期間', ('{0} (開始時刻 ～ 終了時刻。開始時刻の既定はログの終了日の 0:00。すべての分析・一覧シート・件数はこの期間で集計) ／ {1}' -f $winRangeText, $winEndText)),
+        @('対象期間', ('{0} (開始時刻 ～ 終了時刻。開始時刻の既定はログの終了日の 0:00。通常ログの分析・一覧シート・件数はこの期間で集計) ／ {1}' -f $winRangeText, $winEndText)),
         @('対象期間外 (集計から除外)', $winOutText),
         @('ログの全期間 (参考)', $logFullText),
         @('対象ファイル数 / 総行数', $fileCountText),
@@ -18905,8 +18945,13 @@ Write-Host ''
 Write-Host '===== 解析結果 ====='
 Write-Host ('対象            : {0} ／ {1}' -f ($scopeContainers -join ', '), ($scopeServices -join ', '))
 Write-Host ('出力カテゴリ    : {0}' -f $selectedSectionText)
-Write-Host ('対象期間        : {0} (ログの全期間: {1})' -f $winRangeText, $logFullText)
-Write-Host ('対象期間外      : {0}' -f $winOutText)
+if ($script:optHeapLeak -and (-not $sigSections -or $files.Count -eq 0) -and -not $hasSearch) {
+    Write-Host '対象期間        : ヒープ診断ではログの集計期間にかかわらず、採取ファイルを比較します。'
+}
+else {
+    Write-Host ('対象期間        : {0} (ログの全期間: {1})' -f $winRangeText, $logFullText)
+    Write-Host ('対象期間外      : {0}' -f $winOutText)
+}
 Write-Host ('対象ファイル    : {0}' -f $fileCountText)
 if ($script:optCore) {
     Write-Host ('エラー / 警告   : AP エラー {0:N0} 件 / AP 警告 {1:N0} 件 / MW エラー {2:N0} 件 (1 行マージ前 {4:N0} 行) / MW 警告 {3:N0} 件' -f (Get-KindTotal 'AP|ERROR'), (Get-KindTotal 'AP|WARN'), (Get-KindTotal 'MW|ERROR'), (Get-KindTotal 'MW|WARN'), $script:RawErrTotal)
@@ -18926,11 +18971,11 @@ if ($script:optTrace) {
     for ($i = 0; $i -lt $TraceKeywords.Length; $i++) { $traceParts.Add(('{0} {1:N0} 行' -f $TraceKeywords[$i], $script:TraceCounts[$i])) }
     Write-Host ('tracelog 抽出   : {0:N0} 行 ({1}) ／ 対象 {2:N0} ファイル' -f $script:TraceTotal, ($traceParts.ToArray() -join ' / '), $traceFiles.Length)
     if ($traceXmlFiles.Length -gt 0) {
-        Write-Host ('tracelog XML    : {0:N0} 行 (うち ErrorFlag 異常 {1:N0} 件のみ一覧に {5:N0} 行出力 / 項目 {2:N0} 列 / 形式 {3}) ／ 対象 {4:N0} ファイル' -f $script:TraceXmlTotal, $script:TraceXmlFlagErr, $script:TraceXmlColNames.Count, $TraceXmlMode, $traceXmlFiles.Length, $script:CalTraceOutN)
+        Write-Host ('tracelog XML    : {0:N0} 行 (ErrorFlag 異常 {1:N0} 行のうち一覧に {5:N0} 行出力 / 項目 {2:N0} 列 / 形式 {3}) ／ 対象 {4:N0} ファイル' -f $script:TraceXmlTotal, $script:TraceXmlFlagErr, $script:TraceXmlColNames.Count, $TraceXmlMode, $traceXmlFiles.Length, $script:CalTraceOutN)
     }
 }
 if ($script:optAccess) {
-    Write-Host ('accesslog 一覧  : {0:N0} 行 (うち CA_ERRORFLG 異常 {1:N0} 件のみ一覧に {5:N0} 行出力 / XML の項目 {2:N0} 列 / 形式 {3}) ／ 対象 {4:N0} ファイル' -f $script:AccessTotal, $script:AccessFlagErr, $script:AccessColNames.Count, $AccessXmlMode, $accessFiles.Length, $script:CalAccessOutN)
+    Write-Host ('accesslog 一覧  : {0:N0} 行 (CA_ERRORFLG 異常 {1:N0} 行のうち一覧に {5:N0} 行出力 / XML の項目 {2:N0} 列 / 形式 {3}) ／ 対象 {4:N0} ファイル' -f $script:AccessTotal, $script:AccessFlagErr, $script:AccessColNames.Count, $AccessXmlMode, $accessFiles.Length, $script:CalAccessOutN)
 }
 if ($script:optMwAccess -and $mwAccessFiles.Length -gt 0) {
     Write-Host ('MW アクセス集計 : 合計 {0:N0} 件 (JMeter {1:N0} / ヘルスチェック {2:N0} / 通常リクエスト {3:N0}) ／ 対象 {4:N0} ファイル' -f $script:MwAccessTotal, $script:MwAccessCatTotals[0], $script:MwAccessCatTotals[1], $script:MwAccessCatTotals[2], $mwAccessFiles.Length)

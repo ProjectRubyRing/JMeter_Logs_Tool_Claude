@@ -10,8 +10,8 @@
         input フォルダーに zip ファイルが 1 つだけある場合は、その zip ファイルを選んだ状態で起動します。
       - zip ファイルを選ぶと、zip 内のログ (<front|back>/logs/<ECSサービス>/...) のファイル数を
         コンテナ・ECS サービスごとに表示します。出力対象とするコンテナと ECS サービスはチェックで選びます。
-      - 「出力する Excel ブックの内容」では、出力するシート群 (機能カテゴリ 7 種類) を説明と対象ファイル数を見ながらチェックで選びます
-        (Invoke-LogAnalysis.ps1 の -Section。既定はすべてチェックあり。未選択のカテゴリは解析処理も省略して処理時間を短縮します)。
+      - 「出力する Excel ブックの内容」では、出力するシート群 (通常の 7 カテゴリとメモリリーク調査) を説明と対象ファイル数を見ながらチェックで選びます
+        (Invoke-LogAnalysis.ps1 の -Section。既定では通常の 7 カテゴリを選択。未選択のカテゴリは解析処理も省略して処理時間を短縮します)。
       - tracelog 抽出・XML と accesslog 一覧を選択している場合は、XML を Excel 表に列展開して出力するか、
         文字列のまま出力するかをそれぞれラジオボタンで選べます (Invoke-LogAnalysis.ps1 の -TraceXmlMode / -AccessXmlMode)。
         いずれを選んでも、tracelog の <ErrorFlag> と accesslog の <CA_ERRORFLG> は専用列に展開・強調表示します。
@@ -26,7 +26,7 @@
       - 「ログを読み込んだあとに、対象期間の開始時刻を確認・変更する」(既定: チェックあり) をチェックして実行すると、
         ログを読み込んで終了時刻 (出力対象のログのタイムスタンプの最大値。変更できません) が決まったあとに、開始時刻を確認・変更する
         ダイアログを表示します (Invoke-LogAnalysis.ps1 の -StartTimeSelector / -AnalysisStart)。既定の開始時刻はログの終了日の 0:00 です。
-        指定した開始時刻から終了時刻までの記録だけを、すべてのシートとグラフで集計します。チェックを外すと、確認せずに既定で解析します。
+        通常ログは指定した開始時刻から終了時刻まで集計します。ヒープ採取ファイルの比較期間は変わりません。チェックを外すと、確認せずに既定で解析します。
       - 「GC 分析」では、GC の詳細分析の設定 (停止時間の目標 (ms)・GC停止上位の件数・判定ルールファイル (JSON)) を変更できます
         (Invoke-LogAnalysis.ps1 の -GcPauseTargetMs / -GcTopPauses / -GcRuleFile。既定値のままの項目は渡しません)。
         [ひな形を保存...] で、すべてのしきい値の項目と既定値を含む JSON ファイルを保存できます。
@@ -1079,9 +1079,20 @@ function Update-TargetCount {
     $svcs = @(Get-CheckedServices)
     $secs = @(Get-CheckedSections)
     if ($null -ne $inv) {
+        # 行の更新ごとに全サービスを検索しない。件数は ZIP の目録から直接取得できる。
+        $byName = @{}
+        foreach ($svc in $inv.Services) { $byName[$svc.Name] = $svc }
+        $includeLogs = @($secs | Where-Object { $_ -ne 'heapleak' }).Count -gt 0
+        $includeHeap = $secs -contains 'heapleak'
         foreach ($item in $ui.ServiceList.Items) {
-            $item.SubItems[1].Text = Format-Count (Get-RunTargetFileCount $inv @('front') @([string]$item.Tag) $secs)
-            $item.SubItems[2].Text = Format-Count (Get-RunTargetFileCount $inv @('back') @([string]$item.Tag) $secs)
+            $record = $byName[[string]$item.Tag]
+            foreach ($c in 'front','back') {
+                $count = 0
+                if ($includeLogs) { $count += $record[$c] }
+                if ($includeHeap) { $count += $record['heapleak_' + $c] }
+                $column = if ($c -eq 'front') { 1 } else { 2 }
+                $item.SubItems[$column].Text = Format-Count $count
+            }
         }
     }
     $color = $ColorAlert
@@ -1140,7 +1151,7 @@ function Update-TargetCount {
         else {
             $cn = Get-SectionFileCount $inv $conts $svcs $sec.Id
             if ($cn -eq 0) {
-                $cntLbl.Text = '対象ファイルなし'
+                $cntLbl.Text = '対象: 0 ファイル'
                 $cntLbl.ForeColor = $ColorMuted
             }
             elseif ($sec.Id -eq 'task') {
@@ -1639,7 +1650,7 @@ $script:StartTimeDialog = {
         "終了時刻 : {0} (読み込んだ出力対象のログのタイムスタンプの最大値。変更できません)`n" +
         "ログの最初の時刻 : {1}`n" +
         "既定の開始時刻 : {2} (ログの終了日の 0:00)`n`n" +
-        "開始時刻を変更すると、すべてのシート・グラフ・件数が、その開始時刻から終了時刻までの記録で集計されます。" +
+        "開始時刻を変更すると、通常ログの集計期間が変わります。ヒープ採取ファイルの前後比較には影響しません。" +
         "終了日より前の日付も選べます (複数日の期間になります)。グラフの集計単位の区切りは 0:00 起点で、最初の区間は開始時刻を含む区間です。") -f $EndTime.ToString($fmtFull), $earliestText, $DefaultStart.ToString('yyyy/MM/dd HH:mm')
     $dlg.Controls.Add($info)
 

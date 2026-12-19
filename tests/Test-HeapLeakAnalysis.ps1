@@ -71,6 +71,21 @@ try {
     if ($review.Programs[2].Metric -ne '個数' -or $review.Programs[2].Value -ne 5) { throw 'Count-only growth lost' }
     $emptySummary = Get-LogHeapReportSummary -Rows @((New-LogHeapDiagnosticRow $noPair 'HPROF' '読込不可'))
     if ($emptySummary.Programs.Count -ne 0 -or $emptySummary.Unavailable -ne 1) { throw 'Missing no-comparison overview state' }
+    # The 40-row limit applies after ordering by origin, growth, count and class name.
+    $many = [Text.StringBuilder]::new(" num #instances #bytes class name`n-------------------`n")
+    for ($i = 1; $i -le 42; $i++) {
+        [void]$many.AppendLine((" {0}: 1 {1} app.Type{0}" -f $i, ($i * 8)))
+    }
+    [void]$many.AppendLine(' 43: 1 40000 java.lang.String')
+    [void]$many.AppendLine('Total 43 47224')
+    $afterMany = [JMeterLogHeap.PerfLeakAnalyzer]::ParseHistogram('', [Text.Encoding]::UTF8.GetBytes($many.ToString()))
+    $beforeOne = [JMeterLogHeap.PerfLeakAnalyzer]::ParseHistogram($files[0].Path)
+    $top = [JMeterLogHeap.HeapClassChange]::Histogram($beforeOne, $afterMany)
+    if (-not $afterMany.Valid -or $top.Count -ne 40 -or $top[0].ClassName -ne 'app.Type42' -or
+        $top[39].ClassName -ne 'app.Type3' -or $top[0].BeforeCount -ne 0 -or $top[0].DeltaBytes -ne 336) { throw 'Incorrect top 40 or new-class delta' }
+    $solo = [JMeterLogHeap.HeapClassChange]::Histogram($beforeOne, $null)
+    if ($solo[0].BeforeBytes -ne 1000 -or $null -ne $solo[0].AfterBytes -or $null -ne $solo[0].DeltaBytes) { throw 'Missing snapshot must not become a zero' }
+    if ([JMeterLogHeap.HeapClassChange]::Histogram($beforeOne, $beforeOne).Count -ne 0) { throw 'Unchanged classes ranked as growth' }
     'HeapLeakAnalysis engine tests OK'
 
     # A complete HPROF followed by another heap segment is not one snapshot.
@@ -138,6 +153,27 @@ try {
     $forTask.Remove($utcKey) | Out-Null
     $forTask[(Get-LogHeapGcKey 'intra-api' 'back' 'utc-only')] = $good
     Assert-Status @(Add-LogHeapGcConsistencyRows $forTask) 'UTC-only' '照合不可'
+    # Two rotations with the same inferred boot but no observations during the test.
+    $early = Clock-Read ("[2026-12-16T13:00:00.000+0900][1.000s]$tail`n[2026-12-16T13:10:00.000+0900][601.000s]$tail")
+    $late = Clock-Read (("[2026-12-16T16:00:00.000+0900][10801.000s]$tail`n[2026-12-16T16:10:00.000+0900][11401.000s]$tail").Replace('->10M','->60M'))
+    $infKey = Get-LogHeapGcKey 'intra-api' 'back' 'inferred'
+    $forTask[$infKey] = @{ Windows = @($early.Windows[0], $late.Windows[0]); Incomplete = $false }
+    $gapRows = @(Add-LogHeapGcConsistencyRows $forTask)
+    Assert-Status $gapRows 'inferred' '要確認'
+    $gapModel = Build-LogHeapReportModel $gapRows
+    $gap = @($gapModel.GcCrossChecks | Where-Object TaskId -eq 'inferred')[0]
+    if ($gap.GcHeapTrendText -like '*+50*' -or $gap.GcHeapTrendText -notlike '*区間*') { throw 'Heap change crossed a gap in GC coverage' }
+    $forTask[$infKey] = @{ Windows = @($good.Windows[0], $good.Windows[0]); Incomplete = $false }
+    $overlapModel = Build-LogHeapReportModel @(Add-LogHeapGcConsistencyRows $forTask)
+    $overlapGc = @($overlapModel.GcCrossChecks | Where-Object TaskId -eq 'inferred')[0]
+    if ($overlapGc.Verdict -ne '一致' -or $overlapGc.GcStatusText -notlike '*複数行*' -or $overlapGc.GcHeapTrendText -like '*→*') { throw 'Overlapping GC logs reported as separate measurements' }
+    $singleValue = Clock-Read ("[2026-12-16T14:00:00.000+0900][1.000s]$tail`n[2026-12-16T15:00:00.000+0900][3601.000s][info][gc] GC(1) Pause Remark 1.00ms")
+    $forTask[$infKey] = $singleValue
+    $oneRows = @(Add-LogHeapGcConsistencyRows $forTask)
+    Assert-Status $oneRows 'inferred' '一致'
+    $oneModel = Build-LogHeapReportModel $oneRows
+    $oneGc = @($oneModel.GcCrossChecks | Where-Object TaskId -eq 'inferred')[0]
+    if ($oneGc.GcHeapTrendText -notlike '*1 点*' -or $oneGc.Note -like '*安定*' -or $oneGc.ConsistencyLabel -like '*安定*') { throw 'A single GC heap sample cannot establish stability' }
     $epoch = Clock-Read ("[1797397200000ms][1000ms]$tail`n[1797397201000000000ns][2000ms]$tail")
     if ($epoch.Windows.Count -ne 1 -or -not $epoch.Windows[0].Utc -or $epoch.Windows[0].Last - $epoch.Windows[0].First -ne [TimeSpan]::TicksPerSecond) { throw 'GC epoch milliseconds/nanoseconds must not use the report host timezone' }
     $capTest = [IO.MemoryStream]::new([Text.Encoding]::UTF8.GetBytes(("[2026-12-16T14:00:00.000+0900][1.000s]$tail`n" * 64)))
@@ -166,6 +202,25 @@ try {
         [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($z, $files[0].Path, 'back/logs/intra-api/mid/unsafe/perf/../heap_histogram_before.txt')
         [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($z, $files[0].Path, 'back/logs/intra-api/mid/noise/perf/cpu_sched.csv')
         [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($z, $files[0].Path, 'back/logs/intra-api/mid/current/perf/heap_histogram_before.txt')
+    } finally { $z.Dispose() }
+    # Exercise both staging paths independently of the private-directory ACL.
+    . (Join-Path $project 'LogHeapArchive.ps1')
+    $z = [IO.Compression.ZipFile]::OpenRead($diagZip)
+    try {
+        $entry = $z.Entries[0]
+        $copy = Join-Path $tmp 'staged.txt'
+        $content = [byte[]]::new($entry.Length)
+        Copy-LogHeapEntry -Entry $entry -Destination $copy -Buffer ([byte[]]::new(17))
+        Copy-LogHeapEntry -Entry $entry -Content $content
+        $expected = [Convert]::ToBase64String([IO.File]::ReadAllBytes($files[0].Path))
+        if ([Convert]::ToBase64String([IO.File]::ReadAllBytes($copy)) -cne $expected -or
+            [Convert]::ToBase64String($content) -cne $expected) { throw 'ZIP staging changed the capture bytes' }
+        foreach ($offset in -1, 1) {
+            $rejected = $false
+            try { Copy-LogHeapEntry -Entry $entry -Content ([byte[]]::new($entry.Length + $offset)) }
+            catch { if ($_.Exception.Message -notlike 'ZIP *') { throw }; $rejected = $true }
+            if (-not $rejected) { throw "ZIP size mismatch was accepted: $offset" }
+        }
     } finally { $z.Dispose() }
     $inv = Get-ZipLogInventory $diagZip
     $record = @($inv.Services | Where-Object { $_.Name -eq 'intra-api' })[0]
@@ -291,6 +346,26 @@ try {
             $gwWriter.WriteLine("[2023-11-15T07:13:25.000+0900][35.000s]$tail")
         } finally { $gwWriter.Dispose() }
     } finally { $z.Dispose() }
+    # With a single JVM PowerShell may unwrap the array into a single hashtable.
+    $oneZip = Join-Path $tmp 'one-jvm.zip'
+    $z = [IO.Compression.ZipFile]::Open($oneZip, [IO.Compression.ZipArchiveMode]::Create)
+    try {
+        foreach ($f in $files[0..1]) {
+            [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($z, $f.Path, ('back/logs/intra-api/mid/one/perf/' + $f.Name))
+        }
+        $w = [IO.StreamWriter]::new($z.CreateEntry('back/logs/intra-api/mid/one/gc.log').Open())
+        try {
+            $w.WriteLine("[2026-12-16T14:15:00.000+0900][1.000s]$tail")
+            $w.WriteLine("[2026-12-16T14:45:00.000+0900][1801.000s]$tail")
+        } finally { $w.Dispose() }
+    } finally { $z.Dispose() }
+    $oneBook = Join-Path $tmp 'one-jvm.xlsx'
+    & $cli -ZipPath $oneZip -OutputPath $oneBook -Section core,gc,heapleak
+    $oneParts = Read-WorkbookXml $oneBook
+    $oneSheet = ([xml]$oneParts['xl/worksheets/sheet2.xml']).worksheet.sheetData.InnerText
+    if ($oneSheet -notlike '*GC分析判定*' -or $oneSheet -notlike '*GC照合: 一致*') { throw 'Single JVM assessment missing from heap worksheet' }
+    $oneSummary = ([xml]$oneParts['xl/worksheets/sheet1.xml']).worksheet.sheetData.InnerText
+    if ($oneSummary -notlike '*ヒープ診断用の採取ファイル 2 件*' -or $oneSummary -notlike '*この期間にかかわらず*') { throw 'Heap count or independent period missing from summary' }
     $gw = Join-Path $tmp 'gc-heap-work'
     foreach ($mode in @('gc,heapleak','gc,heapleak','heapleak')) {
         $gbook = Join-Path $tmp ('gc-test-' + [Guid]::NewGuid().ToString('N') + '.xlsx')

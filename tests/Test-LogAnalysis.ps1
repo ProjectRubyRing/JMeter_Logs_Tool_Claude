@@ -328,6 +328,15 @@ continuation NEEDLE
     Assert-Equal 3 @($resumed['accesslog一覧'].row | Where-Object { [int]$_.r -gt 4 }).Count '再開後の明細 (CA_ERRORFLG が 0 以外の 3 行だけ。XML 8 行のうち)'
     Test-HttpSummary $resumed['サマリー']
 
+    # バイト数だけが一致していても、逆転した期間や DateTime の範囲外の値は再利用しない。
+    $spanPath = [IO.Path]::ChangeExtension($checkpoints[0].FullName, '.span')
+    $currentSpan = [IO.File]::ReadAllText($spanPath)
+    foreach ($badRange in '100 99', '1 9223372036854775807', '0 1') {
+        [IO.File]::WriteAllText($spanPath, ($badRange + ' ' + $checkpoints[0].Length))
+        [void](& $analyzer @params)
+        Assert-Equal $currentSpan ([IO.File]::ReadAllText($spanPath)) "異常な期間 $badRange の再解析"
+    }
+
     $signaturePath = Join-Path $work 'signature.txt'
     $currentSignature = [IO.File]::ReadAllText($signaturePath)
     [IO.File]::WriteAllText($signaturePath, ($currentSignature -replace '^LGCK[0-9]+', 'LGCK1'))
@@ -372,6 +381,12 @@ continuation NEEDLE
     [IO.File]::WriteAllText($signaturePath, 'different application')
     Assert-Fails { & $analyzer @params -Restart } 'signature.txt'
     Assert-Equal 'different application' ([IO.File]::ReadAllText($signaturePath)) '別用途の署名を保持'
+
+    # 語に区切り文字を含む場合も、別の検索条件で一致行を再利用しない。
+    $searchWork = Join-Path $caseDir 'search-work'
+    [void](& $analyzer -ZipPath $zipPath -OutputPath $report -Section core -KeepWork -WorkPath $searchWork -SearchText ('NEEDLE' + [char]1 + 'unused'))
+    [void](& $analyzer -ZipPath $zipPath -OutputPath $report -Section core -WorkPath $searchWork -SearchText @('NEEDLE','unused'))
+    Assert-Equal 1 @(Get-TableRows (Read-Report $report)['検索結果']).Count '区切り文字を含む 1 語と複数語の再開条件を区別'
 
     $uptimeZip = Join-Path $caseDir 'uptime.zip'
     New-LogZip $uptimeZip @{
@@ -447,6 +462,7 @@ continuation NEEDLE
     $summary = $partial['サマリー']
     Assert-Equal '1' ($summary.row | Where-Object { $_.FirstChild.InnerText -eq '合計' }).c[2].InnerText '破損前に読み込めた AP エラー'
     Assert-Equal $true (($summary.row | Where-Object { $_.FirstChild.InnerText -eq '読み込みエラー' }).c[1].InnerText.StartsWith('2 ファイル ')) '検索専用ログの読み込みエラーを含む'
+    Assert-Equal $true (Get-OverviewText $summary '総合評価').Contains('読み込めた範囲') '一部のログが破損した場合は総合評価にも明記'
     Assert-Equal 2 @($partial['検索結果'].row | Where-Object { [int]$_.r -gt 4 }).Count '破損前に読み込めた検索結果'
 
     # タスク負荷分散: tracelog (ファイル名の IP アドレス = タスク) と access_log (mid/<ECSタスクID>/ = タスク) のタスク別の集計と、IP とタスクID の対応付け
@@ -1379,6 +1395,7 @@ continuation NEEDLE
     $nextRowText = ($sNoTask['サマリー'].row | Where-Object { $_.FirstChild.InnerText -eq '次に確認すること' }).c[1].InnerText
     Assert-Equal $false ($nextRowText.Contains('ECS突合せ')) 'task 未選択時は未出力のタスク負荷分散・ECS突合せへ誘導しない'
     Assert-Equal $true ($nextRowText.Contains('accesslog一覧')) 'task 未選択時の 4xx/5xx 誘導先は accesslog一覧'
+    Assert-Equal $true ($nextRowText.Contains('accesslog概要') -and $nextRowText.Contains('CA_ERRORFLG が異常な行')) '4xx/5xx の集計とフラグ別一覧の対象を区別'
 
     [void](& $analyzer -ZipPath $secZip -OutputPath $report -Section all)
     Test-WorkbookStructure $report
@@ -1438,6 +1455,7 @@ continuation NEEDLE
                 $descCtrl = @($form.Controls.Find(('SectionDesc_' + $sec.Id), $true))
                 if ($descCtrl.Count -ne 1 -or [string]::IsNullOrWhiteSpace($descCtrl[0].Text)) { throw "GUI 説明ラベル不足 ($($sec.Id))" }
                 $cntText = $script:Ui.SectionCounts[$sec.Id].Text
+                if ($sec.Id -eq 'heapleak' -and $cntText -ne '対象: 0 ファイル') { throw "採取ファイルがない場合の件数が不正です ($cntText)" }
                 if (-not $cntText.Contains('対象:')) { throw "GUI ファイル件数未反映 ($($sec.Id): $cntText)" }
             }
             # 基本レポートのファイル数は、エラー抽出の対象外の MW access_log の数を内訳で示す (件数の定義は変えない: 全 6 ファイル)
@@ -2319,6 +2337,9 @@ continuation NEEDLE
     [void](& $analyzer -ZipPath $r1Zip -OutputPath $r1Out -Section core, mwaccess)
     $r1Sum = (Read-Report $r1Out)['サマリー']
     $r1Http = Get-OverviewText $r1Sum 'HTTP 応答'
+    Assert-Equal $true (Get-OverviewText $r1Sum '総合評価').Contains('抽出対象のログがありません') 'MW access_log だけの ZIP ではエラー 0 件と断定しない'
+    Assert-Equal $true (Get-OverviewText $r1Sum 'エラーと警告').Contains('access_log') '抽出できない理由を説明'
+    Assert-Equal $false $r1Http.Contains('すべてのリクエストが成功') '区分の違うリクエストを混同しない'
     Assert-Equal $false $r1Http.Contains('すべて 2xx / 3xx で応答しています') "R1: 1xx/不明混在時に全成功と断定しない ($r1Http)"
     Assert-Equal $true ($r1Http.Contains('1xx 1 件') -and $r1Http.Contains('ステータス不明 1 件')) "R1: 1xx とステータス不明の内訳 ($r1Http)"
     Assert-Equal $false $r1Http.Contains('ELB がタスクを異常と判定した可能性') "R8: curl /healthcheck のみの 503 で ELB 異常判定と書かない ($r1Http)"

@@ -139,7 +139,7 @@ $OutputSections = @(
         Id          = 'trace'
         Label       = 'tracelog 抽出・XML'
         Sheets      = 'tracelog抽出 / tracelog_XML一覧 / tracelog_XML概要'
-        Description = 'tracelog の ApiAuthInterceptor 抽出行と、AP tracelog 内 XML (CA Dump!! 等・<ErrorFlag> 強調) の一覧を出力します。'
+        Description = 'ApiAuthInterceptor の抽出行と、ErrorFlag が異常な XML の一覧を出力します。概要は正常な行を含む全件を集計します。'
         DefaultCli  = $true
         DefaultGui  = $true
     },
@@ -147,7 +147,7 @@ $OutputSections = @(
         Id          = 'access'
         Label       = 'accesslog 一覧'
         Sheets      = 'accesslog一覧 / accesslog概要 (HTTP 応答状況を含む)'
-        Description = 'AP accesslog 内 XML を 1 件 1 行で出力し、<CA_ERRORFLG> 異常を強調表示します。HTTP 4xx/5xx 集計は accesslog概要 (基本レポート選択時はサマリーにも) に出力します。'
+        Description = 'CA_ERRORFLG が異常な XML を一覧に出力します。HTTP 応答は正常な行も含めて集計し、accesslog概要に表示します。'
         DefaultCli  = $true
         DefaultGui  = $true
     },

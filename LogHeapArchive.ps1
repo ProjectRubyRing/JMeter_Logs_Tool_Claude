@@ -1,4 +1,4 @@
-﻿# ZIP 内の採取ファイルだけを、一時的な専用フォルダーへ展開する。
+﻿# ZIP 内の採取ファイルだけを、メモリ内または専用の一時フォルダーへ展開する。
 # ログ解析のチェックポイントや Excel にヒープの実データは書かない。
 function New-LogHeapPrivateDirectory {
     $path = [IO.Path]::Combine([IO.Path]::GetTempPath(), 'jmeter-heap-' + [guid]::NewGuid().ToString('N'))
@@ -28,10 +28,20 @@ function New-LogHeapPrivateDirectory {
 }
 
 function Copy-LogHeapEntry {
-    param($Entry, [string]$Destination, [byte[]]$Buffer)
+    param($Entry, [string]$Destination, [byte[]]$Buffer, [byte[]]$Content)
     $inputStream = $null; $outputStream = $null
     try {
         $inputStream = $Entry.Open()
+        if ($null -ne $Content) {
+            $pos = 0
+            while ($pos -lt $Content.Length) {
+                $n = $inputStream.Read($Content, $pos, $Content.Length - $pos)
+                if ($n -eq 0) { throw 'ZIP の採取ファイルが途中で切れています。' }
+                $pos += $n
+            }
+            if ($inputStream.ReadByte() -ne -1) { throw 'ZIP の採取ファイルの展開サイズが目録を超えました。' }
+            return
+        }
         $outputStream = [IO.FileStream]::new($Destination, [IO.FileMode]::CreateNew,
             [IO.FileAccess]::Write, [IO.FileShare]::None, $Buffer.Length, [IO.FileOptions]::SequentialScan)
         $length = [long]$Entry.Length
@@ -56,7 +66,7 @@ function Invoke-LogHeapArchiveAnalysis {
     $byCapture = $Entries | Group-Object -CaseSensitive -Property {
         $_.Service + "`t" + $_.Log.Container + "`t" + $_.Log.Task + "`t" + $(if ($_.Log.Name -match '(?i)\.hprof(?:\.gz)?$') { 'HPROF' } else { 'ヒストグラム' })
     }
-    $buf = New-Object byte[] 1048576
+    $buf = $null
     foreach ($g in $byCapture) {
         $head = $g.Group[0]
         $id = [pscustomobject]@{ Service = $head.Service; Container = $head.Log.Container; TaskId = $head.Log.Task }
@@ -85,33 +95,46 @@ function Invoke-LogHeapArchiveAnalysis {
             continue
         }
         $tmp = $null
+        $staged = [Collections.Generic.List[object]]::new()
         try {
-            $tmp = New-LogHeapPrivateDirectory
-            $disk = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($tmp))
-            if ($disk.IsReady -and $total -gt $disk.AvailableFreeSpace - 128MB) {
-                throw '採取ファイルを展開する一時ディスクの空き容量が不足しています。'
+            # 同一タスク・種類の合計で制限し、小さい組はディスクに残さず解析する。
+            $inMemory = $total -le 16MB
+            if (-not $inMemory) {
+                $tmp = New-LogHeapPrivateDirectory
+                $disk = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($tmp))
+                if ($disk.IsReady -and $total -gt $disk.AvailableFreeSpace - 128MB) {
+                    throw '採取ファイルを展開する一時ディスクの空き容量が不足しています。'
+                }
+                if ($null -eq $buf) { $buf = [byte[]]::new(1MB) }
             }
-            $staged = [Collections.Generic.List[object]]::new()
             foreach ($f in $g.Group) {
-                $ext = if ($f.Log.Name -match '(?i)\.hprof\.gz$') { '.hprof.gz' } elseif ($kind -eq 'HPROF') { '.hprof' } else { '.txt' }
-                $local = Join-Path $tmp ([string]$staged.Count + $ext)
-                Copy-LogHeapEntry $f.Entry $local $buf
+                $local = ''; $content = $null
+                if ($inMemory) { $content = [byte[]]::new([int]$f.Log.Size) }
+                else {
+                    $ext = if ($f.Log.Name -match '(?i)\.hprof\.gz$') { '.hprof.gz' } elseif ($kind -eq 'HPROF') { '.hprof' } else { '.txt' }
+                    $local = Join-Path $tmp ([string]$staged.Count + $ext)
+                }
                 $staged.Add([pscustomobject]@{
-                    Path = $local; Name = $f.Log.Name; Source = $f.Log.ZipPath
+                    Path = $local; Content = $content; Name = $f.Log.Name; Source = $f.Log.ZipPath
                     Service = $f.Service; Container = $f.Log.Container; TaskId = $f.Log.Task
                 })
+                Copy-LogHeapEntry $f.Entry $local $buf $content
             }
             Invoke-LogHeapLeakAnalysis -Files $staged.ToArray()
         } catch {
             Set-LogHeapCapturePair $id $kind $null $null '採取ファイルを展開できません。'
             New-LogHeapDiagnosticRow $id $kind '読込不可' @{ SourceFile = $source; Detail = ('ヒープ診断を完了できません: ' + $_.Exception.GetBaseException().Message) }
         } finally {
+            foreach ($capture in $staged) {
+                if ($null -ne $capture.Content) { [Array]::Clear($capture.Content, 0, $capture.Content.Length) }
+            }
             if ($null -ne $tmp) {
                 try { [IO.Directory]::Delete($tmp, $true) }
                 catch { Write-Warning ('採取ファイルの一時フォルダーを削除できません。手動で削除してください: ' + $tmp) }
             }
         }
     }
+    if ($null -ne $buf) { [Array]::Clear($buf, 0, $buf.Length) }
     # Use the original archived GC lines, independent of display filters and cache replay.
     $gcClock = Read-LogHeapGcWindows -GcEntries $GcEntries
     Add-LogHeapGcConsistencyRows -WindowsByTask $gcClock

@@ -13,7 +13,8 @@ function Get-LogHeapCaptureStamp {
     $stamp = $null
     $basis = ''
     if ($Kind -eq 'HPROF') {
-        $header = [JMeterLogHeap.PerfLeakAnalyzer]::ReadHprofHeader([string]$File.Path)
+        $content = if ($null -ne $File.PSObject.Properties['Content']) { ,$File.Content }
+        $header = [JMeterLogHeap.PerfLeakAnalyzer]::ReadHprofHeader([string]$File.Path, $content)
         if ($header.Valid -and $header.TimestampMs -gt 0) {
             try { $stamp = [DateTimeOffset]::FromUnixTimeMilliseconds($header.TimestampMs).UtcDateTime; $basis = 'HPROF ヘッダー (UTC)' } catch { }
         }
@@ -178,13 +179,14 @@ function Invoke-LogHeapLeakAnalysis {
             foreach ($stamp in @($first,$last)) {
                 if ($null -eq $stamp) { continue }
                 $path = [string]$stamp.File.Path
-                $fileSize = ([IO.FileInfo]::new($path)).Length
+                $content = if ($null -ne $stamp.File.PSObject.Properties['Content']) { ,$stamp.File.Content }
+                $fileSize = if ($null -ne $content) { $content.LongLength } else { ([IO.FileInfo]::new($path)).Length }
                 if ($kind -eq 'ヒストグラム') {
                     if ($fileSize -gt 64MB) { throw 'ヒストグラムの処理上限 (64 MiB) を超えました。' }
-                    $parsed = [JMeterLogHeap.PerfLeakAnalyzer]::ParseHistogram($path)
+                    $parsed = [JMeterLogHeap.PerfLeakAnalyzer]::ParseHistogram($path, $content)
                 } else {
                     if ($fileSize -gt 12GB) { throw 'HPROF ファイルの処理上限 (12 GiB) を超えました。' }
-                    $parsed = [JMeterLogHeap.PerfLeakAnalyzer]::AnalyzeHprof($path,[string[]]@(),2500000)
+                    $parsed = [JMeterLogHeap.PerfLeakAnalyzer]::AnalyzeHprof($path,[string[]]@(),2500000,$false,$content)
                 }
                 $phase = if ($stamp -eq $first) { 'Before' } else { 'After' }
                 if (-not $parsed.Valid) {
@@ -220,42 +222,17 @@ function Invoke-LogHeapLeakAnalysis {
                 TotalBeforeBytes = $totalBefore; TotalAfterBytes = $totalAfter
                 DeltaBytes = $(if ($pair -and $null -ne $totalBefore -and $null -ne $totalAfter) { $totalAfter - $totalBefore } else { $null })
             }
-            $keys = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
-            if ($null -ne $a) { $keys.UnionWith($a.ByClass.Keys) }
-            if ($null -ne $b) { $keys.UnionWith($b.ByClass.Keys) }
-            $results = [Collections.Generic.List[object]]::new()
-            $byteField = if ($kind -eq 'HPROF') { 'ShallowBytes' } else { 'Bytes' }
-            foreach ($class in $keys) {
-                $at = if ($null -ne $a -and $a.ByClass.ContainsKey($class)) { $a.ByClass[$class] }
-                $bt = if ($null -ne $b -and $b.ByClass.ContainsKey($class)) { $b.ByClass[$class] }
-                $entry = if ($bt) { $bt } else { $at }
-                $ac = if ($null -ne $a) { if ($null -ne $at) { [long]$at.Instances } else { 0L } }
-                $bc = if ($null -ne $b) { if ($null -ne $bt) { [long]$bt.Instances } else { 0L } }
-                $ab = if ($null -ne $a) { if ($null -ne $at) { [long]$at.$byteField } else { 0L } }
-                $bb = if ($null -ne $b) { if ($null -ne $bt) { [long]$bt.$byteField } else { 0L } }
-                $dc = if ($pair) { $bc - $ac }
-                $db = if ($pair) { $bb - $ab }
-                $dr = if ($graphPair) { $(if ($null -ne $bt) { [long]$bt.RetainedBytes } else { 0L }) - $(if ($null -ne $at) { [long]$at.RetainedBytes } else { 0L }) }
-                $retAfter = if ($kind -eq 'HPROF' -and $null -ne $bt -and $b.IsDetailedGraph) { [long]$bt.RetainedBytes }
-                            elseif ($kind -eq 'HPROF' -and -not $pair -and $null -ne $at -and $a.IsDetailedGraph) { [long]$at.RetainedBytes }
-                $rank = if ($pair) { [Math]::Max([long]$db,[long]$dr) } else { [Math]::Max([long]$ab,[long]$bb) }
-                if ($pair -and $rank -le 0 -and $dc -le 0) { continue }
-                $classDetail = [string]$entry.Origin
-                $results.Add([pscustomobject]@{ Rank = $rank; DCount = $dc; Class = $class; Program = $entry.ProgramName
-                    AC = $ac; BC = $bc; AB = $ab; BB = $bb; DB = $db; DR = $dr; RetAfter = $retAfter; Detail = $classDetail })
-            }
-            $by = @(@{Expression = {'アプリ / 業務候補' -eq $_.Detail}; Descending = $true},
-                @{Expression = {$_.Rank}; Descending = $true}, @{Expression = {$_.DCount}; Descending = $true}, 'Class')
-            foreach ($r in @($results | Sort-Object -Property $by | Select-Object -First 40)) {
-                $program = [string]$r.Program
-                if ($r.Detail -ne 'アプリ / 業務候補') { $program = '' }
+            $results = if ($kind -eq 'HPROF') { ,([JMeterLogHeap.HeapClassChange]::Hprof($a, $b)) }
+                       else { ,([JMeterLogHeap.HeapClassChange]::Histogram($a, $b)) }
+            foreach ($r in $results) {
+                $program = if ($r.Origin -eq 'アプリ / 業務候補') { $r.ProgramName } else { '' }
                 New-LogHeapDiagnosticRow $ex $kind $(if ($pair) { '増加候補' } else { '大きいクラス（参考）' }) @{
-                    Candidate = $r.Class; Program = $program; ClassFile = (Get-LogHeapClassFileHint $r.Class $program)
-                    SourceFile = $source; Origin = $r.Detail
-                    BeforeCount = $r.AC; AfterCount = $r.BC; DeltaCount = $r.DCount
-                    BeforeBytes = $r.AB; AfterBytes = $r.BB; DeltaBytes = $r.DB
-                    RetainedDeltaBytes = $r.DR; RetainedBytes = $r.RetAfter
-                    Detail = $r.Detail + $(if ($program) { '（クラス名から推定したプログラム名）' } else { '' })
+                    Candidate = $r.ClassName; Program = $program; ClassFile = (Get-LogHeapClassFileHint $r.ClassName $program)
+                    SourceFile = $source; Origin = $r.Origin
+                    BeforeCount = $r.BeforeCount; AfterCount = $r.AfterCount; DeltaCount = $r.DeltaCount
+                    BeforeBytes = $r.BeforeBytes; AfterBytes = $r.AfterBytes; DeltaBytes = $r.DeltaBytes
+                    RetainedDeltaBytes = $r.RetainedDeltaBytes; RetainedBytes = $r.RetainedBytes
+                    Detail = $r.Origin + $(if ($program) { '（クラス名から推定したプログラム名）' } else { '' })
                 }
             }
             if ($pair -and $results.Count -eq 0) {
@@ -509,6 +486,7 @@ function Add-LogHeapGcConsistencyRows {
         $meta = [pscustomobject]@{
             Verdict = $verdict
             Windows = $windows
+            Overlap = @($windows | Where-Object { $_.Overlap }).Count -gt 0
             Incomplete = $(if ($null -ne $taskEvidence) { [bool]$taskEvidence.Incomplete } else { $false })
             CaptureDisplay = @($captureDisplay.ToArray())
             PrimaryOffset = $primaryOffset
@@ -544,9 +522,11 @@ function Join-LogHeapGcWindows {
         $mxMb = if ($null -ne $w.PSObject.Properties['MaxHeapAfterMb']) { [double]$w.MaxHeapAfterMb } else { [double]::NaN }
         $cpMb = if ($null -ne $w.PSObject.Properties['HeapCapacityMb']) { [double]$w.HeapCapacityMb } else { [double]::NaN }
 
-        if ($null -ne $last -and $last.Utc -eq $w.Utc -and $last.LocalOffset -eq $w.LocalOffset -and
+        if ($null -ne $last -and $w.First -le $last.Last -and $last.Utc -eq $w.Utc -and $last.LocalOffset -eq $w.LocalOffset -and
             $null -ne $last.Boot -and $null -ne $w.Boot -and
             [Math]::Abs($w.Boot - $last.Boot) -le [TimeSpan]::FromSeconds(3).Ticks) {
+            # 同一の GC 記録が両方のログに含まれる可能性がある。件数は行数として示す。
+            $last.Overlap = $true
             $last.Last = [Math]::Max($last.Last,$w.Last)
             $last.GcCount += $gcCnt
             $last.FullGcCount += $fullCnt
@@ -560,7 +540,7 @@ function Join-LogHeapGcWindows {
         }
         if ($null -ne $last) { $last }
         $last = [pscustomobject]@{
-            First = $w.First; Last = $w.Last; Utc = $w.Utc; LocalOffset = $w.LocalOffset; Boot = $w.Boot
+            First = $w.First; Last = $w.Last; Utc = $w.Utc; LocalOffset = $w.LocalOffset; Boot = $w.Boot; Overlap = $false
             GcCount = $gcCnt; FullGcCount = $fullCnt; EvacFailCount = $evacCnt
             FirstHeapAfterMb = $fMb; LastHeapAfterMb = $lMb; MinHeapAfterMb = $mnMb; MaxHeapAfterMb = $mxMb; HeapCapacityMb = $cpMb
         }
@@ -597,130 +577,18 @@ function Get-LogHeapReportSummary {
         if ($gcCounts.ContainsKey($status)) { $gcCounts[$status]++ }
     }
 
-    $programs = [Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
-    $held = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
-    $candidateRows = 0
-    foreach ($row in $Rows) {
-        if ($row.Status -eq '増加候補') { $candidateRows++ }
-        if (-not $row.Program) { continue }
-        $key = Get-LogHeapGcKey $row.Service $row.Container $row.TaskId
-        $pairKey = $key + "`t" + $row.Evidence
-        if (-not $targets.ContainsKey($pairKey) -or $targets[$pairKey] -ne 3) { continue }
-        $gcStatus = if ($gc.ContainsKey($key)) { $gc[$key] } else { '照合不可' }
-        $isStatic = $row.Status -like 'Static 保持元*' -and $row.Evidence -eq 'HPROF'
-        $metric = ''; $value = 0L; $strength = 0
-        if ($isStatic -and [long]$row.RetainedDeltaBytes -gt 0) {
-            $metric = '保持サイズ（推定）'; $value = [long]$row.RetainedDeltaBytes; $strength = 4
-        } elseif ($row.Status -eq '増加候補') {
-            if ($row.Evidence -eq 'HPROF' -and [long]$row.RetainedDeltaBytes -gt 0) {
-                $metric = '保持サイズ（推定）'; $value = [long]$row.RetainedDeltaBytes; $strength = 3
-            } elseif ([long]$row.DeltaBytes -gt 0) {
-                $metric = if ($row.Evidence -eq 'HPROF') { '浅いサイズ（推定）' } else { '浅いサイズ（実測）' }
-                $value = [long]$row.DeltaBytes; $strength = 2
-            } elseif ([long]$row.DeltaCount -gt 0) {
-                $metric = '個数'; $value = [long]$row.DeltaCount; $strength = 1
-            }
-        }
-        if ($strength -eq 0) { continue }
-        $programKey = $key + "`t" + $row.Program
-        if ($gcStatus -eq '不一致') { [void]$held.Add($programKey); continue }
-        $group = $null
-        if (-not $programs.TryGetValue($programKey, [ref]$group)) {
-            $group = [pscustomobject]@{ Row = $row; Strength = 0; Value = 0L; Metric = ''; Gc = $gcStatus
-                Sources = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal) }
-            $programs.Add($programKey, $group)
-        }
-        [void]$group.Sources.Add([string]$row.Evidence)
-        if ($strength -gt $group.Strength -or ($strength -eq $group.Strength -and (
-            $value -gt $group.Value -or ($value -eq $group.Value -and
-                [StringComparer]::Ordinal.Compare(($row.Evidence + $row.Candidate), ($group.Row.Evidence + $group.Row.Candidate)) -lt 0)))) {
-            $group.Row = $row; $group.Strength = $strength; $group.Value = $value; $group.Metric = $metric
-        }
-    }
-
-    $ranked = @($programs.Values | Sort-Object -Property @{ Expression = { $_.Strength }; Descending = $true },
-        @{ Expression = { $_.Gc -eq '一致' }; Descending = $true }, @{ Expression = { $_.Value }; Descending = $true },
-        @{ Expression = { $_.Row.Program } }, @{ Expression = { $_.Row.Service } }, @{ Expression = { $_.Row.Container } }, @{ Expression = { $_.Row.TaskId } })
-    [pscustomobject]@{ TargetCount = $targets.Count; Pairs = $pairs; Single = $single; Unavailable = $unavailable
-        CandidateRows = $candidateRows; Gc = $gcCounts; Held = $held.Count; ProgramCount = $ranked.Count
-        Programs = @($ranked | Select-Object -First 5) }
-}
-
-function Build-LogHeapReportModel {
-    param(
-        [AllowEmptyCollection()][object[]]$Rows,
-        $GcJvms = $null
-    )
-    $summary = Get-LogHeapReportSummary -Rows $Rows
-
-    # タスク単位の GC分析結果マップ (-Section gc が同時有効な場合に連携)
-    $gcJvmMap = [Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
-    if ($null -ne $GcJvms) {
-        $jvmList = if ($GcJvms -is [System.Collections.IDictionary]) { @($GcJvms.Values) } else { @($GcJvms) }
-        foreach ($j in $jvmList) {
-            if ($null -eq $j) { continue }
-            $jk = Get-LogHeapGcKey ([string]$j.Service) ([string]$j.Container) ([string]$j.Task)
-            if (-not $gcJvmMap.ContainsKey($jk)) { $gcJvmMap[$jk] = $j }
-        }
-    }
-
-    # タスク × 採取方法の状態、全体サイズ推移、GC照合行を整理
-    $gcStatusByTask = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
-    $gcRowByTask = [Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
-    $pairStateByKind = [Collections.Generic.Dictionary[string,int]]::new([StringComparer]::Ordinal)
-    $pairSummaryByTask = [Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
-    $taskInfoByKey = [Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
-    $pathHintsByProgram = [Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
-
-    foreach ($row in $Rows) {
-        $tk = Get-LogHeapGcKey $row.Service $row.Container $row.TaskId
-        if (-not $taskInfoByKey.ContainsKey($tk)) {
-            $taskInfoByKey[$tk] = [pscustomobject]@{ Service = $row.Service; Container = $row.Container; TaskId = $row.TaskId }
-        }
-        if ($row.Evidence -eq '照合') {
-            $gcStatusByTask[$tk] = ([string]$row.Status) -replace '^GC照合: ', ''
-            $gcRowByTask[$tk] = $row
-            continue
-        }
-        $state = switch ($row.Status) {
-            '前後比較（取得元未照合）' { 3 }
-            '単一時点の参考' { 2 }
-            { $_ -in @('比較不可','読込不可','処理不可') } { 1 }
-        }
-        if ($null -ne $state) {
-            $kk = $tk + "`t" + $row.Evidence
-            if (-not $pairStateByKind.ContainsKey($kk) -or $pairStateByKind[$kk] -lt $state) { $pairStateByKind[$kk] = $state }
-            if ($state -eq 3 -and $null -ne $row.DeltaBytes) {
-                if (-not $pairSummaryByTask.ContainsKey($tk)) { $pairSummaryByTask[$tk] = @{} }
-                $pairSummaryByTask[$tk][$row.Evidence] = [pscustomobject]@{
-                    TotalBefore = $row.TotalBeforeBytes; TotalAfter = $row.TotalAfterBytes; DeltaBytes = [long]$row.DeltaBytes
-                }
-            }
-        }
-        # プログラム別の代表参照経路 (Static保持元 / 支配オブジェクト / 大規模コレクション) を集約
-        if ($row.Program -and $row.PathToRoot) {
-            $pk = $tk + "`t" + $row.Program
-            $retVal = if ($null -ne $row.RetainedDeltaBytes -and [long]$row.RetainedDeltaBytes -gt 0) { [long]$row.RetainedDeltaBytes }
-                      elseif ($null -ne $row.RetainedBytes) { [long]$row.RetainedBytes } else { 0L }
-            if (-not $pathHintsByProgram.ContainsKey($pk) -or $retVal -gt $pathHintsByProgram[$pk].RetVal) {
-                $pathHintsByProgram[$pk] = [pscustomobject]@{
-                    Kind = $row.Status; Candidate = $row.Candidate; Path = [string]$row.PathToRoot; RetVal = $retVal
-                }
-            }
-        }
-    }
-
-    # --- セクション 2: 優先調査プログラム・クラスファイル一覧 (上位15件 + 保留分) ---
     $progMap = [Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
     $heldMap = [Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
     $appCandCountByTask = [Collections.Generic.Dictionary[string,int]]::new([StringComparer]::Ordinal)
 
+    $candidateRows = 0
     foreach ($row in $Rows) {
+        if ($row.Status -eq '増加候補') { $candidateRows++ }
         if (-not $row.Program) { continue }
         $tk = Get-LogHeapGcKey $row.Service $row.Container $row.TaskId
         $kk = $tk + "`t" + $row.Evidence
-        if (-not $pairStateByKind.ContainsKey($kk) -or $pairStateByKind[$kk] -ne 3) { continue }
-        $gcSt = if ($gcStatusByTask.ContainsKey($tk)) { $gcStatusByTask[$tk] } else { '照合不可' }
+        if (-not $targets.ContainsKey($kk) -or $targets[$kk] -ne 3) { continue }
+        $gcSt = if ($gc.ContainsKey($tk)) { $gc[$tk] } else { '照合不可' }
         $isStatic = $row.Status -like 'Static 保持元*' -and $row.Evidence -eq 'HPROF'
         $metric = ''; $value = 0L; $strength = 0
         if ($isStatic -and $null -ne $row.RetainedDeltaBytes -and [long]$row.RetainedDeltaBytes -gt 0) {
@@ -766,6 +634,70 @@ function Build-LogHeapReportModel {
         @{ Expression = { $_.Row.Program } }, @{ Expression = { $_.Row.Service } }, @{ Expression = { $_.Row.Container } }, @{ Expression = { $_.Row.TaskId } })
     $sortedHeld = @($heldMap.Values | Sort-Object -Property @{ Expression = { $_.Strength }; Descending = $true },
         @{ Expression = { $_.Value }; Descending = $true }, @{ Expression = { $_.Row.Program } })
+    [pscustomobject]@{ TargetCount = $targets.Count; Pairs = $pairs; Single = $single; Unavailable = $unavailable
+        CandidateRows = $candidateRows; Gc = $gcCounts; Held = $sortedHeld.Count; ProgramCount = $sortedActive.Count
+        Programs = @($sortedActive | Select-Object -First 5)
+        RankedPrograms = $sortedActive; HeldPrograms = $sortedHeld
+        GcStatusByTask = $gc; AppCandCountByTask = $appCandCountByTask }
+}
+
+function Build-LogHeapReportModel {
+    param(
+        [AllowEmptyCollection()][object[]]$Rows,
+        $GcJvms = $null
+    )
+    $summary = Get-LogHeapReportSummary -Rows $Rows
+
+    # タスク単位の GC分析結果マップ (-Section gc が同時有効な場合に連携)
+    $gcJvmMap = [Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
+    if ($null -ne $GcJvms) {
+        $jvmList = if ($GcJvms -is [System.Collections.IDictionary]) { @($GcJvms.Values) } else { @($GcJvms) }
+        foreach ($j in $jvmList) {
+            if ($null -eq $j) { continue }
+            $jk = Get-LogHeapGcKey ([string]$j.Service) ([string]$j.Container) ([string]$j.Task)
+            if (-not $gcJvmMap.ContainsKey($jk)) { $gcJvmMap[$jk] = $j }
+        }
+    }
+
+    # タスク × 採取方法の状態、全体サイズ推移、GC照合行を整理
+    $gcStatusByTask = $summary.GcStatusByTask
+    $gcRowByTask = [Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
+    $pairSummaryByTask = [Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
+    $taskInfoByKey = [Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
+    $pathHintsByProgram = [Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
+
+    foreach ($row in $Rows) {
+        $tk = Get-LogHeapGcKey $row.Service $row.Container $row.TaskId
+        if (-not $taskInfoByKey.ContainsKey($tk)) {
+            $taskInfoByKey[$tk] = [pscustomobject]@{ Service = $row.Service; Container = $row.Container; TaskId = $row.TaskId }
+        }
+        if ($row.Evidence -eq '照合') {
+            $gcRowByTask[$tk] = $row
+            continue
+        }
+        if ($row.Status -eq '前後比較（取得元未照合）' -and $null -ne $row.DeltaBytes) {
+            if (-not $pairSummaryByTask.ContainsKey($tk)) { $pairSummaryByTask[$tk] = @{} }
+            $pairSummaryByTask[$tk][$row.Evidence] = [pscustomobject]@{
+                TotalBefore = $row.TotalBeforeBytes; TotalAfter = $row.TotalAfterBytes; DeltaBytes = [long]$row.DeltaBytes
+            }
+        }
+        # プログラム別の代表参照経路 (Static保持元 / 支配オブジェクト / 大規模コレクション) を集約
+        if ($row.Program -and $row.PathToRoot) {
+            $pk = $tk + "`t" + $row.Program
+            $retVal = if ($null -ne $row.RetainedDeltaBytes -and [long]$row.RetainedDeltaBytes -gt 0) { [long]$row.RetainedDeltaBytes }
+                      elseif ($null -ne $row.RetainedBytes) { [long]$row.RetainedBytes } else { 0L }
+            if (-not $pathHintsByProgram.ContainsKey($pk) -or $retVal -gt $pathHintsByProgram[$pk].RetVal) {
+                $pathHintsByProgram[$pk] = [pscustomobject]@{
+                    Kind = $row.Status; Candidate = $row.Candidate; Path = [string]$row.PathToRoot; RetVal = $retVal
+                }
+            }
+        }
+    }
+
+    # --- セクション 2: 優先調査プログラム・クラスファイル一覧 (上位15件 + 保留分) ---
+    $sortedActive = $summary.RankedPrograms
+    $sortedHeld = $summary.HeldPrograms
+    $appCandCountByTask = $summary.AppCandCountByTask
 
     $priorityList = [Collections.Generic.List[object]]::new()
     $rankNo = 0
@@ -854,16 +786,18 @@ function Build-LogHeapReportModel {
                 }
             }
             if ($meta.Windows.Count -gt 3) { $winLines.Add(('…他 {0} 区間（計 {1} 区間）' -f ($meta.Windows.Count - 3), $meta.Windows.Count)) }
-            if ($meta.Windows.Count -gt 1) { $restartNote = ('JVM 再起動／ログ断絶あり（{0} 区間）' -f $meta.Windows.Count) }
+            if ($meta.Windows.Count -gt 1) { $restartNote = ('GC の記録が {0} 区間に分かれています' -f $meta.Windows.Count) }
         } else {
-            $winLines.Add('該当タスクの時刻付き gc.log なし')
+            $winLines.Add('時刻を確認できる GC 記録なし')
         }
         $gcWinText = $winLines.ToArray() -join "`n"
 
         # gc.log ヒープ推移
         $gcHeapText = '-'
         $gcHeapGrowing = $false
-        if ($null -ne $meta -and $meta.GcCount -gt 0 -and -not [double]::IsNaN($meta.FirstHeapAfterMb) -and -not [double]::IsNaN($meta.LastHeapAfterMb)) {
+        $hasMeasuredHeap = $null -ne $meta -and $meta.GcCount -gt 0 -and -not [double]::IsNaN($meta.FirstHeapAfterMb) -and -not [double]::IsNaN($meta.LastHeapAfterMb)
+        $canCompareHeap = $hasMeasuredHeap -and $meta.GcCount -ge 2 -and $meta.Windows.Count -eq 1 -and -not $meta.Incomplete -and -not $meta.Overlap
+        if ($canCompareHeap) {
             $diffMb = $meta.LastHeapAfterMb - $meta.FirstHeapAfterMb
             $signMb = if ($diffMb -gt 0) { '+' } else { '' }
             $gcHeapText = ('{0:N1} → {1:N1} MB ({2}{3:N1} MB)' -f $meta.FirstHeapAfterMb, $meta.LastHeapAfterMb, $signMb, $diffMb)
@@ -874,24 +808,27 @@ function Build-LogHeapReportModel {
                 }
             }
             if ($diffMb -ge 20.0) { $gcHeapGrowing = $true; $gcHeapGrowingTasks++ }
+        } elseif ($hasMeasuredHeap) {
+            $gcHeapText = if ($meta.GcCount -eq 1) { '{0:N1} MB（測定は 1 点のみ）' -f $meta.FirstHeapAfterMb }
+                          else { '最小 {0:N1} / 最大 {1:N1} MB（記録区間の分断・重複または未読部分があるため差分なし）' -f $meta.MinHeapAfterMb, $meta.MaxHeapAfterMb }
         } elseif ($null -ne $gcJvm -and $null -ne $gcJvm.Stats -and -not [double]::IsNaN($gcJvm.Stats.HaMin)) {
-            $gcHeapText = ('最小 {0:N1} / 最大 {1:N1} MB' -f $gcJvm.Stats.HaMin, $gcJvm.Stats.HaMax)
+            $gcHeapText = ('GC分析の対象期間内で最小 {0:N1} / 最大 {1:N1} MB' -f $gcJvm.Stats.HaMin, $gcJvm.Stats.HaMax)
         }
 
         # gc.log 異常・GC分析リーク判定との連携
         $gcCondParts = [Collections.Generic.List[string]]::new()
         $hasFull = $false
         if ($null -ne $meta -and $meta.GcCount -gt 0) {
-            $gcCondParts.Add(('GC {0:N0} 回 / Full GC {1:N0} 回' -f $meta.GcCount, $meta.FullGcCount))
+            $gcCondParts.Add(('ヒープ使用量を含む GC 記録 {0:N0} 行（うち Full GC {1:N0} 行）' -f $meta.GcCount, $meta.FullGcCount))
+            if ($meta.Overlap) { $gcCondParts.Add('記録区間が重なるため、同じ GC を複数行に数えている可能性があります。') }
             if ($meta.FullGcCount -gt 0) { $hasFull = $true; $gcFullGcTasks++ }
-            if ($meta.EvacFailCount -gt 0) { $gcCondParts.Add(('退避失敗 {0:N0} 回' -f $meta.EvacFailCount)) }
         }
+        if ($null -ne $meta -and $meta.EvacFailCount -gt 0) { $gcCondParts.Add(('退避失敗に関する記録 {0:N0} 行' -f $meta.EvacFailCount)) }
         if ($null -ne $gcJvm -and $null -ne $gcJvm.Leak) {
-            $gcCondParts.Add(('GC分析判定: ' + [string]$gcJvm.Leak.Short))
-            if ($gcJvm.Leak.Status -ceq 'Leak' -or $gcJvm.Leak.Status -ceq 'Sign') { $gcHeapGrowing = $true }
+            $gcCondParts.Add(('GC分析判定（指定期間）: ' + [string]$gcJvm.Leak.Short))
         }
         if ($restartNote) { $gcCondParts.Add($restartNote) }
-        $gcStatusText = if ($gcCondParts.Count -gt 0) { $gcCondParts.ToArray() -join "`n" } else { 'gc.log 記録なし' }
+        $gcStatusText = if ($gcCondParts.Count -gt 0) { $gcCondParts.ToArray() -join "`n" } else { 'ヒープ使用量を含む GC 記録なし' }
 
         # ヒープ前後差分サマリー
         $diffParts = [Collections.Generic.List[string]]::new()
@@ -910,9 +847,10 @@ function Build-LogHeapReportModel {
         # 整合性評価 & 突き合わせ所見
         $consLabel = switch ($verdict) {
             '一致' {
-                if ($gcHeapGrowing -or $hasFull) { '時刻一致・GC増加/異常あり' }
-                elseif ($null -ne $meta -and $meta.GcCount -gt 0) { '時刻一致・GC安定推移' }
-                else { '時刻一致（ヒープ値なし）' }
+                if ($gcHeapGrowing) { '時刻一致・ヒープ増加' }
+                elseif ($hasFull) { '時刻一致・Full GC あり' }
+                elseif (-not $canCompareHeap) { '時刻一致・推移は判定不可' }
+                else { '時刻一致・差分を参照' }
             }
             '要確認' { '時刻要確認（再起動/基準差）' }
             '不一致' { '時刻不一致（比較対象外）' }
@@ -922,19 +860,17 @@ function Build-LogHeapReportModel {
         $crossNoteParts = [Collections.Generic.List[string]]::new()
         switch ($verdict) {
             '一致' {
-                $crossNoteParts.Add('採取ファイルの前後期間と gc.log の観測期間が整合しています。')
-                if ($gcHeapGrowing -and $appCnt -gt 0) {
-                    $crossNoteParts.Add('gc.log 上でも GC 後ヒープの増加傾向が確認されており、ヒープ採取のアプリ増加候補と整合します。優先的にコード調査を行ってください。')
-                } elseif ($hasFull) {
-                    $crossNoteParts.Add('gc.log に Full GC が記録されています。ヒープ圧迫との関連を「GC分析」「GC所見」とあわせて確認してください。')
-                } elseif ($appCnt -gt 0) {
-                    $crossNoteParts.Add('gc.log のヒープ推移は比較的安定していますが、アプリクラスの増加候補があります。一時的なキャッシュ増加か単調増加かを確認してください。')
-                } else {
-                    $crossNoteParts.Add('gc.log・ヒープ採取ともに顕著な増加兆候は限定的です。')
+                $crossNoteParts.Add('採取の前後を結ぶ期間と GC の記録期間に重なりがあります。')
+                if ($gcHeapGrowing) {
+                    $crossNoteParts.Add('GC 後のヒープ使用量が最初の測定から最後の測定までに 20 MB 以上増えました。同じ負荷条件で増加が続くか確認してください。')
+                } elseif (-not $canCompareHeap) {
+                    $crossNoteParts.Add('連続した区間の比較可能な測定値が不足しているため、ヒープ使用量の推移は判断できません。')
                 }
+                if ($hasFull) { $crossNoteParts.Add('Full GC の前後でヒープ使用量がどれだけ減ったかを gc.log で確認してください。') }
+                if ($appCnt -gt 0) { $crossNoteParts.Add('増加したクラスと保持元をセクション 2、4、5 で確認してください。') }
             }
             '要確認' {
-                $crossNoteParts.Add('時刻基準（UTC オフセット不明）・JVM 再起動・採取時刻差（30分以上）等の理由で厳密な連続性を確認できませんでした。採取時のログと時刻を手動確認してください。')
+                $crossNoteParts.Add('時刻や記録の連続性を確認できません。採取時刻、UTC との時差、GC 記録の空白、JVM の再起動の有無を確認してください。')
             }
             '不一致' {
                 $crossNoteParts.Add('採取ファイルの前後区間と gc.log の観測期間が重なっていません（または Before が After 以後）。別試験・別タスクのファイルが混在していないか確認してください。')
@@ -1045,18 +981,18 @@ function Build-LogHeapReportModel {
         $overallText = ('【要確認】アプリ／業務クラスの増加候補が {0} 件ありますが、gc.log との時刻照合が「不一致」のため判定保留としました。先に採取時刻と対象タスク・JVM を確認してください。' -f $summary.Held)
     } elseif ($summary.Pairs -eq 0) {
         $overallAlert = $true
-        $overallText = '【比較不可】有効な前後ペア（Before / After）が揃わなかったため、増加差分によるリーク候補の判定ができませんでした。単一時点の参考データまたは読込エラー内容を下部で確認してください。'
+        $overallText = '【比較不可】試験前後のデータがそろわず、増加量を計算できませんでした。セクション 5 で採取状況と読み込み結果を確認してください。'
     } else {
-        $overallText = '【増加候補なし】前後比較できた対象において、優先調査対象となるアプリ／業務クラスの増加候補は検出されませんでした（※ 採取条件や試験時間によってはリークがない証明にはなりません）。'
+        $overallText = '【増加候補なし】比較できた範囲では、優先的に調べるアプリケーションのクラスは見つかりませんでした。今回の結果だけでメモリリークの可能性は除外できません。'
     }
 
-    $captureStatusText = ('対象タスク数: {0} タスク ／ 採取組数（タスク × 採取方法）: {1} 組（前後比較成立: {2} 組 ／ 片側のみ参考: {3} 組 ／ 読込・比較不可: {4} 組） ／ クラス増加候補: {5:N0} 行' -f
+    $captureStatusText = ('対象タスク数: {0} タスク ／ 採取組数（タスク × 採取方法）: {1} 組（前後比較成立: {2} 組 ／ 片側のみ参考: {3} 組 ／ 読込・比較不可: {4} 組） ／ 掲載したクラス増加候補: {5:N0} 行（各組上位 40 件まで）' -f
         $taskInfoByKey.Count, $summary.TargetCount, $summary.Pairs, $summary.Single, $summary.Unavailable, $summary.CandidateRows)
 
     $gcOverviewText = ('タスク単位の時刻整合: 一致 {0} 件 ／ 要確認 {1} 件 ／ 不一致 {2} 件 ／ 照合不可 {3} 件' -f
         $summary.Gc['一致'], $summary.Gc['要確認'], $summary.Gc['不一致'], $summary.Gc['照合不可'])
     if ($gcHeapGrowingTasks -gt 0 -or $gcFullGcTasks -gt 0) {
-        $gcOverviewText += ("`n同じタスクの gc.log 観測で、GC後ヒープの増加傾向（+20 MB以上）が {0} タスク、Full GC 発生が {1} タスク確認されています。セクション 3 で詳細を突き合わせてください。" -f $gcHeapGrowingTasks, $gcFullGcTasks)
+        $gcOverviewText += ("`nGC 後のヒープ使用量が最初と最後の測定で 20 MB 以上増えたタスクは {0} 件、Full GC の記録があるタスクは {1} 件です。セクション 3 に測定範囲と結果を示します。" -f $gcHeapGrowingTasks, $gcFullGcTasks)
     } else {
         $gcOverviewText += "`n時刻「一致」は採取時刻と gc.log 観測期間の整合を示すものであり、同一 JVM やリーク確定の証明ではありません。詳細はセクション 3 を確認してください。"
     }
@@ -1064,14 +1000,14 @@ function Build-LogHeapReportModel {
     $actionBullets = [Collections.Generic.List[string]]::new()
     if ($staticHitCount -gt 0) {
         $sTop = @($sortedActive | Where-Object { $_.Strength -eq 4 } | Select-Object -First 1)[0]
-        $actionBullets.Add(('【最優先】Static 保持元（{0}）の保持サイズが増加しています。セクション 2 の `.class` / `.java` 候補とセクション 4 の参照経路（Path to Root）から、static コレクション・キャッシュの上限や解放漏れをソースコードで確認してください。' -f $sTop.Row.Candidate))
+        $actionBullets.Add(('【最優先】Static 保持元（{0}）の保持サイズが増加しています。セクション 2 の .class / .java の候補とセクション 4 の参照経路（Path to Root）から、static コレクション・キャッシュの上限や解放漏れをソースコードで確認してください。' -f $sTop.Row.Candidate))
     } elseif ($activeCount -gt 0) {
         $actionBullets.Add('セクション 2 の優先調査プログラム・クラスファイル一覧の上位から順に、キャッシュ・セッション・ThreadLocal・コレクション等の保持ロジックを確認してください。')
     }
     if ($summary.Held -gt 0 -or $summary.Gc['不一致'] -gt 0 -or $summary.Gc['要確認'] -gt 0) {
         $actionBullets.Add('gc.log 照合で「不一致」または「要確認」のタスクがあります。セクション 3 で採取ファイルの時刻と gc.log の観測期間（現地時刻）を見比べ、別試験・JVM再起動を跨いだ採取でないか確認してください。')
     }
-    $actionBullets.Add('増加候補は一時的なウォームアップやキャッシュ充填でも発生します。同一タスク・同一条件で試験時間を延ばした際に単調増加し続けるか（および GC分析の増加傾向と一致するか）を確認してください。')
+    $actionBullets.Add('起動直後やキャッシュへの初回登録時には、メモリ使用量が一時的に増えます。同じタスク・同じ負荷で試験を延長し、ウォームアップ後も GC 後の使用量が増え続けるか確認してください。')
     $actionText = @(for ($i = 0; $i -lt $actionBullets.Count; $i++) { '{0}. {1}' -f ($i + 1), $actionBullets[$i] }) -join "`n"
 
     $premiseText = '・本シートの前後比較はログの集計期間指定とは独立して、perf フォルダ内の採取ファイル（jcmd GC.class_histogram / GC.heap_dump）を同一タスク単位で突き合わせています。' + "`n" +

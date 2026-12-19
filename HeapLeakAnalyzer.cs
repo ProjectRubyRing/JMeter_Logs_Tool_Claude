@@ -122,6 +122,75 @@ public class PerfLeakHprofResult {
     public Dictionary<string, int> DuplicateLoadedClasses;
 }
 
+// Only the displayed candidates need to cross the PowerShell boundary.
+public sealed class HeapClassChange {
+    public string ClassName, Origin, ProgramName;
+    public long? BeforeCount, AfterCount, DeltaCount;
+    public long? BeforeBytes, AfterBytes, DeltaBytes;
+    public long? RetainedBytes, RetainedDeltaBytes;
+    private long rank;
+
+    private static int Compare(HeapClassChange x, HeapClassChange y) {
+        int cmp = (y.Origin == "アプリ / 業務候補").CompareTo(x.Origin == "アプリ / 業務候補");
+        if (cmp == 0) cmp = y.rank.CompareTo(x.rank);
+        if (cmp == 0) cmp = Nullable.Compare(y.DeltaCount, x.DeltaCount);
+        if (cmp == 0) cmp = StringComparer.CurrentCultureIgnoreCase.Compare(x.ClassName, y.ClassName);
+        return cmp != 0 ? cmp : StringComparer.Ordinal.Compare(x.ClassName, y.ClassName);
+    }
+
+    private static List<HeapClassChange> SelectTop<T>(Dictionary<string,T> before, Dictionary<string,T> after,
+            Func<T,string> origin, Func<T,string> program, Func<T,long> count, Func<T,long> bytes,
+            Func<T,long> retained, bool graphPair) where T : class {
+        const int limit = 40;
+        var best = new List<HeapClassChange>(limit + 1);
+        var comparer = new ChangeComparer();
+        bool pair = before != null && after != null;
+        // A class found only in Before cannot have a positive delta. For a single
+        // capture, keep missing values null (different from zero in a valid pair).
+        foreach (var item in after ?? before) {
+            T previous = null;
+            if (pair) before.TryGetValue(item.Key, out previous);
+            else if (after == null) previous = item.Value;
+            long? ac = before == null ? (long?)null : previous == null ? 0 : count(previous);
+            long? ab = before == null ? (long?)null : previous == null ? 0 : bytes(previous);
+            long? bc = after == null ? (long?)null : count(item.Value);
+            long? bb = after == null ? (long?)null : bytes(item.Value);
+            long? held = retained == null ? (long?)null : retained(item.Value);
+            long? growth = graphPair ? held - (previous == null ? 0 : retained(previous)) : null;
+            long rank = pair ? Math.Max((bb - ab).Value, growth.GetValueOrDefault()) : (bb ?? ab).Value;
+            if (pair && rank <= 0 && bc <= ac) continue;
+            var row = new HeapClassChange {
+                ClassName = item.Key, Origin = origin(item.Value), ProgramName = program(item.Value),
+                BeforeCount = ac, AfterCount = bc, DeltaCount = bc - ac,
+                BeforeBytes = ab, AfterBytes = bb, DeltaBytes = bb - ab,
+                RetainedBytes = held, RetainedDeltaBytes = growth, rank = rank
+            };
+            if (best.Count == limit && Compare(row, best[limit-1]) >= 0) continue;
+            int pos = best.BinarySearch(row, comparer);
+            best.Insert(~pos, row);
+            if (best.Count > limit) best.RemoveAt(limit);
+        }
+        return best;
+    }
+
+    sealed class ChangeComparer : IComparer<HeapClassChange> {
+        public int Compare(HeapClassChange x, HeapClassChange y) { return HeapClassChange.Compare(x, y); }
+    }
+
+    public static List<HeapClassChange> Histogram(PerfLeakHistoResult before, PerfLeakHistoResult after) {
+        return SelectTop(before == null ? null : before.ByClass, after == null ? null : after.ByClass,
+            x => x.Origin, x => x.ProgramName, x => x.Instances, x => x.Bytes, null, false);
+    }
+
+    public static List<HeapClassChange> Hprof(PerfLeakHprofResult before, PerfLeakHprofResult after) {
+        Func<PerfLeakClassStat,long> retained = null;
+        if ((after ?? before).IsDetailedGraph) retained = x => x.RetainedBytes;
+        return SelectTop(before == null ? null : before.ByClass, after == null ? null : after.ByClass,
+            x => x.Origin, x => x.ProgramName, x => x.Instances, x => x.ShallowBytes, retained,
+            before != null && after != null && before.IsDetailedGraph && after.IsDetailedGraph);
+    }
+}
+
 public static class PerfLeakAnalyzer {
     static readonly Regex HistoHeaderRe = new Regex(@"^\s*num\s+#instances\s+#bytes\b", RegexOptions.Compiled);
     static readonly Regex HistoRowRe = new Regex(@"^\s*(\d+):\s+(\d+)\s+(\d+)\s+(\S+)(?:\s+\(([^)]+)\))?\s*$", RegexOptions.Compiled);
@@ -272,6 +341,10 @@ public static class PerfLeakAnalyzer {
     static readonly Regex HistoSeparatorRe = new Regex(@"^\s*-+\s*$", RegexOptions.Compiled);
 
     public static PerfLeakHistoResult ParseHistogram(string path) {
+        return ParseHistogram(path, null);
+    }
+
+    public static PerfLeakHistoResult ParseHistogram(string path, byte[] content) {
         PerfLeakHistoResult res = new PerfLeakHistoResult();
         res.Path = path;
         res.Valid = false;
@@ -285,7 +358,7 @@ public static class PerfLeakAnalyzer {
             bool sawPid = false;
             long sumInst = 0;
             long sumBytes = 0;
-            using (StreamReader sr = new StreamReader(path, Encoding.UTF8, true)) {
+            using (StreamReader sr = new StreamReader(OpenCapture(path, content), Encoding.UTF8, true)) {
                 string line;
                 while ((line = sr.ReadLine()) != null) {
                     if (string.IsNullOrWhiteSpace(line)) continue;
@@ -409,9 +482,9 @@ public static class PerfLeakAnalyzer {
             for (int i = 0; i < count; i++) c = (c >> 8) ^ CrcTable[(c ^ _buf[i]) & 255];
             _crc = c;
         }
-        public void BeginGzipVerification(string path) {
+        public void BeginGzipVerification(string path, byte[] content) {
             _verifyGzip = true;
-            using (var file = File.OpenRead(path))
+            using (var file = OpenCapture(path, content))
             using (var raw = new BinaryReader(file)) {
                 if (file.Length < 18) throw new InvalidDataException("gzip トレーラーがありません");
                 file.Seek(-8, SeekOrigin.End);
@@ -470,10 +543,11 @@ public static class PerfLeakAnalyzer {
             BytesRead = 0;
         }
 
+        const long MaxBytes = 12L * 1024L * 1024L * 1024L;
         bool Fill() {
             _pos = 0;
             _len = _s.Read(_buf, 0, _buf.Length);
-            if (BytesRead + _len > 12L * 1024L * 1024L * 1024L)
+            if (BytesRead + _len > MaxBytes)
                 throw new InvalidDataException("HPROF の展開後サイズが処理上限 (12 GiB) を超えました");
             UpdateCrc(_len);
             return _len > 0;
@@ -541,6 +615,9 @@ public static class PerfLeakAnalyzer {
 
         public void Skip(long count) {
             if (count <= 0) return;
+            // Skip can bypass Fill for both seekable input and compressed payloads.
+            if (count > MaxBytes - BytesRead)
+                throw new InvalidDataException("HPROF の展開後サイズが処理上限 (12 GiB) を超えました");
             long rem = count;
             int avail = _len - _pos;
             if (avail > 0) {
@@ -586,19 +663,23 @@ public static class PerfLeakAnalyzer {
         }
     }
 
-    static bool IsGzipFile(string path) {
-        using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read)) {
-            int b1 = fs.ReadByte();
-            int b2 = fs.ReadByte();
-            return b1 == 0x1F && b2 == 0x8B;
-        }
+    // Each analysis pass needs an independent cursor, including the gzip trailer check.
+    static Stream OpenCapture(string path, byte[] content) {
+        if (content != null) return new MemoryStream(content, false);
+        return new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 262144, FileOptions.SequentialScan);
     }
 
-    static Stream OpenHprofStream(string path, out bool isGzip) {
-        isGzip = IsGzipFile(path);
-        FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 262144, FileOptions.SequentialScan);
-        if (isGzip) return new GZipStream(fs, CompressionMode.Decompress, false);
-        return fs;
+    static Stream OpenHprofStream(string path, byte[] content, out bool isGzip) {
+        Stream input = OpenCapture(path, content);
+        try {
+            isGzip = input.ReadByte() == 0x1F && input.ReadByte() == 0x8B;
+            input.Position = 0;
+            if (isGzip) return new GZipStream(input, CompressionMode.Decompress, false);
+            return input;
+        } catch {
+            input.Dispose();
+            throw;
+        }
     }
 
     static int HprofTypeSize(byte t, int idSize) {
@@ -638,12 +719,16 @@ public static class PerfLeakAnalyzer {
     }
 
     public static PerfLeakHprofHeader ReadHprofHeader(string path) {
+        return ReadHprofHeader(path, null);
+    }
+
+    public static PerfLeakHprofHeader ReadHprofHeader(string path, byte[] content) {
         PerfLeakHprofHeader h = new PerfLeakHprofHeader();
         h.Valid = false;
         h.Error = "";
         try {
             bool gz;
-            using (FastReader r = new FastReader(OpenHprofStream(path, out gz), 4096)) {
+            using (FastReader r = new FastReader(OpenHprofStream(path, content, out gz), 4096)) {
                 h.IsGzip = gz;
                 string ver = r.ReadNullTerminatedAscii(64);
                 if (!ver.StartsWith("JAVA PROFILE 1.0.", StringComparison.Ordinal)) {
@@ -854,10 +939,14 @@ public static class PerfLeakAnalyzer {
     }
 
     public static PerfLeakHprofResult AnalyzeHprof(string path, string[] priorityClasses, int maxGraphObjects, bool uncompressedOops) {
-        return AnalyzeHprof(path, priorityClasses, maxGraphObjects, uncompressedOops, true);
+        return AnalyzeHprof(path, priorityClasses, maxGraphObjects, uncompressedOops, null);
     }
 
-    static PerfLeakHprofResult AnalyzeHprof(string path, string[] priorityClasses, int maxGraphObjects, bool uncompressedOops, bool allowGraph) {
+    public static PerfLeakHprofResult AnalyzeHprof(string path, string[] priorityClasses, int maxGraphObjects, bool uncompressedOops, byte[] content) {
+        return AnalyzeHprof(path, priorityClasses, maxGraphObjects, uncompressedOops, content, true);
+    }
+
+    static PerfLeakHprofResult AnalyzeHprof(string path, string[] priorityClasses, int maxGraphObjects, bool uncompressedOops, byte[] content, bool allowGraph) {
         int refHeapBytes = uncompressedOops ? 8 : 4;
         const int instHdrBytes = 12; // HotSpot 64-bit, compressed class pointers
 
@@ -876,8 +965,7 @@ public static class PerfLeakAnalyzer {
         res.DuplicateLoadedClasses = new Dictionary<string, int>(StringComparer.Ordinal);
 
         try {
-            FileInfo fi = new FileInfo(path);
-            res.FileBytes = fi.Length;
+            res.FileBytes = content == null ? new FileInfo(path).Length : content.LongLength;
 
             Dictionary<ulong, string> strings = new Dictionary<ulong, string>(65536);
             Dictionary<ulong, ulong> loadClassNameId = new Dictionary<ulong, ulong>(16384);
@@ -910,8 +998,8 @@ public static class PerfLeakAnalyzer {
 
             // ---------------- PASS 1: streaming metadata, histogram, roots, static fields ----------------
             bool gz1;
-            using (FastReader r = new FastReader(OpenHprofStream(path, out gz1), 262144)) {
-                if (gz1) r.BeginGzipVerification(path);
+            using (FastReader r = new FastReader(OpenHprofStream(path, content, out gz1), 262144)) {
+                if (gz1) r.BeginGzipVerification(path, content);
                 string ver = r.ReadNullTerminatedAscii(64);
                 if (!ver.StartsWith("JAVA PROFILE 1.0.", StringComparison.Ordinal)) {
                     res.Warning = "HPROF ヘッダー形式ではありません: " + ver;
@@ -1458,7 +1546,7 @@ public static class PerfLeakAnalyzer {
                 // Stream Pass 2: INSTANCE_DUMP and OBJ_ARRAY_DUMP strong edges + collection sizes
                 bool gz2;
                 byte[] instBuf = new byte[4096];
-                using (FastReader r = new FastReader(OpenHprofStream(path, out gz2), 262144)) {
+                using (FastReader r = new FastReader(OpenHprofStream(path, content, out gz2), 262144)) {
                     r.ReadNullTerminatedAscii(64);
                     r.ReadU4(); // idSize
                     r.ReadU8(); // ts
@@ -2072,7 +2160,7 @@ public static class PerfLeakAnalyzer {
 
                 bool gz2;
                 byte[] instBuf = new byte[4096];
-                using (FastReader r = new FastReader(OpenHprofStream(path, out gz2), 262144)) {
+                using (FastReader r = new FastReader(OpenHprofStream(path, content, out gz2), 262144)) {
                     r.ReadNullTerminatedAscii(64);
                     r.ReadU4();
                     r.ReadU8();
@@ -2225,7 +2313,7 @@ public static class PerfLeakAnalyzer {
                 return res;
             }
             // Discard the incomplete graph; only the fallback can be published.
-            PerfLeakHprofResult fallback = AnalyzeHprof(path, priorityClasses, maxGraphObjects, uncompressedOops, false);
+            PerfLeakHprofResult fallback = AnalyzeHprof(path, priorityClasses, maxGraphObjects, uncompressedOops, content, false);
             fallback.Warning = ex.Message + "。詳細グラフを破棄しました。 " + fallback.Warning;
             return fallback;
         } catch (Exception ex) {
