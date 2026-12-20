@@ -386,4 +386,391 @@ try {
         }
     }
     'HeapLeakAnalysis ZIP/XLSX tests OK'
+
+    # =========================================================================
+    # Extended regression tests: B1, B2, B4, B5, B6, B7, B8, B9, B10, I1, I3, P3, R3, R11
+    # =========================================================================
+    function Write-BeUInt16([IO.BinaryWriter]$w, [uint16]$v) {
+        $w.Write([byte](($v -shr 8) -band 0xFF)); $w.Write([byte]($v -band 0xFF))
+    }
+    function Write-BeUInt32([IO.BinaryWriter]$w, [uint32]$v) {
+        $w.Write([byte](($v -shr 24) -band 0xFF)); $w.Write([byte](($v -shr 16) -band 0xFF))
+        $w.Write([byte](($v -shr 8) -band 0xFF)); $w.Write([byte]($v -band 0xFF))
+    }
+    function Write-BeUInt64([IO.BinaryWriter]$w, [uint64]$v) {
+        for ($sh = 56; $sh -ge 0; $sh -= 8) { $w.Write([byte](($v -shr $sh) -band 0xFF)) }
+    }
+    function New-HprofRecord([byte]$tag, [byte[]]$body) {
+        $ms = [IO.MemoryStream]::new()
+        $bw = [IO.BinaryWriter]::new($ms)
+        try {
+            $bw.Write($tag); Write-BeUInt32 $bw 0; Write-BeUInt32 $bw ([uint32]$body.Length)
+            if ($body.Length -gt 0) { $bw.Write($body) }
+            return ,$ms.ToArray()
+        } finally { $bw.Dispose(); $ms.Dispose() }
+    }
+    function New-SyntheticHprof {
+        param(
+            [long]$TimestampMs = 1700000000000L,
+            [hashtable]$Strings,
+            [object[]]$LoadClasses,
+            [byte[]]$HeapSubRecords
+        )
+        $ms = [IO.MemoryStream]::new()
+        $bw = [IO.BinaryWriter]::new($ms)
+        try {
+            $hdr = [Text.Encoding]::ASCII.GetBytes("JAVA PROFILE 1.0.2`0")
+            $bw.Write($hdr)
+            Write-BeUInt32 $bw 8
+            Write-BeUInt64 $bw ([uint64]$TimestampMs)
+            foreach ($sid in @($Strings.Keys | Sort-Object)) {
+                $sb = [IO.MemoryStream]::new(); $sw = [IO.BinaryWriter]::new($sb)
+                try {
+                    Write-BeUInt64 $sw ([uint64]$sid)
+                    $bytes = [Text.Encoding]::UTF8.GetBytes([string]$Strings[$sid])
+                    $sw.Write($bytes)
+                    $bw.Write((New-HprofRecord 0x01 $sb.ToArray()))
+                } finally { $sw.Dispose(); $sb.Dispose() }
+            }
+            $serial = [uint32]1
+            foreach ($lc in $LoadClasses) {
+                $cb = [IO.MemoryStream]::new(); $cw = [IO.BinaryWriter]::new($cb)
+                try {
+                    Write-BeUInt32 $cw $serial; $serial++
+                    Write-BeUInt64 $cw ([uint64]$lc.ClassId)
+                    Write-BeUInt32 $cw 0
+                    Write-BeUInt64 $cw ([uint64]$lc.NameId)
+                    $bw.Write((New-HprofRecord 0x02 $cb.ToArray()))
+                } finally { $cw.Dispose(); $cb.Dispose() }
+            }
+            $bw.Write((New-HprofRecord 0x1C $HeapSubRecords))
+            $bw.Write((New-HprofRecord 0x2C ([byte[]]@())))
+            return ,$ms.ToArray()
+        } finally { $bw.Dispose(); $ms.Dispose() }
+    }
+    function Build-ClassDumpSub {
+        param([uint64]$ClassId, [uint64]$SuperId = 0, [uint64]$LoaderId = 0, [uint32]$InstSize = 16, [object[]]$Statics = @(), [object[]]$InstFields = @())
+        $ms = [IO.MemoryStream]::new(); $bw = [IO.BinaryWriter]::new($ms)
+        try {
+            $bw.Write([byte]0x20)
+            Write-BeUInt64 $bw $ClassId; Write-BeUInt32 $bw 0
+            Write-BeUInt64 $bw $SuperId; Write-BeUInt64 $bw $LoaderId
+            Write-BeUInt64 $bw 0; Write-BeUInt64 $bw 0; Write-BeUInt64 $bw 0; Write-BeUInt64 $bw 0
+            Write-BeUInt32 $bw $InstSize
+            Write-BeUInt16 $bw 0
+            Write-BeUInt16 $bw ([uint16]$Statics.Length)
+            foreach ($st in $Statics) {
+                Write-BeUInt64 $bw ([uint64]$st.NameId)
+                $bw.Write([byte]$st.Type)
+                if ($st.Type -eq 2) { Write-BeUInt64 $bw ([uint64]$st.Val) }
+                elseif ($st.Type -eq 10) { Write-BeUInt32 $bw ([uint32]$st.Val) }
+            }
+            Write-BeUInt16 $bw ([uint16]$InstFields.Length)
+            foreach ($f in $InstFields) {
+                Write-BeUInt64 $bw ([uint64]$f.NameId)
+                $bw.Write([byte]$f.Type)
+            }
+            return ,$ms.ToArray()
+        } finally { $bw.Dispose(); $ms.Dispose() }
+    }
+    function Build-RootStickySub([uint64]$ObjId) {
+        $ms = [IO.MemoryStream]::new(); $bw = [IO.BinaryWriter]::new($ms)
+        try { $bw.Write([byte]0x05); Write-BeUInt64 $bw $ObjId; return ,$ms.ToArray() }
+        finally { $bw.Dispose(); $ms.Dispose() }
+    }
+    function Build-InstanceSub([uint64]$ObjId, [uint64]$ClassId, [byte[]]$Data = @()) {
+        $ms = [IO.MemoryStream]::new(); $bw = [IO.BinaryWriter]::new($ms)
+        try {
+            $bw.Write([byte]0x21); Write-BeUInt64 $bw $ObjId; Write-BeUInt32 $bw 0; Write-BeUInt64 $bw $ClassId
+            Write-BeUInt32 $bw ([uint32]$Data.Length)
+            if ($Data.Length -gt 0) { $bw.Write($Data) }
+            return ,$ms.ToArray()
+        } finally { $bw.Dispose(); $ms.Dispose() }
+    }
+    function Build-PrimArraySub([uint64]$ObjId, [int]$Count) {
+        $ms = [IO.MemoryStream]::new(); $bw = [IO.BinaryWriter]::new($ms)
+        try {
+            $bw.Write([byte]0x23); Write-BeUInt64 $bw $ObjId; Write-BeUInt32 $bw 0
+            Write-BeUInt32 $bw ([uint32]$Count); $bw.Write([byte]8) # T_BYTE
+            if ($Count -gt 0) { $bw.Write([byte[]]::new($Count)) }
+            return ,$ms.ToArray()
+        } finally { $bw.Dispose(); $ms.Dispose() }
+    }
+    function Build-ObjArraySub([uint64]$ObjId, [uint64]$ArrClassId, [uint64[]]$Elems) {
+        $ms = [IO.MemoryStream]::new(); $bw = [IO.BinaryWriter]::new($ms)
+        try {
+            $bw.Write([byte]0x22); Write-BeUInt64 $bw $ObjId; Write-BeUInt32 $bw 0
+            Write-BeUInt32 $bw ([uint32]$Elems.Length); Write-BeUInt64 $bw $ArrClassId
+            foreach ($el in $Elems) { Write-BeUInt64 $bw $el }
+            return ,$ms.ToArray()
+        } finally { $bw.Dispose(); $ms.Dispose() }
+    }
+    function Join-ByteArrays([object[]]$Parts) {
+        $ms = [IO.MemoryStream]::new()
+        try { foreach ($p in $Parts) { if ($null -ne $p -and $p.Length -gt 0) { $ms.Write($p, 0, $p.Length) } }; return ,$ms.ToArray() }
+        finally { $ms.Dispose() }
+    }
+    function Pack-GzipChunk([byte[]]$Data) {
+        $ms = [IO.MemoryStream]::new()
+        $gz = [IO.Compression.GZipStream]::new($ms, [IO.Compression.CompressionMode]::Compress, $true)
+        try { $gz.Write($Data, 0, $Data.Length) } finally { $gz.Dispose() }
+        try { return ,$ms.ToArray() } finally { $ms.Dispose() }
+    }
+
+    # --- B10: Multi-member gzip HPROF (works on PS 5.1 & PS 7) + corrupt CRC rejection ---
+    $mid = [int]($image.Length / 2)
+    $m1 = Pack-GzipChunk ([byte[]]$image[0..($mid - 1)])
+    $m2 = Pack-GzipChunk ([byte[]]$image[$mid..($image.Length - 1)])
+    $multiBytes = Join-ByteArrays @($m1, $m2)
+    $multiPath = Join-Path $tmp 'multi_member_before.hprof.gz'
+    [IO.File]::WriteAllBytes($multiPath, $multiBytes)
+    $singleRes = [JMeterLogHeap.PerfLeakAnalyzer]::AnalyzeHprof($dumpFiles[0].Path, [string[]]@(), 100000)
+    $multiRes = [JMeterLogHeap.PerfLeakAnalyzer]::AnalyzeHprof($multiPath, [string[]]@(), 100000)
+    if (-not $multiRes.Valid -or $multiRes.TotalObjects -ne $singleRes.TotalObjects -or $multiRes.TotalShallowBytes -ne $singleRes.TotalShallowBytes) {
+        throw ('B10 failed: multi-member gzip HPROF result mismatch: ' + $multiRes.Warning)
+    }
+    $corruptMulti = [byte[]]$multiBytes.Clone()
+    $corruptMulti[$corruptMulti.Length - 6] = [byte]($corruptMulti[$corruptMulti.Length - 6] -bxor 0xFF)
+    $corruptPath = Join-Path $tmp 'multi_member_badcrc.hprof.gz'
+    [IO.File]::WriteAllBytes($corruptPath, $corruptMulti)
+    $corruptRes = [JMeterLogHeap.PerfLeakAnalyzer]::AnalyzeHprof($corruptPath, [string[]]@(), 100000)
+    if ($corruptRes.Valid) { throw 'B10 failed: corrupted 2nd member CRC was accepted' }
+
+    # --- B1 (After-only Static), B2 (Duplicate Loaded Class + ClassLoader), B8 (Disjoint Collections), B7/P3 (Budget Fallback) ---
+    $commonStrings = @{
+        1 = 'java/lang/Object'; 2 = 'app/OldHolder'; 3 = 'app/NewHolder'; 4 = 'gone'; 5 = 'cache'
+        6 = 'app/DupClass'; 7 = 'app/LoaderA'; 8 = 'app/LoaderB'
+        9 = 'java/util/ArrayList'; 10 = 'elementData'; 11 = 'size'; 12 = '[Ljava/lang/Object;'
+        13 = 'app/ListOwner1'; 14 = 'app/ListOwner2'; 15 = 'list'
+    }
+    $commonClasses = @(
+        @{ ClassId = 100; NameId = 1 }, @{ ClassId = 101; NameId = 2 }, @{ ClassId = 102; NameId = 3 },
+        @{ ClassId = 103; NameId = 6 }, @{ ClassId = 104; NameId = 6 },
+        @{ ClassId = 105; NameId = 7 }, @{ ClassId = 106; NameId = 8 },
+        @{ ClassId = 107; NameId = 9 }, @{ ClassId = 108; NameId = 12 },
+        @{ ClassId = 109; NameId = 13 }, @{ ClassId = 110; NameId = 14 }
+    )
+    # Before HPROF: OldHolder.gone -> byte[2048], NewHolder.cache -> null, 1 DupClass under LoaderA
+    $bSub = Join-ByteArrays @(
+        (Build-RootStickySub 101), (Build-RootStickySub 102), (Build-RootStickySub 105), (Build-RootStickySub 106),
+        (Build-ClassDumpSub -ClassId 100 -InstSize 0),
+        (Build-ClassDumpSub -ClassId 105 -SuperId 100 -InstSize 0),
+        (Build-ClassDumpSub -ClassId 106 -SuperId 100 -InstSize 0),
+        (Build-InstanceSub 500 105), (Build-InstanceSub 501 106),
+        (Build-ClassDumpSub -ClassId 101 -SuperId 100 -InstSize 0 -Statics @(@{ NameId = 4; Type = 2; Val = 600 })),
+        (Build-ClassDumpSub -ClassId 102 -SuperId 100 -InstSize 0 -Statics @(@{ NameId = 5; Type = 2; Val = 0 })),
+        (Build-ClassDumpSub -ClassId 103 -SuperId 100 -LoaderId 500 -InstSize 0),
+        (Build-ClassDumpSub -ClassId 104 -SuperId 100 -LoaderId 501 -InstSize 0),
+        (Build-ClassDumpSub -ClassId 107 -SuperId 100 -InstSize 12 -InstFields @(@{ NameId = 10; Type = 2 }, @{ NameId = 11; Type = 10 })),
+        (Build-ClassDumpSub -ClassId 108 -SuperId 100 -InstSize 0),
+        (Build-ClassDumpSub -ClassId 109 -SuperId 100 -InstSize 0),
+        (Build-ClassDumpSub -ClassId 110 -SuperId 100 -InstSize 0),
+        (Build-PrimArraySub 600 2048),
+        (Build-InstanceSub 610 103)
+    )
+    # After HPROF: OldHolder.gone -> null, NewHolder.cache -> byte[16384], 2 DupClass under LoaderA + LoaderB,
+    # and 2 disjoint ArrayList instances (700 & 701) under ListOwner1/ListOwner2 holding 100 and 200 elements + byte[4096] each
+    $msF1 = [IO.MemoryStream]::new(); $bwF1 = [IO.BinaryWriter]::new($msF1)
+    Write-BeUInt64 $bwF1 710; Write-BeUInt32 $bwF1 100; $alData1 = $msF1.ToArray(); $bwF1.Dispose(); $msF1.Dispose()
+    $msF2 = [IO.MemoryStream]::new(); $bwF2 = [IO.BinaryWriter]::new($msF2)
+    Write-BeUInt64 $bwF2 711; Write-BeUInt32 $bwF2 200; $alData2 = $msF2.ToArray(); $bwF2.Dispose(); $msF2.Dispose()
+    $aSub = Join-ByteArrays @(
+        (Build-RootStickySub 101), (Build-RootStickySub 102), (Build-RootStickySub 105), (Build-RootStickySub 106),
+        (Build-RootStickySub 109), (Build-RootStickySub 110),
+        (Build-ClassDumpSub -ClassId 100 -InstSize 0),
+        (Build-ClassDumpSub -ClassId 105 -SuperId 100 -InstSize 0),
+        (Build-ClassDumpSub -ClassId 106 -SuperId 100 -InstSize 0),
+        (Build-InstanceSub 500 105), (Build-InstanceSub 501 106),
+        (Build-ClassDumpSub -ClassId 101 -SuperId 100 -InstSize 0 -Statics @(@{ NameId = 4; Type = 2; Val = 0 })),
+        (Build-ClassDumpSub -ClassId 102 -SuperId 100 -InstSize 0 -Statics @(@{ NameId = 5; Type = 2; Val = 601 })),
+        (Build-ClassDumpSub -ClassId 103 -SuperId 100 -LoaderId 500 -InstSize 0),
+        (Build-ClassDumpSub -ClassId 104 -SuperId 100 -LoaderId 501 -InstSize 0),
+        (Build-ClassDumpSub -ClassId 107 -SuperId 100 -InstSize 12 -InstFields @(@{ NameId = 10; Type = 2 }, @{ NameId = 11; Type = 10 })),
+        (Build-ClassDumpSub -ClassId 108 -SuperId 100 -InstSize 0),
+        (Build-ClassDumpSub -ClassId 109 -SuperId 100 -InstSize 0 -Statics @(@{ NameId = 15; Type = 2; Val = 700 })),
+        (Build-ClassDumpSub -ClassId 110 -SuperId 100 -InstSize 0 -Statics @(@{ NameId = 15; Type = 2; Val = 701 })),
+        (Build-PrimArraySub 601 16384),
+        (Build-InstanceSub 610 103), (Build-InstanceSub 611 104),
+        (Build-InstanceSub 700 107 $alData1), (Build-ObjArraySub 710 108 @([uint64]720)), (Build-PrimArraySub 720 4096),
+        (Build-InstanceSub 701 107 $alData2), (Build-ObjArraySub 711 108 @([uint64]721)), (Build-PrimArraySub 721 4096)
+    )
+    $bHprofPath = Join-Path $tmp 'syn_before_20261216_140000.hprof'
+    $aHprofPath = Join-Path $tmp 'syn_after_20261216_150000.hprof'
+    [IO.File]::WriteAllBytes($bHprofPath, (New-SyntheticHprof -TimestampMs 1765861200000L -Strings $commonStrings -LoadClasses $commonClasses -HeapSubRecords $bSub))
+    [IO.File]::WriteAllBytes($aHprofPath, (New-SyntheticHprof -TimestampMs 1765864800000L -Strings $commonStrings -LoadClasses $commonClasses -HeapSubRecords $aSub))
+
+    $synFiles = @(
+        [pscustomobject]@{ Path=$bHprofPath; Name='syn_before_20261216_140000.hprof'; Source='syn_before'; Service='intra-api'; Container='back'; TaskId='syn' }
+        [pscustomobject]@{ Path=$aHprofPath; Name='syn_after_20261216_150000.hprof'; Source='syn_after'; Service='intra-api'; Container='back'; TaskId='syn' }
+    )
+    $synRows = @(Invoke-LogHeapLeakAnalysis -Files $synFiles)
+    # B1: After-only static retainer app.NewHolder.cache MUST appear with positive RetainedDeltaBytes; OldHolder.gone (Before-only) must NOT appear as positive growth
+    $newHolderRows = @($synRows | Where-Object { $_.Status -eq 'Static 保持元（参考）' -and $_.Candidate -like '*app.NewHolder.cache*' })
+    if ($newHolderRows.Count -ne 1 -or [long]$newHolderRows[0].RetainedDeltaBytes -lt 16384 -or $newHolderRows[0].Detail -notlike '*Before には未出現*') {
+        throw ('B1 failed: After-only static retainer missing or wrong delta: ' + ($synRows | ConvertTo-Json -Compress))
+    }
+    $oldHolderRows = @($synRows | Where-Object { $_.Status -eq 'Static 保持元（参考）' -and $_.Candidate -like '*app.OldHolder.gone*' })
+    if ($oldHolderRows.Count -ne 0) { throw 'B1 failed: Before-only (shrunk) static retainer emitted as growth' }
+    # B2: Duplicate loaded class app.DupClass detected & ClassLoader rows resolve app.LoaderA / app.LoaderB
+    $aRes = [JMeterLogHeap.PerfLeakAnalyzer]::AnalyzeHprof($aHprofPath, [string[]]@(), 100000)
+    if (-not $aRes.DuplicateLoadedClasses.ContainsKey('app.DupClass') -or $aRes.DuplicateLoadedClasses['app.DupClass'] -ne 2) {
+        throw 'B2 failed: duplicate loaded class count not tracked'
+    }
+    $loaderNames = @($aRes.ClassLoaders | ForEach-Object { $_.LoaderClass })
+    if ($loaderNames -notcontains 'app.LoaderA' -or $loaderNames -notcontains 'app.LoaderB') {
+        throw ('B2 failed: Tier 2 ClassLoader class names missing: ' + ($loaderNames -join ','))
+    }
+    # B2 histogram duplicate class cancellation check
+    $dupHisto = " num     #instances         #bytes  class name`n----------------------------------------------`n 1: 10 100 app.DupClass`n 2: 20 200 app.DupClass`nTotal 30 300`n"
+    $dupHistoRes = [JMeterLogHeap.PerfLeakAnalyzer]::ParseHistogram('', [Text.Encoding]::UTF8.GetBytes($dupHisto))
+    if ($dupHistoRes.ByClass['app.DupClass'].Instances -ne 30 -or $dupHistoRes.ByClass['app.DupClass'].DuplicateCount -ne 2) {
+        throw 'B2 failed: duplicate histogram rows not aggregated properly'
+    }
+    # B7 & P3: Graph budget overflow falls back cleanly in single pass with Pass 1 classes preserved and null RetainedBytes
+    $streamRes = [JMeterLogHeap.PerfLeakAnalyzer]::AnalyzeHprof($aHprofPath, [string[]]@(), 3)
+    if (-not $streamRes.Valid -or $streamRes.IsDetailedGraph -or $streamRes.ByClass.Count -eq 0 -or $streamRes.ByClass['app.DupClass'].Instances -ne 2) {
+        throw ('B7/P3 failed: streaming fallback did not preserve Pass 1 histogram: ' + $streamRes.Warning)
+    }
+    if ($streamRes.ClassLoaders.Count -gt 0 -and $null -ne $streamRes.ClassLoaders[0].RetainedBytes) {
+        throw 'B7 failed: streaming fallback ClassLoader RetainedBytes should be null (unmeasured), not 0'
+    }
+    # B8: Two disjoint ArrayList instances summed (both ElementCount=300 and RetainedBytes >= 8192)
+    $alCols = @($aRes.LargeCollections | Where-Object { $_.CollectionType -eq 'java.util.ArrayList' })
+    if ($alCols.Count -lt 1) { throw 'B8 failed: ArrayList collections missing' }
+    $totalAlElems = ($alCols | Measure-Object -Property ElementCount -Sum).Sum
+    $totalAlRet = ($alCols | Measure-Object -Property RetainedBytes -Sum).Sum
+    if ($totalAlElems -ne 300 -or $totalAlRet -lt 8192) {
+        throw "B8 failed: disjoint ArrayList sum wrong (elems=$totalAlElems, ret=$totalAlRet)"
+    }
+
+    # --- B4: Per-kind GC consistency gating (Histogram matches GC, HPROF mismatches GC via real Add-LogHeapGcConsistencyRows) ---
+    $b4Scope = [pscustomobject]@{ Service='intra-api'; Container='back'; TaskId='b4task' }
+    $b4Key = Get-LogHeapGcKey 'intra-api' 'back' 'b4task'
+    $script:LogHeapCaptureTimes[$b4Key] = [pscustomobject]@{
+        Service='intra-api'; Container='back'; TaskId='b4task'
+        Kinds=@{
+            'ヒストグラム' = @{
+                Issue = ''
+                before = [pscustomobject]@{ FileName='before_20261216_140000.txt'; NameStamp=[datetime]'2026-12-16 14:00:00'; HeaderStamp=$null }
+                after  = [pscustomobject]@{ FileName='after_20261216_150000.txt';  NameStamp=[datetime]'2026-12-16 15:00:00'; HeaderStamp=$null }
+            }
+            'HPROF' = @{
+                Issue = ''
+                before = [pscustomobject]@{ FileName='before.hprof'; NameStamp=$null; HeaderStamp=[datetime]'2026-12-10 05:00:00' }
+                after  = [pscustomobject]@{ FileName='after.hprof';  NameStamp=$null; HeaderStamp=[datetime]'2026-12-10 06:00:00' }
+            }
+        }
+    }
+    $b4GcMap = [Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
+    $b4GcMap[$b4Key] = $good
+    $b4GcRow = @((Add-LogHeapGcConsistencyRows $b4GcMap) | Where-Object { $_.TaskId -eq 'b4task' })[0]
+    if ($b4GcRow.Status -ne 'GC照合: 要確認' -or $b4GcRow.GcMeta.KindVerdicts['ヒストグラム'] -ne '一致' -or $b4GcRow.GcMeta.KindVerdicts['HPROF'] -ne '不一致') {
+        throw ('B4 failed: wrong per-kind GC consistency: ' + ($b4GcRow | ConvertTo-Json -Compress))
+    }
+    $b4Rows = @(
+        (New-LogHeapDiagnosticRow $b4Scope 'ヒストグラム' '前後比較（取得元未照合）')
+        (New-LogHeapDiagnosticRow $b4Scope 'HPROF' '前後比較（取得元未照合）')
+        $b4GcRow
+        (New-LogHeapDiagnosticRow $b4Scope 'ヒストグラム' '増加候補' @{ Program='app.GoodHisto'; Candidate='app.GoodHisto'; DeltaBytes=4096 })
+        (New-LogHeapDiagnosticRow $b4Scope 'HPROF' '増加候補' @{ Program='app.BadHprof'; Candidate='app.BadHprof'; RetainedDeltaBytes=8192 })
+    )
+    $b4Model = Build-LogHeapReportModel -Rows $b4Rows
+    if ($b4Model.ActiveProgramCount -ne 1 -or $b4Model.HeldProgramCount -ne 1) {
+        throw "B4 failed: expected 1 active (Histogram) and 1 held (HPROF), got active=$($b4Model.ActiveProgramCount), held=$($b4Model.HeldProgramCount)"
+    }
+    if ($b4Model.PriorityCandidates[0].Program -ne 'app.GoodHisto' -or $b4Model.PriorityCandidates[0].Held) {
+        throw 'B4 failed: matching Histogram candidate was wrongly held by HPROF mismatch'
+    }
+    $null = $script:LogHeapCaptureTimes.Remove($b4Key)
+
+    # --- B5: Unused 3rd extra file warning ---
+    $b5Files = @(
+        (New-Hist 'before_heap_histogram_20261216_140000.txt' 'b5extra' 10 100)
+        (New-Hist 'after_heap_histogram_20261216_150000.txt' 'b5extra' 20 200)
+        (New-Hist 'extra_heap_histogram_20261216_143000.txt' 'b5extra' 15 150)
+    )
+    $b5Rows = @(Invoke-LogHeapLeakAnalysis -Files $b5Files)
+    $b5Warn = @($b5Rows | Where-Object { $_.TaskId -eq 'b5extra' -and $_.Status -eq '注意' -and $_.Detail -like '*extra_heap_histogram*' })
+    if ($b5Warn.Count -lt 1) { throw ('B5 failed: missing warning for unused 3rd file: ' + ($b5Rows | ConvertTo-Json -Compress)) }
+
+    # --- B6: Exact candidate PathToRoot isolation (CandB must NOT inherit CandA's path) ---
+    $b6Scope = [pscustomobject]@{ Service='intra-api'; Container='back'; TaskId='b6task' }
+    $b6Rows = @(
+        (New-LogHeapDiagnosticRow $b6Scope 'HPROF' '前後比較（取得元未照合）')
+        (New-LogHeapDiagnosticRow $b6Scope '照合' 'GC照合: 一致')
+        (New-LogHeapDiagnosticRow $b6Scope 'HPROF' '増加候補' @{ Program='app.CandA'; Candidate='app.CandA'; RetainedDeltaBytes=5000 })
+        (New-LogHeapDiagnosticRow $b6Scope 'HPROF' '増加候補' @{ Program='app.CandB'; Candidate='app.CandB'; RetainedDeltaBytes=4000 })
+        (New-LogHeapDiagnosticRow $b6Scope 'HPROF' '参照経路（参考）' @{ Program='app.CandA'; Candidate='app.CandA'; PathToRoot='ROOT -> app.CandA' })
+    )
+    $b6Model = Build-LogHeapReportModel -Rows $b6Rows
+    $b6CandB = @($b6Model.PriorityCandidates | Where-Object { $_.Program -eq 'app.CandB' })[0]
+    if ($b6CandB.ActionNote -like '*ROOT -> app.CandA*') { throw 'B6 failed: CandB inherited CandA PathToRoot' }
+
+    # --- B9: JDK 8 dated/G1 GC log + Uptime-only ZIP anchor + Unsupported timestamp ---
+    $jdk8Log = "2026-12-16T14:15:00.000+0900: 10.000: [GC pause (G1 Evacuation Pause) (young), 0.015 secs]`n   [Eden: 100.0M(100.0M)->0.0B(100.0M) Survivors: 10.0M->10.0M Heap: 200.0M(512.0M)->110.0M(512.0M)]`n2026-12-16T14:45:00.000+0900: 1810.000: [GC pause (G1 Evacuation Pause) (young), 0.012 secs]`n   [Eden: 100.0M(100.0M)->0.0B(100.0M) Survivors: 10.0M->10.0M Heap: 250.0M(512.0M)->160.0M(512.0M)]`n"
+    $jdk8Ev = Clock-Read $jdk8Log
+    if ($jdk8Ev.Windows.Count -ne 1 -or $jdk8Ev.Windows[0].LocalOffset -ne 540 -or $jdk8Ev.Windows[0].GcCount -ne 2 -or $jdk8Ev.Windows[0].FirstHeapAfterMb -ne 110.0 -or $jdk8Ev.Windows[0].LastHeapAfterMb -ne 160.0) {
+        throw 'B9 failed: JDK 8 G1 dated GC log parsing failed'
+    }
+    $uptimeOnlyLog = "[1.000s][info][gc] GC(0) Pause Young (Normal) (G1 Evacuation Pause) 50M->20M(512M) 1.000ms`n[1801.000s][info][gc] GC(1) Pause Young (Normal) (G1 Evacuation Pause) 60M->30M(512M) 1.000ms`n"
+    $anchorMs = [IO.MemoryStream]::new([Text.Encoding]::UTF8.GetBytes($uptimeOnlyLog))
+    try {
+        $anchorTicks = ([datetime]'2026-12-16 14:45:00').Ticks
+        $upEv = [JMeterLogHeap.HeapGcClockEvidence]::Read($anchorMs, 1048576, $anchorTicks)
+    } finally { $anchorMs.Dispose() }
+    if ($upEv.Windows.Count -ne 1 -or -not $upEv.Windows[0].AnchoredFromZip -or $upEv.Windows[0].GcCount -ne 2) {
+        throw 'B9 failed: uptime-only GC log ZIP anchor failed'
+    }
+    $unsupEv = Clock-Read "[info][gc] GC(0) Pause Young (Normal) 50M->20M(512M) 1.0ms`n"
+    if (-not $unsupEv.SawUnsupportedTimestamp -or $unsupEv.Windows.Count -ne 0) {
+        throw 'B9 failed: unsupported timestamp flag not set'
+    }
+
+    # --- I1: Overlapping GC logs must not double-sum GcCount ---
+    $i1ForTask = [Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
+    $i1ForTask[$infKey] = @{ Windows = @($good.Windows[0], $good.Windows[0]); Incomplete = $false }
+    $i1Model = Build-LogHeapReportModel @(Add-LogHeapGcConsistencyRows $i1ForTask)
+    $i1Gc = @($i1Model.GcCrossChecks | Where-Object TaskId -eq 'inferred')[0]
+    if ($i1Gc.GcStatusText -like '*4 回*' -or $i1Gc.GcStatusText -like '*4 行*') {
+        throw ('I1 failed: overlapping GC windows summed counts: ' + $i1Gc.GcStatusText)
+    }
+
+    # --- R3: Evidence-strength-aware headings ---
+    $r3Scope = [pscustomobject]@{ Service='intra-api'; Container='back'; TaskId='r3' }
+    $r3CountOnly = Build-LogHeapReportModel -Rows @(
+        (New-LogHeapDiagnosticRow $r3Scope 'ヒストグラム' '前後比較（取得元未照合）')
+        (New-LogHeapDiagnosticRow $r3Scope '照合' 'GC照合: 一致')
+        (New-LogHeapDiagnosticRow $r3Scope 'ヒストグラム' '増加候補' @{ Program='app.Tiny'; Candidate='app.Tiny'; DeltaCount=1; DeltaBytes=0 })
+    )
+    if ($r3CountOnly.OverviewItems[0][1] -like '*リークの疑い*' -or $r3CountOnly.OverviewItems[0][1] -notlike '*増加候補*') {
+        throw ('R3 failed: count-only growth used leak heading: ' + $r3CountOnly.OverviewItems[0][1])
+    }
+    $r3Unverified = Build-LogHeapReportModel -Rows @(
+        (New-LogHeapDiagnosticRow $r3Scope 'HPROF' '前後比較（取得元未照合）')
+        (New-LogHeapDiagnosticRow $r3Scope '照合' 'GC照合: 要確認')
+        (New-LogHeapDiagnosticRow $r3Scope 'HPROF' '増加候補' @{ Program='app.Ret'; Candidate='app.Ret'; RetainedDeltaBytes=8192 })
+    )
+    if ($r3Unverified.OverviewItems[0][1] -notlike '*要調査*' -or $r3Unverified.OverviewItems[0][1] -notlike '*時刻未確認*') {
+        throw ('R3 failed: unverified retained growth heading missing 要調査/時刻未確認: ' + $r3Unverified.OverviewItems[0][1])
+    }
+
+    # --- R11: 16 active / 11 held truncation counts ---
+    $r11Rows = [Collections.Generic.List[object]]::new()
+    $r11OkScope = [pscustomobject]@{ Service='intra-api'; Container='back'; TaskId='r11ok' }
+    $r11NgScope = [pscustomobject]@{ Service='intra-api'; Container='back'; TaskId='r11ng' }
+    $r11Rows.Add((New-LogHeapDiagnosticRow $r11OkScope 'ヒストグラム' '前後比較（取得元未照合）'))
+    $r11Rows.Add((New-LogHeapDiagnosticRow $r11OkScope '照合' 'GC照合: 一致'))
+    for ($i = 1; $i -le 16; $i++) {
+        $r11Rows.Add((New-LogHeapDiagnosticRow $r11OkScope 'ヒストグラム' '増加候補' @{ Program="app.Act$i"; Candidate="app.Act$i"; DeltaBytes=(1000 * $i) }))
+    }
+    $r11Rows.Add((New-LogHeapDiagnosticRow $r11NgScope 'ヒストグラム' '前後比較（取得元未照合）'))
+    $r11Rows.Add((New-LogHeapDiagnosticRow $r11NgScope '照合' 'GC照合: 不一致'))
+    for ($i = 1; $i -le 11; $i++) {
+        $r11Rows.Add((New-LogHeapDiagnosticRow $r11NgScope 'ヒストグラム' '増加候補' @{ Program="app.Held$i"; Candidate="app.Held$i"; DeltaBytes=(1000 * $i) }))
+    }
+    $r11Model = Build-LogHeapReportModel -Rows $r11Rows.ToArray()
+    if ($r11Model.ActiveProgramCount -ne 16 -or $r11Model.ShownActiveCount -ne 15 -or $r11Model.HeldProgramCount -ne 11 -or $r11Model.ShownHeldCount -ne 10) {
+        throw "R11 failed: active=$($r11Model.ActiveProgramCount)/$($r11Model.ShownActiveCount), held=$($r11Model.HeldProgramCount)/$($r11Model.ShownHeldCount)"
+    }
+    'HeapLeakAnalysis extended regression tests (B1-B10, I1/I3, P3, R3/R11) OK'
 } finally { Remove-Item -LiteralPath $tmp -Recurse -Force }

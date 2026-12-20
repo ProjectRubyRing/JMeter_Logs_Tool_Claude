@@ -163,6 +163,10 @@ function ConvertTo-FullPath {
 
 function Test-SamePath {
     param([string]$A, [string]$B)
+    if (Get-Command Test-SameFilePath -CommandType Function -ErrorAction SilentlyContinue) {
+        return (Test-SameFilePath $A $B)
+    }
+    if ([string]::IsNullOrEmpty($A) -or [string]::IsNullOrEmpty($B)) { return $false }
     return [string]::Equals($A.TrimEnd('\', '/'), $B.TrimEnd('\', '/'), [System.StringComparison]::OrdinalIgnoreCase)
 }
 
@@ -421,8 +425,8 @@ function Update-ListEstimate {
             continue
         }
         $basis = Format-ListRowBasis $m
-        $text = ('対象 {0:N0} ファイル・XML 候補 約 {1:N0} 行のうち、一覧に出力するフラグが 0 以外の行は約 {4:N0} 行 ({2}: {3})。' -f $m.Files, $m.Rows, $basis.Label, $basis.Detail, $m.FlagRows)
-        $text += ('処理時間の目安 = 全候補行の読み込み・解析 + 出力する行 (フラグが 0 以外) の一覧への出力 (その他のログの解析時間は含みません)。根拠: {0}。' -f $est.Basis)
+        $text = ('対象 {0:N0} ファイル・XML 候補 約 {1:N0} 行のうち、一覧に出力するフラグが正常値以外の行は約 {4:N0} 行 ({2}: {3})。' -f $m.Files, $m.Rows, $basis.Label, $basis.Detail, $m.FlagRows)
+        $text += ('処理時間の目安 = 全候補行の読み込み・解析 + 出力する行 (フラグが正常値以外) の一覧への出力 (その他のログの解析時間は含みません)。根拠: {0}。' -f $est.Basis)
         if ($m.FlagRows -gt $ListExcelMaxRows) { $text += ('Excel の上限により {0:N0} 行を超える分は出力しません。' -f $ListExcelMaxRows) }
         $noteLbl.Text = $text
     }
@@ -1086,6 +1090,7 @@ function Update-TargetCount {
         $includeHeap = $secs -contains 'heapleak'
         foreach ($item in $ui.ServiceList.Items) {
             $record = $byName[[string]$item.Tag]
+            if ($null -eq $record) { continue }
             foreach ($c in 'front','back') {
                 $count = 0
                 if ($includeLogs) { $count += $record[$c] }
@@ -1666,13 +1671,21 @@ $script:StartTimeDialog = {
     $datePick.Format = [System.Windows.Forms.DateTimePickerFormat]::Short
     $datePick.Width = $em * 9
     $datePick.Location = New-Object System.Drawing.Point(($em * 6), $top)
+    $pickerMin = [datetime]'1753-01-01'
+    $pickerMax = [datetime]'9998-12-31'
     $maxDate = $EndTime.Date
+    if ($maxDate -lt $pickerMin) { $maxDate = $pickerMin }
+    if ($maxDate -gt $pickerMax) { $maxDate = $pickerMax }
     $minDate = $DefaultStart.Date
     if ($null -ne $Earliest -and ([datetime]$Earliest).Date -lt $minDate) { $minDate = ([datetime]$Earliest).Date }
-    if ($minDate -lt [datetime]'1753-01-01') { $minDate = [datetime]'1753-01-01' }
+    if ($minDate -lt $pickerMin) { $minDate = $pickerMin }
+    if ($minDate -gt $maxDate) { $minDate = $maxDate }
+    $initDate = $DefaultStart.Date
+    if ($initDate -lt $minDate) { $initDate = $minDate }
+    if ($initDate -gt $maxDate) { $initDate = $maxDate }
     $datePick.MinDate = $minDate
     $datePick.MaxDate = $maxDate
-    $datePick.Value = $DefaultStart.Date
+    $datePick.Value = $initDate
     $dlg.Controls.Add($datePick)
     $timePick = New-Object System.Windows.Forms.DateTimePicker
     $timePick.Name = 'StartTimePicker'
@@ -1722,7 +1735,7 @@ $script:StartTimeDialog = {
     }.GetNewClosure()
     $refresh = {
         $s = & $getStart
-        if ($s -ge $EndTime) {
+        if ($s -ge $EndTime -and $s -ne $DefaultStart) {
             $result.ForeColor = [System.Drawing.Color]::Firebrick
             $result.Text = ('開始時刻は終了時刻 ({0}) より前にしてください。' -f $EndTime.ToString($fmtFull))
         }
@@ -1736,13 +1749,13 @@ $script:StartTimeDialog = {
     $datePick.Add_ValueChanged($refresh)
     $timePick.Add_ValueChanged($refresh)
     $reset.Add_Click({
-            $datePick.Value = $DefaultStart.Date
+            $datePick.Value = $initDate
             $timePick.Value = [datetime]'2000-01-01 00:00'
             & $refresh
         }.GetNewClosure())
     $ok.Add_Click({
             $s = & $getStart
-            if ($s -ge $EndTime) {
+            if ($s -ge $EndTime -and $s -ne $DefaultStart) {
                 [void][System.Windows.Forms.MessageBox]::Show($dlg, ('開始時刻は終了時刻 ({0}) より前にしてください。' -f $EndTime.ToString($fmtFull)), '対象期間の開始時刻', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Warning)
                 return
             }
@@ -1896,6 +1909,7 @@ try {
     }
 }
 finally {
+    if ($script:Ui.ContainsKey('GcToolTip') -and $null -ne $script:Ui.GcToolTip) { $script:Ui.GcToolTip.Dispose() }
     $form.Dispose()
     if ($script:Ui.ContainsKey('OwnedFonts')) {
         foreach ($f in $script:Ui.OwnedFonts) { if ($null -ne $f) { $f.Dispose() } }

@@ -59,7 +59,12 @@ function Copy-LogHeapEntry {
 }
 
 function Invoke-LogHeapArchiveAnalysis {
-    param([AllowEmptyCollection()][object[]]$Entries, [AllowEmptyCollection()][object[]]$GcEntries = @())
+    param(
+        [AllowEmptyCollection()][object[]]$Entries,
+        [AllowEmptyCollection()][object[]]$GcEntries = @(),
+        $PreReadGcByPath = $null,
+        [switch]$DeferGcConsistency
+    )
     if ($Entries.Length -eq 0) { return }
     # GC 照合用に、タスクごとの採取時刻の記録をこの実行分だけに初期化する
     $script:LogHeapCaptureTimes = [Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
@@ -135,13 +140,17 @@ function Invoke-LogHeapArchiveAnalysis {
         }
     }
     if ($null -ne $buf) { [Array]::Clear($buf, 0, $buf.Length) }
-    # Use the original archived GC lines, independent of display filters and cache replay.
-    $gcClock = Read-LogHeapGcWindows -GcEntries $GcEntries
+    if ($DeferGcConsistency) { return }
+    # Use the original archived GC lines (or pre-read evidence from Stage 2/3), independent of display filters.
+    $gcClock = Read-LogHeapGcWindows -GcEntries $GcEntries -PreReadGcByPath $PreReadGcByPath
     Add-LogHeapGcConsistencyRows -WindowsByTask $gcClock
 }
 
 function Read-LogHeapGcWindows {
-    param([AllowEmptyCollection()][object[]]$GcEntries)
+    param(
+        [AllowEmptyCollection()][object[]]$GcEntries,
+        $PreReadGcByPath = $null
+    )
     $map = [Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
     if (-not ('JMeterLogHeap.HeapGcClockEvidence' -as [type])) { return ,$map }
     $total = 0L
@@ -151,33 +160,55 @@ function Read-LogHeapGcWindows {
         if (-not $map.ContainsKey($key)) {
             $map[$key] = [pscustomobject]@{
                 Windows = [Collections.Generic.List[object]]::new(); Chars = 0L; Incomplete = $false; Files = 0
+                SawUnsupportedTimestamp = $false; SawUptimeOnlyGc = $false
             }
         }
         $task = $map[$key]
         $task.Files++
         $limit = [Math]::Min(64MB, [Math]::Min(128MB - $task.Chars, 512MB - $total))
         if ($task.Files -gt 32 -or $task.Windows.Count -ge 256 -or $limit -le 0) { $task.Incomplete = $true; continue }
-        $raw = $null; $stream = $null
-        try {
-            $raw = $file.Entry.Open()
-            $stream = $raw
-            if ($file.ZipPath.EndsWith('.gz',[StringComparison]::OrdinalIgnoreCase)) {
-                $stream = [IO.Compression.GZipStream]::new($raw,[IO.Compression.CompressionMode]::Decompress,$true)
+        $evidence = $null
+        if ($null -ne $PreReadGcByPath -and $PreReadGcByPath.ContainsKey([string]$file.ZipPath)) {
+            $pre = $PreReadGcByPath[[string]$file.ZipPath]
+            if ($null -ne $pre) {
+                if ($pre.Chars -le $limit) {
+                    $evidence = $pre
+                } else {
+                    # 事前読込の文字数が残り上限を超える場合のみ、上限どおりに未読扱いで再読込する
+                    $evidence = $null
+                }
             }
-            $evidence = [JMeterLogHeap.HeapGcClockEvidence]::Read($stream,[long]$limit)
-            $task.Chars += $evidence.Chars; $total += $evidence.Chars
-            if ($evidence.Incomplete) { $task.Incomplete = $true }
-            foreach ($w in $evidence.Windows) {
-                if ($task.Windows.Count -ge 256) { $task.Incomplete = $true; break }
-                $task.Windows.Add($w)
+        }
+        if ($null -eq $evidence) {
+            $raw = $null; $stream = $null
+            try {
+                $raw = $file.Entry.Open()
+                $stream = $raw
+                if ($file.ZipPath.EndsWith('.gz',[StringComparison]::OrdinalIgnoreCase)) {
+                    $stream = [IO.Compression.GZipStream]::new($raw,[IO.Compression.CompressionMode]::Decompress,$true)
+                }
+                $anchorTicks = 0L
+                if ($null -ne $file.Entry) {
+                    try { $anchorTicks = [long]$file.Entry.LastWriteTime.DateTime.Ticks } catch { $anchorTicks = 0L }
+                }
+                $evidence = [JMeterLogHeap.HeapGcClockEvidence]::Read($stream, [long]$limit, $anchorTicks)
+            } catch {
+                $task.Incomplete = $true
+                # A failed decode may already have consumed up to its limit.
+                $task.Chars += $limit; $total += $limit
+                continue
+            } finally {
+                if ($null -ne $stream -and -not [object]::ReferenceEquals($stream,$raw)) { $stream.Dispose() }
+                if ($null -ne $raw) { $raw.Dispose() }
             }
-        } catch {
-            $task.Incomplete = $true
-            # A failed decode may already have consumed up to its limit.
-            $task.Chars += $limit; $total += $limit
-        } finally {
-            if ($null -ne $stream -and -not [object]::ReferenceEquals($stream,$raw)) { $stream.Dispose() }
-            if ($null -ne $raw) { $raw.Dispose() }
+        }
+        $task.Chars += [long]$evidence.Chars; $total += [long]$evidence.Chars
+        if ($evidence.Incomplete) { $task.Incomplete = $true }
+        if ($evidence.SawUnsupportedTimestamp) { $task.SawUnsupportedTimestamp = $true }
+        if ($evidence.SawUptimeOnlyGc) { $task.SawUptimeOnlyGc = $true }
+        foreach ($w in $evidence.Windows) {
+            if ($task.Windows.Count -ge 256) { $task.Incomplete = $true; break }
+            $task.Windows.Add($w)
         }
     }
     return ,$map

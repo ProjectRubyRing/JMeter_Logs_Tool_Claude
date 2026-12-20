@@ -67,25 +67,15 @@ public class PerfLeakRetainer {
     public string PathToRoot;
 }
 
-public class PerfLeakReferrer {
-    public string TargetClass;
-    public string HolderClass;
-    public string FieldName;
-    public string HolderOrigin;
-    public string HolderProgram;
-    public long RefCount;
-    public long TargetBytes;
-    public string SamplePath;
-}
-
 public class PerfLeakCollection {
     public string Key;
     public string CollectionType;
     public string OwnerLabel;
     public string OwnerOrigin;
     public string OwnerProgram;
-    public int ElementCount;
-    public long RetainedBytes;
+    public long ElementCount;
+    public int InstanceCount;
+    public long? RetainedBytes;
     public string PathToRoot;
 }
 
@@ -93,7 +83,7 @@ public class PerfLeakClassLoader {
     public string LoaderClass;
     public ulong LoaderId;
     public int LoadedClasses;
-    public long RetainedBytes;
+    public long? RetainedBytes;
     public string SampleAppClasses;
 }
 
@@ -103,6 +93,8 @@ public class PerfLeakHprofResult {
     public string Warning;
     public string Mode;
     public bool IsDetailedGraph;
+    public bool StaticRetainersTruncated;
+    public int SkippedDuplicateStaticCount;
     public int IdSize;
     public long TimestampMs;
     public long FileBytes;
@@ -116,10 +108,10 @@ public class PerfLeakHprofResult {
     public Dictionary<string, PerfLeakClassStat> ByClass;
     public List<PerfLeakRetainer> StaticRetainers;
     public List<PerfLeakRetainer> TopDominators;
-    public List<PerfLeakReferrer> Referrers;
     public List<PerfLeakCollection> LargeCollections;
     public List<PerfLeakClassLoader> ClassLoaders;
     public Dictionary<string, int> DuplicateLoadedClasses;
+    public Dictionary<string, long> ClassStaticRetained;
 }
 
 // Only the displayed candidates need to cross the PowerShell boundary.
@@ -215,7 +207,7 @@ public static class PerfLeakAnalyzer {
         "reactor.", "kotlin.", "scala.", "groovy.", "com.ibm.", "org.jdom.",
         "org.jaxen.", "org.joda.", "org.mapstruct.", "org.mybatis.", "org.ehcache.",
         "net.sf.", "org.h2.", "org.hsqldb.", "com.microsoft.sqlserver.", "com.mchange.",
-        "org.codehaus.", "io.grpc.", "io.swagger.", "io.github.", "org.snakeyaml."
+        "io.grpc.", "io.swagger.", "io.github.", "org.snakeyaml."
     };
 
     public static string DecodeClassName(string raw) {
@@ -448,13 +440,8 @@ public static class PerfLeakAnalyzer {
         int _pos;
         int _len;
         public long BytesRead;
-        private bool _verifyGzip;
-        private uint _expectedCrc;
-        private uint _expectedSize;
-        private uint _crc = 0xffffffffU;
-        private byte[] _gzipTail;
-        private int _gzipTailPos;
         private static readonly uint[] CrcTable = MakeCrcTable();
+        internal static uint[] SharedCrcTable { get { return CrcTable; } }
         private static uint[] MakeCrcTable() {
             uint[] table = new uint[256];
             for (uint i = 0; i < 256; i++) {
@@ -464,75 +451,12 @@ public static class PerfLeakAnalyzer {
             }
             return table;
         }
-        private void UpdateCrc(int count) {
-            if (!_verifyGzip) return;
-            if (_gzipTail != null) {
-                int source = Math.Max(0, count - _gzipTail.Length);
-                int remaining = count - source;
-                while (remaining > 0) {
-                    int n = Math.Min(remaining, _gzipTail.Length - _gzipTailPos);
-                    Buffer.BlockCopy(_buf, source, _gzipTail, _gzipTailPos, n);
-                    _gzipTailPos = (_gzipTailPos + n) % _gzipTail.Length;
-                    remaining -= n;
-                    source += n;
-                }
-                return;
-            }
-            uint c = _crc;
-            for (int i = 0; i < count; i++) c = (c >> 8) ^ CrcTable[(c ^ _buf[i]) & 255];
-            _crc = c;
-        }
         public void BeginGzipVerification(string path, byte[] content) {
-            _verifyGzip = true;
-            using (var file = OpenCapture(path, content))
-            using (var raw = new BinaryReader(file)) {
-                if (file.Length < 18) throw new InvalidDataException("gzip トレーラーがありません");
-                file.Seek(-8, SeekOrigin.End);
-                _expectedCrc = raw.ReadUInt32();
-                _expectedSize = raw.ReadUInt32();
-                file.Seek(0, SeekOrigin.Begin);
-                byte[] header = raw.ReadBytes(10);
-                int flags = header[3];
-                if ((flags & 16) == 0) return;
-                if ((flags & 4) != 0) file.Seek(raw.ReadUInt16(), SeekOrigin.Current);
-                if ((flags & 8) != 0) {
-                    int n = 0;
-                    while (raw.ReadByte() != 0)
-                        if (++n > 4096) throw new InvalidDataException("gzip 名前が長すぎます");
-                }
-                var comment = new StringBuilder();
-                byte ch;
-                while ((ch = raw.ReadByte()) != 0) {
-                    if (comment.Length >= 4096) throw new InvalidDataException("gzip コメントが長すぎます");
-                    comment.Append((char)ch);
-                }
-                // jcmd -gz writes one gzip member per HotSpot compression block.
-                // GZipStream validates member CRCs while inflating; verify the final
-                // member independently too (some runtimes accept an absent trailer).
-                const string marker = "HPROF BLOCKSIZE=";
-                string value = comment.ToString();
-                if (value.StartsWith(marker, StringComparison.Ordinal)) {
-                    int maxBlock;
-                    if (!int.TryParse(value.Substring(marker.Length), NumberStyles.None, CultureInfo.InvariantCulture, out maxBlock) ||
-                        maxBlock <= 0 || _expectedSize == 0 || _expectedSize > maxBlock || _expectedSize > 64U * 1024U * 1024U)
-                        throw new InvalidDataException("HPROF gzip のブロック長が不正です");
-                    _gzipTail = new byte[(int)_expectedSize];
-                }
-            }
+            // MultiMemberGzipStream verifies every member's header, CRC32, ISIZE, and EOF.
         }
         public void CheckGzipTrailer() {
-            if (!_verifyGzip) return;
-            uint c = _crc;
-            if (_gzipTail != null) {
-                if (BytesRead < _gzipTail.Length) throw new InvalidDataException("gzip の最終ブロックが途中で切れています");
-                int at = _gzipTailPos;
-                for (int i = 0; i < _gzipTail.Length; i++) {
-                    c = (c >> 8) ^ CrcTable[(c ^ _gzipTail[at]) & 255];
-                    if (++at == _gzipTail.Length) at = 0;
-                }
-            }
-            if (_expectedCrc != (c ^ 0xffffffffU) || (_gzipTail == null && _expectedSize != unchecked((uint)BytesRead)))
-                throw new InvalidDataException("gzip トレーラーの CRC/サイズが一致しません");
+            MultiMemberGzipStream mgz = _s as MultiMemberGzipStream;
+            if (mgz != null) mgz.VerifyCompleted();
         }
 
         public FastReader(Stream s, int bufSize) {
@@ -547,9 +471,8 @@ public static class PerfLeakAnalyzer {
         bool Fill() {
             _pos = 0;
             _len = _s.Read(_buf, 0, _buf.Length);
-            if (BytesRead + _len > MaxBytes)
+            if (_len > MaxBytes - BytesRead)
                 throw new InvalidDataException("HPROF の展開後サイズが処理上限 (12 GiB) を超えました");
-            UpdateCrc(_len);
             return _len > 0;
         }
 
@@ -642,7 +565,6 @@ public static class PerfLeakAnalyzer {
                 int want = rem > _buf.Length ? _buf.Length : (int)rem;
                 int n = _s.Read(_buf, 0, want);
                 if (n <= 0) throw new EndOfStreamException();
-                UpdateCrc(n);
                 BytesRead += n;
                 rem -= n;
             }
@@ -663,6 +585,254 @@ public static class PerfLeakAnalyzer {
         }
     }
 
+    // Multi-member RFC 1952 gzip decompressor over a seekable stream.
+    // Needed on Windows PowerShell 5.1 (.NET Framework 4.x), where GZipStream stops after the first member
+    // (jcmd GC.heap_dump -gz emits one gzip member per HotSpot block).
+    public sealed class MultiMemberGzipStream : Stream {
+        private sealed class BoundedChunkStream : Stream {
+            private readonly Stream _inner;
+            private readonly long[] _hist = new long[4];
+            private int _histCount;
+            public long CurrentPos;
+            public long SafeBackPos {
+                get {
+                    if (_histCount == 0) return CurrentPos;
+                    return _hist[0];
+                }
+            }
+            public BoundedChunkStream(Stream inner, long startPos) {
+                _inner = inner;
+                CurrentPos = startPos;
+                _hist[0] = startPos;
+                _histCount = 1;
+            }
+            public override bool CanRead { get { return true; } }
+            public override bool CanSeek { get { return false; } }
+            public override bool CanWrite { get { return false; } }
+            public override long Length { get { throw new NotSupportedException(); } }
+            public override long Position {
+                get { return CurrentPos; }
+                set { throw new NotSupportedException(); }
+            }
+            public override int Read(byte[] buffer, int offset, int count) {
+                int cap = count > 8192 ? 8192 : count;
+                if (_histCount < _hist.Length) {
+                    _hist[_histCount++] = CurrentPos;
+                } else {
+                    _hist[0] = _hist[1];
+                    _hist[1] = _hist[2];
+                    _hist[2] = _hist[3];
+                    _hist[3] = CurrentPos;
+                }
+                int n = _inner.Read(buffer, offset, cap);
+                if (n > 0) CurrentPos += n;
+                return n;
+            }
+            public override void Flush() { }
+            public override long Seek(long offset, SeekOrigin origin) { throw new NotSupportedException(); }
+            public override void SetLength(long value) { throw new NotSupportedException(); }
+            public override void Write(byte[] buffer, int offset, int count) { throw new NotSupportedException(); }
+        }
+
+        private readonly Stream _input;
+        private readonly bool _leaveOpen;
+        private BoundedChunkStream _chunk;
+        private DeflateStream _deflate;
+        private long _deflateStart;
+        private uint _memberCrc;
+        private uint _memberSize;
+        private bool _eof;
+        private bool _disposed;
+        private byte[] _scanBuf;
+
+        public MultiMemberGzipStream(Stream seekableInput, bool leaveOpen) {
+            if (seekableInput == null) throw new ArgumentNullException("seekableInput");
+            if (!seekableInput.CanSeek) throw new ArgumentException("Stream must be seekable.", "seekableInput");
+            _input = seekableInput;
+            _leaveOpen = leaveOpen;
+            OpenNextMember();
+        }
+
+        private static uint UpdateCrcBytes(uint crc, byte[] data, int offset, int count) {
+            uint[] table = FastReader.SharedCrcTable;
+            uint c = crc;
+            int end = offset + count;
+            for (int i = offset; i < end; i++) c = (c >> 8) ^ table[(c ^ data[i]) & 255];
+            return c;
+        }
+
+        private int ReadByteStrict(ref uint headerCrc, bool trackCrc) {
+            int b = _input.ReadByte();
+            if (b < 0) throw new InvalidDataException("gzip ヘッダーが途中で切れています");
+            if (trackCrc) headerCrc = (headerCrc >> 8) ^ FastReader.SharedCrcTable[(headerCrc ^ (uint)b) & 255];
+            return b;
+        }
+
+        private void OpenNextMember() {
+            if (_input.Length - _input.Position < 18)
+                throw new InvalidDataException("gzip トレーラーがありません");
+            byte[] h = new byte[10];
+            int got = 0;
+            while (got < 10) {
+                int r = _input.Read(h, got, 10 - got);
+                if (r <= 0) throw new InvalidDataException("gzip ヘッダーが途中で切れています");
+                got += r;
+            }
+            if (h[0] != 0x1F || h[1] != 0x8B || h[2] != 0x08 || (h[3] & 0xE0) != 0)
+                throw new InvalidDataException("gzip ヘッダー形式ではありません");
+            int flags = h[3];
+            bool hasHcrc = (flags & 0x02) != 0;
+            uint hcrc = hasHcrc ? UpdateCrcBytes(0xffffffffU, h, 0, 10) : 0xffffffffU;
+            if ((flags & 0x04) != 0) {
+                int lo = ReadByteStrict(ref hcrc, hasHcrc);
+                int hi = ReadByteStrict(ref hcrc, hasHcrc);
+                int xlen = lo | (hi << 8);
+                if (hasHcrc) {
+                    for (int i = 0; i < xlen; i++) ReadByteStrict(ref hcrc, true);
+                } else {
+                    if (_input.Position + xlen > _input.Length)
+                        throw new InvalidDataException("gzip ヘッダーが途中で切れています");
+                    _input.Seek(xlen, SeekOrigin.Current);
+                }
+            }
+            if ((flags & 0x08) != 0) {
+                int n = 0;
+                while (ReadByteStrict(ref hcrc, hasHcrc) != 0) {
+                    if (++n > 4096) throw new InvalidDataException("gzip 名前が長すぎます");
+                }
+            }
+            if ((flags & 0x10) != 0) {
+                int n = 0;
+                while (ReadByteStrict(ref hcrc, hasHcrc) != 0) {
+                    if (++n > 4096) throw new InvalidDataException("gzip コメントが長すぎます");
+                }
+            }
+            if (hasHcrc) {
+                int lo = _input.ReadByte();
+                int hi = _input.ReadByte();
+                if (lo < 0 || hi < 0) throw new InvalidDataException("gzip ヘッダーが途中で切れています");
+                ushort expectedHcrc = (ushort)(lo | (hi << 8));
+                ushort actualHcrc = (ushort)((hcrc ^ 0xffffffffU) & 0xFFFFU);
+                if (expectedHcrc != actualHcrc)
+                    throw new InvalidDataException("gzip ヘッダーの CRC が一致しません");
+            }
+            _deflateStart = _input.Position;
+            _memberCrc = 0xffffffffU;
+            _memberSize = 0;
+            _chunk = new BoundedChunkStream(_input, _deflateStart);
+            _deflate = new DeflateStream(_chunk, CompressionMode.Decompress, true);
+        }
+
+        private bool FinishMemberAndAdvance() {
+            if (_deflate != null) {
+                _deflate.Dispose();
+                _deflate = null;
+            }
+            uint expectedCrc = _memberCrc ^ 0xffffffffU;
+            uint expectedSize = _memberSize;
+            byte[] trailer = new byte[8];
+            trailer[0] = (byte)(expectedCrc & 0xFF);
+            trailer[1] = (byte)((expectedCrc >> 8) & 0xFF);
+            trailer[2] = (byte)((expectedCrc >> 16) & 0xFF);
+            trailer[3] = (byte)((expectedCrc >> 24) & 0xFF);
+            trailer[4] = (byte)(expectedSize & 0xFF);
+            trailer[5] = (byte)((expectedSize >> 8) & 0xFF);
+            trailer[6] = (byte)((expectedSize >> 16) & 0xFF);
+            trailer[7] = (byte)((expectedSize >> 24) & 0xFF);
+
+            long winStart = _chunk.SafeBackPos - 8;
+            if (winStart < _deflateStart) winStart = _deflateStart;
+            long winEnd = _chunk.CurrentPos + 16;
+            if (winEnd > _input.Length) winEnd = _input.Length;
+            int winLen = (int)(winEnd - winStart);
+            if (winLen < 8)
+                throw new InvalidDataException("gzip トレーラーがありません");
+            if (_scanBuf == null || _scanBuf.Length < winLen) _scanBuf = new byte[Math.Max(winLen, 40960)];
+            _input.Position = winStart;
+            int loaded = 0;
+            while (loaded < winLen) {
+                int r = _input.Read(_scanBuf, loaded, winLen - loaded);
+                if (r <= 0) break;
+                loaded += r;
+            }
+            long matchedNext = -1;
+            int maxIdx = loaded - 8;
+            for (int i = 0; i <= maxIdx; i++) {
+                if (_scanBuf[i] != trailer[0] || _scanBuf[i + 1] != trailer[1] ||
+                    _scanBuf[i + 2] != trailer[2] || _scanBuf[i + 3] != trailer[3] ||
+                    _scanBuf[i + 4] != trailer[4] || _scanBuf[i + 5] != trailer[5] ||
+                    _scanBuf[i + 6] != trailer[6] || _scanBuf[i + 7] != trailer[7]) continue;
+                long nextPos = winStart + i + 8;
+                if (nextPos == _input.Length) {
+                    matchedNext = nextPos;
+                    break;
+                }
+                if (nextPos + 18 <= _input.Length && i + 11 < loaded &&
+                    _scanBuf[i + 8] == 0x1F && _scanBuf[i + 9] == 0x8B &&
+                    _scanBuf[i + 10] == 0x08 && (_scanBuf[i + 11] & 0xE0) == 0) {
+                    matchedNext = nextPos;
+                    break;
+                }
+            }
+            if (matchedNext < 0)
+                throw new InvalidDataException("gzip トレーラーの CRC/サイズが一致しません");
+            _input.Position = matchedNext;
+            if (matchedNext >= _input.Length) {
+                _eof = true;
+                return false;
+            }
+            OpenNextMember();
+            return true;
+        }
+
+        public void VerifyCompleted() {
+            if (_eof) return;
+            byte[] probe = new byte[1];
+            int n = Read(probe, 0, 1);
+            if (n > 0 || !_eof)
+                throw new InvalidDataException("gzip ストリームの終端に未読データが残っています");
+        }
+
+        public override bool CanRead { get { return true; } }
+        public override bool CanSeek { get { return false; } }
+        public override bool CanWrite { get { return false; } }
+        public override long Length { get { throw new NotSupportedException(); } }
+        public override long Position {
+            get { throw new NotSupportedException(); }
+            set { throw new NotSupportedException(); }
+        }
+        public override int Read(byte[] buffer, int offset, int count) {
+            if (_disposed) throw new ObjectDisposedException("MultiMemberGzipStream");
+            if (count == 0 || _eof) return 0;
+            while (_deflate != null) {
+                int n = _deflate.Read(buffer, offset, count);
+                if (n > 0) {
+                    _memberCrc = UpdateCrcBytes(_memberCrc, buffer, offset, n);
+                    _memberSize = unchecked(_memberSize + (uint)n);
+                    return n;
+                }
+                if (!FinishMemberAndAdvance()) return 0;
+            }
+            return 0;
+        }
+        public override void Flush() { }
+        public override long Seek(long offset, SeekOrigin origin) { throw new NotSupportedException(); }
+        public override void SetLength(long value) { throw new NotSupportedException(); }
+        public override void Write(byte[] buffer, int offset, int count) { throw new NotSupportedException(); }
+        protected override void Dispose(bool disposing) {
+            if (!_disposed && disposing) {
+                _disposed = true;
+                if (_deflate != null) { _deflate.Dispose(); _deflate = null; }
+                if (!_leaveOpen) _input.Dispose();
+            }
+            base.Dispose(disposing);
+        }
+    }
+
+    public static Stream OpenGzipStream(Stream seekableInput, bool leaveOpen) {
+        return new MultiMemberGzipStream(seekableInput, leaveOpen);
+    }
+
     // Each analysis pass needs an independent cursor, including the gzip trailer check.
     static Stream OpenCapture(string path, byte[] content) {
         if (content != null) return new MemoryStream(content, false);
@@ -674,7 +844,7 @@ public static class PerfLeakAnalyzer {
         try {
             isGzip = input.ReadByte() == 0x1F && input.ReadByte() == 0x8B;
             input.Position = 0;
-            if (isGzip) return new GZipStream(input, CompressionMode.Decompress, false);
+            if (isGzip) return new MultiMemberGzipStream(input, false);
             return input;
         } catch {
             input.Dispose();
@@ -959,10 +1129,10 @@ public static class PerfLeakAnalyzer {
         res.ByClass = new Dictionary<string, PerfLeakClassStat>(StringComparer.Ordinal);
         res.StaticRetainers = new List<PerfLeakRetainer>();
         res.TopDominators = new List<PerfLeakRetainer>();
-        res.Referrers = new List<PerfLeakReferrer>();
         res.LargeCollections = new List<PerfLeakCollection>();
         res.ClassLoaders = new List<PerfLeakClassLoader>();
         res.DuplicateLoadedClasses = new Dictionary<string, int>(StringComparer.Ordinal);
+        res.ClassStaticRetained = new Dictionary<string, long>(StringComparer.Ordinal);
 
         try {
             res.FileBytes = content == null ? new FileInfo(path).Length : content.LongLength;
@@ -980,17 +1150,11 @@ public static class PerfLeakAnalyzer {
 
             // Tier 1 node buffers (released immediately if object count exceeds maxGraphObjects)
             bool canGraph = allowGraph;
-            List<ulong> nodeObjIds = new List<ulong>(65536);
-            List<ulong> nodeClassRaw = new List<ulong>(65536); // classObjId, or 0..11 for prim array
-            List<byte> nodeKind = new List<byte>(65536); // 1=class, 2=inst, 3=objArr, 4=primArr
-            List<int> nodeShallow = new List<int>(65536);
-
-            // Bounded first-observed samples, including records before graph fallback.
-            // Referrer counts in streaming mode describe samples, not a census.
-            Dictionary<ulong, List<ulong>> sampleByClass = new Dictionary<ulong, List<ulong>>(4096);
-            int totalSampled = 0;
-            const int MaxTotalSamples = 160000;
-            const int MaxPerClassSample = 200;
+            bool droppedForObjectLimit = false;
+            List<ulong> nodeObjIds = canGraph ? new List<ulong>(65536) : null;
+            List<ulong> nodeClassRaw = canGraph ? new List<ulong>(65536) : null; // classObjId, or 0..11 for prim array
+            List<byte> nodeKind = canGraph ? new List<byte>(65536) : null; // 1=class, 2=inst, 3=objArr, 4=primArr
+            List<long> nodeShallow = canGraph ? new List<long>(65536) : null;
 
             int idSize = 8;
             bool sawDump = false;
@@ -1115,9 +1279,10 @@ public static class PerfLeakAnalyzer {
                                         nodeObjIds.Add(cid);
                                         nodeClassRaw.Add(cid);
                                         nodeKind.Add(1);
-                                        nodeShallow.Add(0);
+                                        nodeShallow.Add(0L);
                                         if (nodeObjIds.Count > maxGraphObjects) {
                                             canGraph = false;
+                                            droppedForObjectLimit = true;
                                             nodeObjIds = null; nodeClassRaw = null; nodeKind = null; nodeShallow = null;
                                         }
                                     }
@@ -1135,19 +1300,12 @@ public static class PerfLeakAnalyzer {
                                         nodeObjIds.Add(oid);
                                         nodeClassRaw.Add(cid);
                                         nodeKind.Add(2);
-                                        nodeShallow.Add(0); // populated after class layouts computed
+                                        nodeShallow.Add(0L); // populated after class layouts computed
                                         if (nodeObjIds.Count > maxGraphObjects) {
                                             canGraph = false;
+                                            droppedForObjectLimit = true;
                                             nodeObjIds = null; nodeClassRaw = null; nodeKind = null; nodeShallow = null;
                                         }
-                                    }
-                                    if (totalSampled < MaxTotalSamples) {
-                                        List<ulong> sl;
-                                        if (!sampleByClass.TryGetValue(cid, out sl)) {
-                                            sl = new List<ulong>(16);
-                                            sampleByClass[cid] = sl;
-                                        }
-                                        if (sl.Count < MaxPerClassSample) { sl.Add(oid); totalSampled++; }
                                     }
                                 } else if (sub == 0x22) { // OBJ_ARRAY_DUMP
                                     ulong oid = r.ReadId(idSize);
@@ -1166,9 +1324,10 @@ public static class PerfLeakAnalyzer {
                                         nodeObjIds.Add(oid);
                                         nodeClassRaw.Add(cid);
                                         nodeKind.Add(3);
-                                        nodeShallow.Add(sh > int.MaxValue ? int.MaxValue : (int)sh);
+                                        nodeShallow.Add(sh);
                                         if (nodeObjIds.Count > maxGraphObjects) {
                                             canGraph = false;
+                                            droppedForObjectLimit = true;
                                             nodeObjIds = null; nodeClassRaw = null; nodeKind = null; nodeShallow = null;
                                         }
                                     }
@@ -1189,20 +1348,12 @@ public static class PerfLeakAnalyzer {
                                         nodeObjIds.Add(oid);
                                         nodeClassRaw.Add((ulong)eti);
                                         nodeKind.Add(4);
-                                        nodeShallow.Add(sh > int.MaxValue ? int.MaxValue : (int)sh);
+                                        nodeShallow.Add(sh);
                                         if (nodeObjIds.Count > maxGraphObjects) {
                                             canGraph = false;
+                                            droppedForObjectLimit = true;
                                             nodeObjIds = null; nodeClassRaw = null; nodeKind = null; nodeShallow = null;
                                         }
-                                    }
-                                    if (totalSampled < MaxTotalSamples && nelem >= 256) {
-                                        ulong pk = (ulong)(0xFFFFFFFF00000000UL | (uint)eti);
-                                        List<ulong> sl;
-                                        if (!sampleByClass.TryGetValue(pk, out sl)) {
-                                            sl = new List<ulong>(16);
-                                            sampleByClass[pk] = sl;
-                                        }
-                                        if (sl.Count < MaxPerClassSample) { sl.Add(oid); totalSampled++; }
                                     }
                                 } else {
                                     throw new InvalidDataException("未対応の HPROF サブレコード: 0x" + sub.ToString("X2"));
@@ -1414,30 +1565,16 @@ public static class PerfLeakAnalyzer {
                 }
             }
 
-            // Target classes for referrer analysis
-            HashSet<string> targetClassNames = new HashSet<string>(StringComparer.Ordinal);
-            if (priorityClasses != null) {
-                for (int i = 0; i < priorityClasses.Length; i++) {
-                    if (!string.IsNullOrEmpty(priorityClasses[i])) targetClassNames.Add(priorityClasses[i]);
-                }
-            }
-            List<PerfLeakClassStat> sortedStats = new List<PerfLeakClassStat>(res.ByClass.Values);
-            sortedStats.Sort(delegate(PerfLeakClassStat a, PerfLeakClassStat b) { return b.ShallowBytes.CompareTo(a.ShallowBytes); });
-            int addedAll = 0, addedApp = 0;
-            for (int i = 0; i < sortedStats.Count; i++) {
-                if (addedAll < 20) { targetClassNames.Add(sortedStats[i].ClassName); addedAll++; }
-                if (sortedStats[i].Origin == "アプリ / 業務候補" && addedApp < 20) { targetClassNames.Add(sortedStats[i].ClassName); addedApp++; }
-                if (addedAll >= 20 && addedApp >= 20) break;
-            }
-
             // ---------------- PASS 2: Tier 1 (Exact Graph + Dominator Tree) OR Tier 2 (Streaming) ----------------
+            bool ranDetailedGraph = false;
             if (canGraph && nodeObjIds != null && nodeObjIds.Count > 0) {
+                try {
                 res.IsDetailedGraph = true;
                 res.Mode = "詳細グラフ解析（Dominator Tree・推定保持サイズ・GC ルート経路）";
                 int nNodes = nodeObjIds.Count; // 1..nNodes (0 = SuperRoot)
                 ULongIntMap idToNode = new ULongIntMap(nNodes + 64);
                 int[] nodeClassIdx = new int[nNodes + 1];
-                int[] nodeSh = new int[nNodes + 1];
+                long[] nodeSh = new long[nNodes + 1];
                 byte[] nodeK = new byte[nNodes + 1];
                 int[] nodeColSize = new int[nNodes + 1];
                 for (int i = 0; i < nNodes; i++) {
@@ -1449,7 +1586,7 @@ public static class PerfLeakAnalyzer {
                     if (nk == 1) {
                         ClassDef cd;
                         nodeClassIdx[ni] = classDefs.TryGetValue(nodeClassRaw[i], out cd) ? cd.ClassIdx : 0;
-                        nodeSh[ni] = 0;
+                        nodeSh[ni] = 0L;
                     } else if (nk == 2) {
                         ClassDef cd;
                         if (classDefs.TryGetValue(nodeClassRaw[i], out cd)) {
@@ -1457,7 +1594,7 @@ public static class PerfLeakAnalyzer {
                             nodeSh[ni] = cd.HeapShallowSize;
                         } else {
                             nodeClassIdx[ni] = 0;
-                            nodeSh[ni] = 16;
+                            nodeSh[ni] = 16L;
                         }
                     } else if (nk == 3) {
                         int cidx;
@@ -1813,8 +1950,9 @@ public static class PerfLeakAnalyzer {
                     domSibling[node] = domFirst[parent];
                     domFirst[parent] = node;
                 }
-                int[] domEnter = colNodes.Count > 0 ? new int[nNodes + 1] : null;
-                int[] domEnd = colNodes.Count > 0 ? new int[nNodes + 1] : null;
+                bool needDomInterval = colNodes.Count > 0 || staticRefs.Count > 0;
+                int[] domEnter = needDomInterval ? new int[nNodes + 1] : null;
+                int[] domEnd = needDomInterval ? new int[nNodes + 1] : null;
                 int order = 0;
                 long walks = 0;
                 int cursor = 0;
@@ -1927,22 +2065,36 @@ public static class PerfLeakAnalyzer {
                     return new string[] { "(GC Root)", "JDK / 配列", "" };
                 };
 
-                // 1) Static Field Retainers
+                // 1) Static Field Retainers (+ class-level static retained total for duplicate-loaded classes)
                 Dictionary<string, PerfLeakRetainer> staticMap = new Dictionary<string, PerfLeakRetainer>(StringComparer.Ordinal);
+                Dictionary<string, List<int>> classStaticNodes = new Dictionary<string, List<int>>(StringComparer.Ordinal);
                 for (int i = 0; i < staticRefs.Count; i++) {
                     StaticRef sr = staticRefs[i];
                     ClassDef cd;
                     if (!classDefs.TryGetValue(sr.ClassId, out cd)) continue;
                     if (IsInfraStaticClass(cd.DecodedName)) continue;
+                    int cNode = idToNode.GetOrDefault(sr.ClassId, 0);
                     int tNode = idToNode.GetOrDefault(sr.TargetId, 0);
-                    if (tNode <= 0 || nodeK[tNode] == 1 || !exclusiveStaticTargets.Contains(tNode)) continue;
+                    if (tNode <= 0 || nodeK[tNode] == 1) continue;
+                    string tCls = classNamesByIdx[nodeClassIdx[tNode]];
+                    if (IsInfraTargetClass(tCls)) continue;
+                    if (cNode > 0 && idom[tNode] == cNode && retained[tNode] > 0) {
+                        List<int> nl;
+                        if (!classStaticNodes.TryGetValue(cd.DecodedName, out nl)) {
+                            nl = new List<int>(4);
+                            classStaticNodes[cd.DecodedName] = nl;
+                        }
+                        nl.Add(tNode);
+                    }
+                    if (!exclusiveStaticTargets.Contains(tNode)) continue;
                     long ret = retained[tNode];
                     // Keep small baseline values: reporting and scoring apply their own thresholds.
                     // A class/field name alone cannot pair two definitions from different loaders.
                     int ownerDefinitions;
-                    if (classNameDefCounts.TryGetValue(cd.DecodedName, out ownerDefinitions) && ownerDefinitions > 1) continue;
-                    string tCls = classNamesByIdx[nodeClassIdx[tNode]];
-                    if (IsInfraTargetClass(tCls)) continue;
+                    if (classNameDefCounts.TryGetValue(cd.DecodedName, out ownerDefinitions) && ownerDefinitions > 1) {
+                        res.SkippedDuplicateStaticCount++;
+                        continue;
+                    }
                     string fn;
                     if (!strings.TryGetValue(sr.NameId, out fn)) fn = "field";
                     string skey = cd.DecodedName + "." + fn;
@@ -1962,11 +2114,28 @@ public static class PerfLeakAnalyzer {
                         staticMap[skey] = rt;
                     }
                 }
+                if (domEnter != null) {
+                    foreach (KeyValuePair<string, List<int>> kv in classStaticNodes) {
+                        List<int> nl = kv.Value;
+                        nl.Sort(delegate(int a, int b) { return domEnter[a].CompareTo(domEnter[b]); });
+                        long totalRet = 0;
+                        int endCov = -1;
+                        for (int i = 0; i < nl.Count; i++) {
+                            int nd = nl[i];
+                            if (domEnter[nd] > endCov) {
+                                totalRet += retained[nd];
+                                endCov = domEnd[nd];
+                            }
+                        }
+                        if (totalRet > 0) res.ClassStaticRetained[kv.Key] = totalRet;
+                    }
+                }
                 res.StaticRetainers.AddRange(staticMap.Values);
                 res.StaticRetainers.Sort(delegate(PerfLeakRetainer a, PerfLeakRetainer b) { return b.RetainedBytes.CompareTo(a.RetainedBytes); });
                 const int staticPairLimit = 20000;
                 if (res.StaticRetainers.Count > staticPairLimit) {
                     res.StaticRetainers.RemoveRange(staticPairLimit, res.StaticRetainers.Count - staticPairLimit);
+                    res.StaticRetainersTruncated = true;
                     res.Warning += (res.Warning.Length == 0 ? "" : " ") + "Static 保持元の比較候補が上限に達しました。欠けた側の保持量は不明です。";
                 }
 
@@ -2007,59 +2176,10 @@ public static class PerfLeakAnalyzer {
                     res.TopDominators.Add(rt);
                 }
 
-                // 3) Direct Referrers for target / growing classes
-                Dictionary<string, PerfLeakReferrer> refAgg = new Dictionary<string, PerfLeakReferrer>(StringComparer.Ordinal);
-                HashSet<int> targetClassIdxSet = new HashSet<int>();
-                foreach (string tn in targetClassNames) {
-                    int ci;
-                    if (classNameToIdx.TryGetValue(tn, out ci)) targetClassIdxSet.Add(ci);
-                }
-                for (int i = 1; i < rpoCount; i++) {
-                    int nd = rpoNodes[i];
-                    if (nodeK[nd] == 1) continue;
-                    int tci = nodeClassIdx[nd];
-                    if (!targetClassIdxSet.Contains(tci)) continue;
-                    int p = bfsParent[nd];
-                    if (p <= 0) continue;
-                    int fid = bfsField[nd];
-                    string fl = (fid >= 0 && fid < fieldNamePool.Count) ? fieldNamePool[fid] : "";
-                    // If parent is an Object[] (e.g. HashMap$Node[] or ArrayList.elementData), walk 1 hop up to the real holder!
-                    int holder = p;
-                    string hField = fl;
-                    if (nodeK[holder] == 3 && bfsParent[holder] > 0) {
-                        int gp = bfsParent[holder];
-                        int gfid = bfsField[holder];
-                        string gfl = (gfid >= 0 && gfid < fieldNamePool.Count) ? fieldNamePool[gfid] : "";
-                        holder = gp;
-                        hField = string.IsNullOrEmpty(gfl) ? "[]" : (gfl + "[]");
-                    }
-                    string hCls = classNamesByIdx[nodeClassIdx[holder]];
-                    string tCls = classNamesByIdx[tci];
-                    string rk = tCls + "|" + hCls + "|" + hField;
-                    PerfLeakReferrer rf;
-                    if (!refAgg.TryGetValue(rk, out rf)) {
-                        rf = new PerfLeakReferrer();
-                        rf.TargetClass = tCls;
-                        rf.HolderClass = hCls;
-                        rf.FieldName = hField;
-                        rf.HolderOrigin = classOriginByIdx[nodeClassIdx[holder]];
-                        rf.HolderProgram = ExtractProgramName(hCls);
-                        rf.SamplePath = formatPath(nd);
-                        refAgg[rk] = rf;
-                    }
-                    rf.RefCount++;
-                    rf.TargetBytes += nodeSh[nd];
-                }
-                res.Referrers.AddRange(refAgg.Values);
-                res.Referrers.Sort(delegate(PerfLeakReferrer a, PerfLeakReferrer b) {
-                    int c = b.TargetBytes.CompareTo(a.TargetBytes);
-                    return c != 0 ? c : b.RefCount.CompareTo(a.RefCount);
-                });
-                if (res.Referrers.Count > 80) res.Referrers.RemoveRange(80, res.Referrers.Count - 80);
-
-                // 4) Large Collections
+                // 3) Large Collections (disjoint outermost subtrees: sum both RetainedBytes and ElementCount consistently)
                 Dictionary<string, PerfLeakCollection> colAgg = new Dictionary<string, PerfLeakCollection>(StringComparer.Ordinal);
                 Dictionary<string, int> coveredThrough = new Dictionary<string, int>(StringComparer.Ordinal);
+                Dictionary<string, long> bestSingleRet = new Dictionary<string, long>(StringComparer.Ordinal);
                 // Preorder makes each dominator subtree a single contiguous interval.
                 // Sum disjoint outermost subtrees within each owner/type group.
                 if (domEnter != null) colNodes.Sort(delegate(int a, int b) { return domEnter[a].CompareTo(domEnter[b]); });
@@ -2070,6 +2190,9 @@ public static class PerfLeakAnalyzer {
                     string cn = classNamesByIdx[nodeClassIdx[nd]];
                     string[] own = findOwner(nd);
                     string ck = own[0] + "|" + cn;
+                    int end;
+                    if (coveredThrough.TryGetValue(ck, out end) && domEnter[nd] <= end) continue;
+                    coveredThrough[ck] = domEnd[nd];
                     PerfLeakCollection col;
                     if (!colAgg.TryGetValue(ck, out col)) {
                         col = new PerfLeakCollection();
@@ -2079,31 +2202,34 @@ public static class PerfLeakAnalyzer {
                         col.OwnerOrigin = own[1];
                         col.OwnerProgram = own[2];
                         col.ElementCount = nodeColSize[nd];
-                        col.RetainedBytes = 0;
+                        col.InstanceCount = 1;
+                        col.RetainedBytes = retained[nd];
                         col.PathToRoot = formatPath(nd);
                         colAgg[ck] = col;
+                        bestSingleRet[ck] = retained[nd];
                     } else {
-                        if (nodeColSize[nd] > col.ElementCount) col.ElementCount = nodeColSize[nd];
-                    }
-                    int end;
-                    if (!coveredThrough.TryGetValue(ck, out end) || domEnter[nd] > end) {
-                        col.RetainedBytes += retained[nd];
-                        coveredThrough[ck] = domEnd[nd];
+                        col.ElementCount += nodeColSize[nd];
+                        col.InstanceCount++;
+                        col.RetainedBytes = col.RetainedBytes.GetValueOrDefault() + retained[nd];
+                        if (retained[nd] > bestSingleRet[ck]) {
+                            bestSingleRet[ck] = retained[nd];
+                            col.PathToRoot = formatPath(nd);
+                        }
                     }
                 }
                 res.LargeCollections.AddRange(colAgg.Values);
                 res.LargeCollections.Sort(delegate(PerfLeakCollection a, PerfLeakCollection b) {
-                    int c = b.RetainedBytes.CompareTo(a.RetainedBytes);
+                    int c = b.RetainedBytes.GetValueOrDefault().CompareTo(a.RetainedBytes.GetValueOrDefault());
                     return c != 0 ? c : b.ElementCount.CompareTo(a.ElementCount);
                 });
                 if (res.LargeCollections.Count > 80) res.LargeCollections.RemoveRange(80, res.LargeCollections.Count - 80);
 
-                // 5) ClassLoaders with retained sizes
+                // 4) ClassLoaders with retained sizes
                 foreach (KeyValuePair<ulong, int> kv in loaderClassCounts) {
                     if (kv.Key == 0) continue; // bootstrap
                     int lNode = idToNode.GetOrDefault(kv.Key, 0);
-                    string lCls = (lNode > 0) ? classNamesByIdx[nodeClassIdx[lNode]] : "(ClassLoader)";
-                    long lRet = (lNode > 0) ? retained[lNode] : 0;
+                    string lCls = (lNode > 0) ? classNamesByIdx[nodeClassIdx[lNode]] : "（クラス名未取得）";
+                    long? lRet = (lNode > 0 && bfsParent[lNode] != -1) ? (long?)retained[lNode] : null;
                     List<string> apps;
                     string appStr = loaderAppSamples.TryGetValue(kv.Key, out apps) ? string.Join(", ", apps.ToArray()) : "";
                     if (kv.Value >= 10 || !string.IsNullOrEmpty(appStr)) {
@@ -2116,29 +2242,36 @@ public static class PerfLeakAnalyzer {
                         res.ClassLoaders.Add(cl);
                     }
                 }
-            } else {
+                ranDetailedGraph = true;
+                } catch (GraphBudgetException ex) {
+                    // Discard incomplete graph outputs; preserve Pass 1 metadata/histogram and fall into Tier 2 streaming without re-scanning Pass 1.
+                    res.StaticRetainers.Clear();
+                    res.TopDominators.Clear();
+                    res.LargeCollections.Clear();
+                    res.ClassLoaders.Clear();
+                    res.ClassStaticRetained.Clear();
+                    res.StaticRetainersTruncated = false;
+                    res.SkippedDuplicateStaticCount = 0;
+                    res.ReachableObjects = 0;
+                    res.ReachableBytes = 0;
+                    foreach (PerfLeakClassStat st in res.ByClass.Values) st.RetainedBytes = 0;
+                    res.IsDetailedGraph = false;
+                    res.Warning = ex.Message + "。詳細グラフを破棄し、ストリーミング解析へ切り替えました。" + (res.Warning.Length == 0 ? "" : " " + res.Warning);
+                    ranDetailedGraph = false;
+                } finally {
+                    nodeObjIds = null; nodeClassRaw = null; nodeKind = null; nodeShallow = null;
+                }
+            }
+            if (!ranDetailedGraph) {
                 // ---------------- TIER 2: Bounded-Memory Streaming Mode (large multi-GB heaps) ----------------
                 res.IsDetailedGraph = false;
-                res.Mode = "大規模ヒープ向けストリーミング解析（クラス別集計・参照元特定・大容量コレクション・ClassLoader）";
+                res.Mode = "大規模ヒープ向けストリーミング解析（クラス別集計・大容量コレクション・ClassLoader・到達性未計測）";
                 // Streaming cannot establish strong GC-root reachability.
                 res.ReachableObjects = 0;
                 res.ReachableBytes = 0;
-                res.Mode += "（標本参照・到達性未計測）";
-
-                // Map sampled object IDs of target classes -> targetClassName
-                Dictionary<ulong, string> sampledTargetMap = new Dictionary<ulong, string>(65536);
-                foreach (KeyValuePair<ulong, List<ulong>> kv in sampleByClass) {
-                    string tName = null;
-                    if ((kv.Key & 0xFFFFFFFF00000000UL) == 0xFFFFFFFF00000000UL) {
-                        byte et = (byte)(kv.Key & 0xFFUL);
-                        tName = PrimArrayName(et);
-                    } else {
-                        ClassDef cd;
-                        if (classDefs.TryGetValue(kv.Key, out cd)) tName = cd.DecodedName;
-                    }
-                    if (string.IsNullOrEmpty(tName) || !targetClassNames.Contains(tName)) continue;
-                    List<ulong> sl = kv.Value;
-                    for (int i = 0; i < sl.Count; i++) sampledTargetMap[sl[i]] = tName;
+                if (droppedForObjectLimit) {
+                    res.Warning += (res.Warning.Length == 0 ? "" : " ") +
+                        "オブジェクト数が詳細グラフ解析の上限 (" + maxGraphObjects.ToString("N0", CultureInfo.InvariantCulture) + ") を超えたため、詳細グラフを省略してストリーミング解析へ切り替えました。保持サイズ・参照経路は未計測です。";
                 }
 
                 // Map static ref targets -> static owner label
@@ -2155,8 +2288,8 @@ public static class PerfLeakAnalyzer {
                     }
                 }
 
-                Dictionary<string, PerfLeakReferrer> refAgg = new Dictionary<string, PerfLeakReferrer>(StringComparer.Ordinal);
                 Dictionary<string, PerfLeakCollection> colAgg = new Dictionary<string, PerfLeakCollection>(StringComparer.Ordinal);
+                Dictionary<ulong, string> loaderClassName = new Dictionary<ulong, string>();
 
                 bool gz2;
                 byte[] instBuf = new byte[4096];
@@ -2192,64 +2325,45 @@ public static class PerfLeakAnalyzer {
                                     ulong cid = r.ReadId(idSize);
                                     int nbytes = (int)r.ReadU4();
                                     ClassDef cd;
-                                    if (nbytes > 0 && classDefs.TryGetValue(cid, out cd) && (cd.RefOffsets.Length > 0 || cd.IsCollection)) {
+                                    bool hasCd = classDefs.TryGetValue(cid, out cd);
+                                    if (hasCd && loaderClassCounts.ContainsKey(oid)) {
+                                        loaderClassName[oid] = cd.DecodedName;
+                                    }
+                                    if (hasCd && nbytes > 0 && cd.IsCollection && cd.ColSizeOffset >= 0) {
                                         if (nbytes > instBuf.Length) instBuf = new byte[nbytes];
                                         r.ReadExact(instBuf, 0, nbytes);
-                                        for (int i = 0; i < cd.RefOffsets.Length; i++) {
-                                            if (cd.RefIsWeak[i]) continue;
-                                            int off = cd.RefOffsets[i];
-                                            if (off + idSize > nbytes) break;
-                                            ulong tid = ReadBigEndianId(instBuf, off, idSize);
-                                            string tCls;
-                                            if (tid != 0 && sampledTargetMap.TryGetValue(tid, out tCls)) {
-                                                string fn = fieldNamePool[cd.RefFieldNameIds[i]];
-                                                string rk = tCls + "|" + cd.DecodedName + "|" + fn;
-                                                PerfLeakReferrer rf;
-                                                if (!refAgg.TryGetValue(rk, out rf)) {
-                                                    rf = new PerfLeakReferrer();
-                                                    rf.TargetClass = tCls;
-                                                    rf.HolderClass = cd.DecodedName;
-                                                    rf.FieldName = fn;
-                                                    rf.HolderOrigin = cd.Origin;
-                                                    rf.HolderProgram = cd.ProgramName;
-                                                    string[] stOwn;
-                                                    rf.SamplePath = staticTargetOwner.TryGetValue(oid, out stOwn)
-                                                        ? (stOwn[0] + " -> " + cd.DecodedName + "." + fn + " -> " + tCls)
-                                                        : (cd.DecodedName + "." + fn + " -> " + tCls);
-                                                    refAgg[rk] = rf;
-                                                }
-                                                rf.RefCount++;
-                                            }
+                                        int csz = 0;
+                                        if (cd.ColSizeIsLong && cd.ColSizeOffset + 8 <= nbytes) {
+                                            long lv = ReadBigEndianI8(instBuf, cd.ColSizeOffset);
+                                            csz = lv > int.MaxValue ? int.MaxValue : (lv < 0 ? 0 : (int)lv);
+                                        } else if (!cd.ColSizeIsLong && cd.ColSizeOffset + 4 <= nbytes) {
+                                            int iv = ReadBigEndianI4(instBuf, cd.ColSizeOffset);
+                                            csz = iv < 0 ? 0 : iv;
                                         }
-                                        if (cd.IsCollection && cd.ColSizeOffset >= 0) {
-                                            int csz = 0;
-                                            if (cd.ColSizeIsLong && cd.ColSizeOffset + 8 <= nbytes) {
-                                                long lv = ReadBigEndianI8(instBuf, cd.ColSizeOffset);
-                                                csz = lv > int.MaxValue ? int.MaxValue : (lv < 0 ? 0 : (int)lv);
-                                            } else if (!cd.ColSizeIsLong && cd.ColSizeOffset + 4 <= nbytes) {
-                                                int iv = ReadBigEndianI4(instBuf, cd.ColSizeOffset);
-                                                csz = iv < 0 ? 0 : iv;
-                                            }
-                                            if (csz >= 500) {
-                                                string[] stOwn;
-                                                string ownLbl = staticTargetOwner.TryGetValue(oid, out stOwn) ? stOwn[0] : "(インスタンス保持・大規模ヒープ)";
-                                                string ownOrg = (stOwn != null) ? stOwn[1] : "ミドルウェア / ライブラリ";
-                                                string ownPrg = (stOwn != null) ? stOwn[2] : "";
-                                                string ck = ownLbl + "|" + cd.DecodedName;
-                                                PerfLeakCollection col;
-                                                if (!colAgg.TryGetValue(ck, out col)) {
-                                                    col = new PerfLeakCollection();
-                                                    col.Key = ck;
-                                                    col.CollectionType = cd.DecodedName;
-                                                    col.OwnerLabel = ownLbl;
-                                                    col.OwnerOrigin = ownOrg;
-                                                    col.OwnerProgram = ownPrg;
+                                        if (csz >= 500) {
+                                            string[] stOwn;
+                                            string ownLbl = staticTargetOwner.TryGetValue(oid, out stOwn) ? stOwn[0] : "(インスタンス保持・大規模ヒープ)";
+                                            string ownOrg = (stOwn != null) ? stOwn[1] : "ミドルウェア / ライブラリ";
+                                            string ownPrg = (stOwn != null) ? stOwn[2] : "";
+                                            string ck = ownLbl + "|" + cd.DecodedName;
+                                            PerfLeakCollection col;
+                                            if (!colAgg.TryGetValue(ck, out col)) {
+                                                col = new PerfLeakCollection();
+                                                col.Key = ck;
+                                                col.CollectionType = cd.DecodedName;
+                                                col.OwnerLabel = ownLbl;
+                                                col.OwnerOrigin = ownOrg;
+                                                col.OwnerProgram = ownPrg;
+                                                col.ElementCount = csz;
+                                                col.InstanceCount = 1;
+                                                col.RetainedBytes = null;
+                                                col.PathToRoot = ownLbl + " -> " + cd.DecodedName + " (最大要素数 " + csz.ToString("N0", CultureInfo.InvariantCulture) + "・保持量未計測)";
+                                                colAgg[ck] = col;
+                                            } else {
+                                                col.InstanceCount++;
+                                                if (csz > col.ElementCount) {
                                                     col.ElementCount = csz;
-                                                    col.RetainedBytes = 0;
-                                                    col.PathToRoot = ownLbl + " -> " + cd.DecodedName + " (要素数 " + csz + ")";
-                                                    colAgg[ck] = col;
-                                                } else if (csz > col.ElementCount) {
-                                                    col.ElementCount = csz;
+                                                    col.PathToRoot = ownLbl + " -> " + cd.DecodedName + " (最大要素数 " + csz.ToString("N0", CultureInfo.InvariantCulture) + "・保持量未計測)";
                                                 }
                                             }
                                         }
@@ -2275,12 +2389,11 @@ public static class PerfLeakAnalyzer {
                     } catch (EndOfStreamException) { }
                 }
 
-                res.Referrers.AddRange(refAgg.Values);
-                res.Referrers.Sort(delegate(PerfLeakReferrer a, PerfLeakReferrer b) { return b.RefCount.CompareTo(a.RefCount); });
-                if (res.Referrers.Count > 80) res.Referrers.RemoveRange(80, res.Referrers.Count - 80);
-
                 res.LargeCollections.AddRange(colAgg.Values);
-                res.LargeCollections.Sort(delegate(PerfLeakCollection a, PerfLeakCollection b) { return b.ElementCount.CompareTo(a.ElementCount); });
+                res.LargeCollections.Sort(delegate(PerfLeakCollection a, PerfLeakCollection b) {
+                    int c = b.RetainedBytes.GetValueOrDefault().CompareTo(a.RetainedBytes.GetValueOrDefault());
+                    return c != 0 ? c : b.ElementCount.CompareTo(a.ElementCount);
+                });
                 if (res.LargeCollections.Count > 80) res.LargeCollections.RemoveRange(80, res.LargeCollections.Count - 80);
 
                 foreach (KeyValuePair<ulong, int> kv in loaderClassCounts) {
@@ -2288,11 +2401,12 @@ public static class PerfLeakAnalyzer {
                     List<string> apps;
                     string appStr = loaderAppSamples.TryGetValue(kv.Key, out apps) ? string.Join(", ", apps.ToArray()) : "";
                     if (kv.Value >= 10 || !string.IsNullOrEmpty(appStr)) {
+                        string resolvedName;
                         PerfLeakClassLoader cl = new PerfLeakClassLoader();
                         cl.LoaderId = kv.Key;
-                        cl.LoaderClass = "(ClassLoader #" + kv.Key.ToString("X", CultureInfo.InvariantCulture) + ")";
+                        cl.LoaderClass = loaderClassName.TryGetValue(kv.Key, out resolvedName) ? resolvedName : "（クラス名未取得）";
                         cl.LoadedClasses = kv.Value;
-                        cl.RetainedBytes = 0;
+                        cl.RetainedBytes = null;
                         cl.SampleAppClasses = appStr;
                         res.ClassLoaders.Add(cl);
                     }
@@ -2300,22 +2414,12 @@ public static class PerfLeakAnalyzer {
             }
 
             res.ClassLoaders.Sort(delegate(PerfLeakClassLoader a, PerfLeakClassLoader b) {
-                int c = b.RetainedBytes.CompareTo(a.RetainedBytes);
+                int c = b.RetainedBytes.GetValueOrDefault().CompareTo(a.RetainedBytes.GetValueOrDefault());
                 return c != 0 ? c : b.LoadedClasses.CompareTo(a.LoadedClasses);
             });
             if (res.ClassLoaders.Count > 25) res.ClassLoaders.RemoveRange(25, res.ClassLoaders.Count - 25);
 
             res.Valid = true;
-        } catch (GraphBudgetException ex) {
-            if (!allowGraph) {
-                // ストリーミング解析側には次のフォールバックは無い (ここで再入すると無限再帰になる)
-                res.Warning = "ヒープダンプの解析に失敗しました: " + ex.Message;
-                return res;
-            }
-            // Discard the incomplete graph; only the fallback can be published.
-            PerfLeakHprofResult fallback = AnalyzeHprof(path, priorityClasses, maxGraphObjects, uncompressedOops, content, false);
-            fallback.Warning = ex.Message + "。詳細グラフを破棄しました。 " + fallback.Warning;
-            return fallback;
         } catch (Exception ex) {
             res.Warning = "ヒープダンプの解析に失敗しました: " + ex.Message;
         }
@@ -2326,6 +2430,7 @@ public static class PerfLeakAnalyzer {
 public sealed class HeapGcClockWindow {
     public long First, Last;
     public bool Utc;
+    public bool AnchoredFromZip;
     public int? LocalOffset;
     public long? Boot;
     public int GcCount;
@@ -2342,12 +2447,46 @@ public sealed class HeapGcClockEvidence {
     public readonly List<HeapGcClockWindow> Windows = new List<HeapGcClockWindow>();
     public long Chars;
     public bool Incomplete;
+    public bool SawUnsupportedTimestamp;
+    public bool SawUptimeOnlyGc;
+
+    private sealed class UptimeRun {
+        public double FirstUptimeMs;
+        public double LastUptimeMs;
+        public int GcCount;
+        public int FullGcCount;
+        public int EvacFailCount;
+        public double FirstHeapAfterMb = double.NaN;
+        public double LastHeapAfterMb = double.NaN;
+        public double MinHeapAfterMb = double.NaN;
+        public double MaxHeapAfterMb = double.NaN;
+        public double HeapCapacityMb = double.NaN;
+    }
+
+    private readonly long _charLimit;
+    private readonly List<UptimeRun> _uptimeRuns = new List<UptimeRun>();
+    private bool _uptimeRestartPending;
+    private bool _inLegacyEvent;
+    private bool _legacyFull;
+    private bool _legacyRecordedHeap;
+    private HeapGcClockWindow _legacyWin;
+    private UptimeRun _legacyRun;
+
     private const long Epoch = 621355968000000000L;
     private static readonly Regex Unified = new Regex(@"^(?<d>(?:\[[^\]\r\n]{1,96}\]){1,16})\s*GC\([0-9]+\)", RegexOptions.CultureInvariant);
+    private static readonly Regex UnifiedUsing = new Regex(@"^(?<d>(?:\[[^\]\r\n]{1,96}\]){1,16})\s*Using\s+", RegexOptions.CultureInvariant);
+    private static readonly Regex LegacyGc = new Regex(@"^(?:(?<iso>[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:[.,][0-9]{1,9})?(?:Z|[+-][0-9]{2}:?[0-9]{2})?):\s*)?(?:(?<up>[0-9]+(?:[.,][0-9]+)?):\s*)?(?<rest>\[(?:Full\s+)?GC\b.*)$", RegexOptions.CultureInvariant);
     private static readonly Regex Token = new Regex(@"\[([^\]]+)\]", RegexOptions.CultureInvariant);
     private static readonly Regex Iso = new Regex(@"^(?<wall>[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})(?:[.,](?<frac>[0-9]{1,9}))?(?<zone>Z|[+-][0-9]{2}:?[0-9]{2})?$", RegexOptions.CultureInvariant);
     private static readonly Regex TimeNum = new Regex(@"^(?<n>[0-9]+(?:[.,][0-9]+)?)(?<unit>ms|ns|s)$", RegexOptions.CultureInvariant);
     private static readonly Regex HeapTransition = new Regex(@"(?<before>[0-9]+(?:\.[0-9]+)?)(?<bu>[BKMG])->(?<after>[0-9]+(?:\.[0-9]+)?)(?<au>[BKMG])\((?<cap>[0-9]+(?:\.[0-9]+)?)(?<cu>[BKMG])\)", RegexOptions.CultureInvariant);
+    private static readonly Regex LegacyG1Heap = new Regex(@"Heap:\s*(?<before>[0-9]+(?:\.[0-9]+)?)(?<bu>[BKMG])\([0-9]+(?:\.[0-9]+)?[BKMG]\)->(?<after>[0-9]+(?:\.[0-9]+)?)(?<au>[BKMG])\((?<cap>[0-9]+(?:\.[0-9]+)?)(?<cu>[BKMG])\)", RegexOptions.CultureInvariant);
+
+    public HeapGcClockEvidence() : this(long.MaxValue) { }
+
+    public HeapGcClockEvidence(long charLimit) {
+        _charLimit = charLimit > 0 ? charLimit : 0;
+    }
 
     private static double ToMb(string val, string unit) {
         double v;
@@ -2359,41 +2498,65 @@ public sealed class HeapGcClockEvidence {
         return double.NaN;
     }
 
-    private static bool ReadTime(string line, out long ticks, out bool utc, out int? localOffset, out long? boot, out bool summary) {
-        ticks = 0; utc = false; localOffset = null; boot = null; summary = false;
+    private static bool TryParseIso(string text, ref long wall, ref long isoUtc, ref int? localOffset) {
+        Match t = Iso.Match(text);
+        if (!t.Success) return false;
+        DateTime ts;
+        if (!DateTime.TryParseExact(t.Groups["wall"].Value, "yyyy-MM-dd'T'HH:mm:ss", CultureInfo.InvariantCulture, DateTimeStyles.None, out ts)) return true;
+        string frac = t.Groups["frac"].Value;
+        if (frac.Length > 0) ts = ts.AddTicks(int.Parse(frac.PadRight(7, '0').Substring(0, 7), CultureInfo.InvariantCulture));
+        string zone = t.Groups["zone"].Value;
+        if (zone.Length == 0) { if (wall == 0) wall = ts.Ticks; return true; }
+        int mins = 0;
+        if (zone != "Z") {
+            string z = zone.Replace(":", "");
+            int hh = int.Parse(z.Substring(1, 2), CultureInfo.InvariantCulture);
+            int mm = int.Parse(z.Substring(3, 2), CultureInfo.InvariantCulture);
+            if (hh > 14 || mm > 59 || (hh == 14 && mm != 0)) return true;
+            mins = (z[0] == '-' ? -1 : 1) * (hh * 60 + mm);
+        }
+        long v = ts.Ticks - (long)mins * TimeSpan.TicksPerMinute;
+        if (v <= 0 || v > DateTime.MaxValue.Ticks) return true;
+        if (isoUtc != 0 && Math.Abs(isoUtc - v) > TimeSpan.TicksPerMillisecond) return false;
+        isoUtc = v;
+        // A Z / zero-offset log may use utctime independently of the container TZ.
+        if (mins != 0) {
+            if (localOffset.HasValue && localOffset.Value != mins) return false;
+            localOffset = mins;
+        }
+        return true;
+    }
+
+    private static string ExtractOuterLegacyText(string rest) {
+        StringBuilder sb = new StringBuilder(rest.Length);
+        int depth = 0;
+        for (int i = 0; i < rest.Length; i++) {
+            char c = rest[i];
+            if (c == '[') {
+                depth++;
+                continue;
+            }
+            if (c == ']') {
+                depth--;
+                if (depth <= 0) break;
+                continue;
+            }
+            if (depth == 1) sb.Append(c);
+        }
+        return sb.ToString();
+    }
+
+    private static bool ReadTime(string line, out long ticks, out bool utc, out int? localOffset, out long? boot, out double uptimeMs, out bool summary, out bool sawGcLine) {
+        ticks = 0; utc = false; localOffset = null; boot = null; uptimeMs = -1; summary = false; sawGcLine = false;
         Match h = Unified.Match(line);
         if (!h.Success) return false;
         long wall = 0, isoUtc = 0, epochUtc = 0;
-        double uptimeMs = -1;
         bool gc = false;
         foreach (Match d in Token.Matches(h.Groups["d"].Value)) {
             string text = d.Groups[1].Value.Trim();
             if (text == "gc" || text.StartsWith("gc,", StringComparison.Ordinal)) { gc = true; summary = text == "gc"; continue; }
-            Match t = Iso.Match(text);
-            if (t.Success) {
-                DateTime ts;
-                if (!DateTime.TryParseExact(t.Groups["wall"].Value, "yyyy-MM-dd'T'HH:mm:ss", CultureInfo.InvariantCulture, DateTimeStyles.None, out ts)) continue;
-                string frac = t.Groups["frac"].Value;
-                if (frac.Length > 0) ts = ts.AddTicks(int.Parse(frac.PadRight(7, '0').Substring(0, 7), CultureInfo.InvariantCulture));
-                string zone = t.Groups["zone"].Value;
-                if (zone.Length == 0) { if (wall == 0) wall = ts.Ticks; continue; }
-                int mins = 0;
-                if (zone != "Z") {
-                    string z = zone.Replace(":", "");
-                    int hh = int.Parse(z.Substring(1, 2), CultureInfo.InvariantCulture);
-                    int mm = int.Parse(z.Substring(3, 2), CultureInfo.InvariantCulture);
-                    if (hh > 14 || mm > 59 || (hh == 14 && mm != 0)) continue;
-                    mins = (z[0] == '-' ? -1 : 1) * (hh * 60 + mm);
-                }
-                long v = ts.Ticks - (long)mins * TimeSpan.TicksPerMinute;
-                if (v <= 0 || v > DateTime.MaxValue.Ticks) continue;
-                if (isoUtc != 0 && Math.Abs(isoUtc - v) > TimeSpan.TicksPerMillisecond) return false;
-                isoUtc = v;
-                // A Z / zero-offset log may use utctime independently of the container TZ.
-                if (mins != 0) {
-                    if (localOffset.HasValue && localOffset.Value != mins) return false;
-                    localOffset = mins;
-                }
+            if (Iso.IsMatch(text)) {
+                if (!TryParseIso(text, ref wall, ref isoUtc, ref localOffset)) return false;
                 continue;
             }
             Match n = TimeNum.Match(text);
@@ -2417,6 +2580,7 @@ public sealed class HeapGcClockEvidence {
             }
         }
         if (!gc) return false;
+        sawGcLine = true;
         if (isoUtc != 0 && epochUtc != 0 && Math.Abs(isoUtc - epochUtc) > TimeSpan.TicksPerSecond) return false;
         ticks = isoUtc != 0 ? isoUtc : (epochUtc != 0 ? epochUtc : wall);
         utc = isoUtc != 0 || epochUtc != 0;
@@ -2425,39 +2589,39 @@ public sealed class HeapGcClockEvidence {
         return true;
     }
 
-    private void Observe(string line) {
-        long ticks;
-        bool utc;
-        int? offset;
-        long? boot;
-        bool summary;
-        if (!ReadTime(line, out ticks, out utc, out offset, out boot, out summary)) return;
+    private HeapGcClockWindow GetOrCreateWindow(long ticks, bool utc, int? offset, long? boot) {
         HeapGcClockWindow w = Windows.Count == 0 ? null : Windows[Windows.Count - 1];
         // Do not join observations across JVM restarts, changed clocks or a backwards wall clock.
         if (w == null || w.Utc != utc || w.LocalOffset != offset || ticks < w.Last ||
                 (w.Boot.HasValue && boot.HasValue && Math.Abs(w.Boot.Value - boot.Value) > 3 * TimeSpan.TicksPerSecond)) {
-            if (Windows.Count >= 128) { Incomplete = true; return; }
+            if (Windows.Count >= 128) { Incomplete = true; return null; }
             w = new HeapGcClockWindow { First = ticks, Last = ticks, Utc = utc, LocalOffset = offset, Boot = boot };
             Windows.Add(w);
         } else {
             w.Last = ticks;
             if (!w.Boot.HasValue) w.Boot = boot;
         }
-        // Lightweight GC behavior summary on the same pass (no extra memory or I/O).
-        if (line.IndexOf("Evacuation Failure", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                line.IndexOf("to-space exhausted", StringComparison.OrdinalIgnoreCase) >= 0) {
-            w.EvacFailCount++;
+        return w;
+    }
+
+    private UptimeRun GetOrCreateUptimeRun(double uptimeMs) {
+        SawUptimeOnlyGc = true;
+        UptimeRun run = _uptimeRuns.Count == 0 ? null : _uptimeRuns[_uptimeRuns.Count - 1];
+        if (run == null || _uptimeRestartPending || uptimeMs + 5000.0 < run.LastUptimeMs) {
+            _uptimeRestartPending = false;
+            if (_uptimeRuns.Count >= 128) { Incomplete = true; return null; }
+            run = new UptimeRun { FirstUptimeMs = uptimeMs, LastUptimeMs = uptimeMs };
+            _uptimeRuns.Add(run);
+        } else {
+            if (uptimeMs > run.LastUptimeMs) run.LastUptimeMs = uptimeMs;
         }
-        // Only the [gc] summary line carries the whole-heap transition; [gc,metaspace] / [gc,heap]
-        // (JDK 11: "Metaspace: 6K->6K(1056768K)", "PSYoungGen: ...") would double count and skew the trend.
-        Match hm = summary ? HeapTransition.Match(line) : Match.Empty;
-        if (hm.Success) {
+        return run;
+    }
+
+    private static void RecordHeapStats(HeapGcClockWindow w, UptimeRun run, bool isFull, double afterMb, double capMb) {
+        if (w != null) {
             w.GcCount++;
-            if (line.IndexOf("Pause Full", StringComparison.OrdinalIgnoreCase) >= 0) {
-                w.FullGcCount++;
-            }
-            double afterMb = ToMb(hm.Groups["after"].Value, hm.Groups["au"].Value);
-            double capMb = ToMb(hm.Groups["cap"].Value, hm.Groups["cu"].Value);
+            if (isFull) w.FullGcCount++;
             if (!double.IsNaN(afterMb)) {
                 if (double.IsNaN(w.FirstHeapAfterMb)) w.FirstHeapAfterMb = afterMb;
                 w.LastHeapAfterMb = afterMb;
@@ -2467,11 +2631,244 @@ public sealed class HeapGcClockEvidence {
             if (!double.IsNaN(capMb)) {
                 if (double.IsNaN(w.HeapCapacityMb) || capMb > w.HeapCapacityMb) w.HeapCapacityMb = capMb;
             }
+        } else if (run != null) {
+            run.GcCount++;
+            if (isFull) run.FullGcCount++;
+            if (!double.IsNaN(afterMb)) {
+                if (double.IsNaN(run.FirstHeapAfterMb)) run.FirstHeapAfterMb = afterMb;
+                run.LastHeapAfterMb = afterMb;
+                if (double.IsNaN(run.MinHeapAfterMb) || afterMb < run.MinHeapAfterMb) run.MinHeapAfterMb = afterMb;
+                if (double.IsNaN(run.MaxHeapAfterMb) || afterMb > run.MaxHeapAfterMb) run.MaxHeapAfterMb = afterMb;
+            }
+            if (!double.IsNaN(capMb)) {
+                if (double.IsNaN(run.HeapCapacityMb) || capMb > run.HeapCapacityMb) run.HeapCapacityMb = capMb;
+            }
+        }
+    }
+
+    private static void RecordEvacFail(HeapGcClockWindow w, UptimeRun run) {
+        if (w != null) w.EvacFailCount++;
+        else if (run != null) run.EvacFailCount++;
+    }
+
+    private void Observe(string line) {
+        if (string.IsNullOrEmpty(line)) return;
+        char c0 = line[0];
+
+        // JDK 8 multi-line G1 continuation lines (indented)
+        if (_inLegacyEvent && (c0 == ' ' || c0 == '\t')) {
+            if (line.IndexOf("Evacuation Failure", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    line.IndexOf("to-space exhausted", StringComparison.OrdinalIgnoreCase) >= 0) {
+                RecordEvacFail(_legacyWin, _legacyRun);
+            }
+            if (!_legacyRecordedHeap && line.IndexOf("Heap:", StringComparison.Ordinal) >= 0) {
+                Match g1m = LegacyG1Heap.Match(line);
+                if (g1m.Success) {
+                    double afterMb = ToMb(g1m.Groups["after"].Value, g1m.Groups["au"].Value);
+                    double capMb = ToMb(g1m.Groups["cap"].Value, g1m.Groups["cu"].Value);
+                    RecordHeapStats(_legacyWin, _legacyRun, _legacyFull, afterMb, capMb);
+                    _legacyRecordedHeap = true;
+                }
+            }
+            if (line.IndexOf("[Times:", StringComparison.Ordinal) >= 0) {
+                _inLegacyEvent = false;
+                _legacyWin = null;
+                _legacyRun = null;
+            }
+            return;
+        }
+
+        // Unified GC lines (starting with '[')
+        if (c0 == '[') {
+            _inLegacyEvent = false; _legacyWin = null; _legacyRun = null;
+            long ticks;
+            bool utc;
+            int? offset;
+            long? boot;
+            double uptimeMs;
+            bool summary;
+            bool sawGcLine;
+            if (ReadTime(line, out ticks, out utc, out offset, out boot, out uptimeMs, out summary, out sawGcLine)) {
+                HeapGcClockWindow w = GetOrCreateWindow(ticks, utc, offset, boot);
+                if (w == null) return;
+                if (line.IndexOf("Evacuation Failure", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        line.IndexOf("to-space exhausted", StringComparison.OrdinalIgnoreCase) >= 0) {
+                    w.EvacFailCount++;
+                }
+                // Only the [gc] summary line carries the whole-heap transition; [gc,metaspace] / [gc,heap]
+                // (JDK 11: "Metaspace: 6K->6K(1056768K)", "PSYoungGen: ...") would double count and skew the trend.
+                Match hm = summary ? HeapTransition.Match(line) : Match.Empty;
+                if (hm.Success) {
+                    bool isFull = line.IndexOf("Pause Full", StringComparison.OrdinalIgnoreCase) >= 0;
+                    RecordHeapStats(w, null, isFull,
+                        ToMb(hm.Groups["after"].Value, hm.Groups["au"].Value),
+                        ToMb(hm.Groups["cap"].Value, hm.Groups["cu"].Value));
+                }
+                return;
+            }
+            if (sawGcLine) {
+                if (uptimeMs >= 0) {
+                    UptimeRun run = GetOrCreateUptimeRun(uptimeMs);
+                    if (run == null) return;
+                    if (line.IndexOf("Evacuation Failure", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                            line.IndexOf("to-space exhausted", StringComparison.OrdinalIgnoreCase) >= 0) {
+                        run.EvacFailCount++;
+                    }
+                    Match hm = summary ? HeapTransition.Match(line) : Match.Empty;
+                    if (hm.Success) {
+                        bool isFull = line.IndexOf("Pause Full", StringComparison.OrdinalIgnoreCase) >= 0;
+                        RecordHeapStats(null, run, isFull,
+                            ToMb(hm.Groups["after"].Value, hm.Groups["au"].Value),
+                            ToMb(hm.Groups["cap"].Value, hm.Groups["cu"].Value));
+                    }
+                } else {
+                    SawUnsupportedTimestamp = true;
+                }
+                return;
+            }
+            // Detect JVM restart in uptime-only Unified GC logs (e.g. [0.003s][info][gc] Using G1)
+            if (line.IndexOf("Using ", StringComparison.Ordinal) >= 0) {
+                Match um = UnifiedUsing.Match(line);
+                if (um.Success && um.Groups["d"].Value.IndexOf("[gc", StringComparison.Ordinal) >= 0 && _uptimeRuns.Count > 0) {
+                    _uptimeRestartPending = true;
+                }
+            }
+            // JDK 8 GC line with neither timestamp nor uptime
+            if (line.StartsWith("[GC ", StringComparison.Ordinal) || line.StartsWith("[Full GC ", StringComparison.Ordinal)) {
+                SawUnsupportedTimestamp = true;
+            }
+            return;
+        }
+
+        // JDK 8 Legacy GC lines (starting with digit: ISO date or uptime seconds)
+        if (c0 >= '0' && c0 <= '9') {
+            Match lm = LegacyGc.Match(line);
+            if (!lm.Success) return;
+            _inLegacyEvent = false; _legacyWin = null; _legacyRun = null;
+
+            string isoText = lm.Groups["iso"].Value;
+            string upText = lm.Groups["up"].Value;
+            string rest = lm.Groups["rest"].Value;
+            long wall = 0, isoUtc = 0;
+            int? localOffset = null;
+            if (isoText.Length > 0) {
+                if (!TryParseIso(isoText, ref wall, ref isoUtc, ref localOffset)) return;
+            }
+            double uptimeMs = -1;
+            if (upText.Length > 0) {
+                double uSec;
+                if (double.TryParse(upText.Replace(',', '.'), NumberStyles.AllowDecimalPoint, CultureInfo.InvariantCulture, out uSec) &&
+                        uSec >= 0 && uSec <= 3153600000.0) {
+                    uptimeMs = uSec * 1000.0;
+                }
+            }
+            long ticks = isoUtc != 0 ? isoUtc : wall;
+            bool utc = isoUtc != 0;
+            HeapGcClockWindow targetWin = null;
+            UptimeRun targetRun = null;
+            if (ticks > 0) {
+                long? boot = uptimeMs >= 0 ? (long?)(ticks - (long)(uptimeMs * TimeSpan.TicksPerMillisecond)) : null;
+                targetWin = GetOrCreateWindow(ticks, utc, localOffset, boot);
+                if (targetWin == null) return;
+            } else if (uptimeMs >= 0) {
+                targetRun = GetOrCreateUptimeRun(uptimeMs);
+                if (targetRun == null) return;
+            } else {
+                SawUnsupportedTimestamp = true;
+                return;
+            }
+
+            if (rest.IndexOf("Evacuation Failure", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    rest.IndexOf("to-space exhausted", StringComparison.OrdinalIgnoreCase) >= 0) {
+                RecordEvacFail(targetWin, targetRun);
+            }
+            bool isConcurrent = rest.StartsWith("[GC concurrent-", StringComparison.OrdinalIgnoreCase);
+            if (isConcurrent) return;
+
+            bool isFull = rest.StartsWith("[Full GC", StringComparison.Ordinal) ||
+                rest.IndexOf("(full)", StringComparison.OrdinalIgnoreCase) >= 0;
+            string outer = ExtractOuterLegacyText(rest);
+            Match hm = HeapTransition.Match(outer);
+            if (hm.Success) {
+                RecordHeapStats(targetWin, targetRun, isFull,
+                    ToMb(hm.Groups["after"].Value, hm.Groups["au"].Value),
+                    ToMb(hm.Groups["cap"].Value, hm.Groups["cu"].Value));
+                _legacyRecordedHeap = true;
+            } else {
+                _legacyRecordedHeap = false;
+            }
+            if (rest.IndexOf("[Times:", StringComparison.Ordinal) < 0) {
+                _inLegacyEvent = true;
+                _legacyFull = isFull;
+                _legacyWin = targetWin;
+                _legacyRun = targetRun;
+            }
+        }
+    }
+
+    public void FeedLine(string line) {
+        if (Incomplete) return;
+        long add = (line == null ? 0L : (long)line.Length) + 1L;
+        if (Chars >= _charLimit) {
+            Incomplete = true;
+            return;
+        }
+        if (Chars + add > _charLimit) {
+            Chars = _charLimit;
+            Incomplete = true;
+            return;
+        }
+        Chars += add;
+        if (string.IsNullOrEmpty(line)) return;
+        char c0 = line[0];
+        if (c0 == '[' || (c0 >= '0' && c0 <= '9') || (_inLegacyEvent && (c0 == ' ' || c0 == '\t'))) {
+            Observe(line.Length > 768 ? line.Substring(0, 768) : line);
+        }
+    }
+
+    public void Finish(long anchorWallTicks) {
+        _inLegacyEvent = false;
+        _legacyWin = null;
+        _legacyRun = null;
+        if (Windows.Count == 0 && _uptimeRuns.Count > 0) {
+            if (anchorWallTicks > 0) {
+                UptimeRun last = _uptimeRuns[_uptimeRuns.Count - 1];
+                long spanTicks = (long)((last.LastUptimeMs - last.FirstUptimeMs) * TimeSpan.TicksPerMillisecond);
+                long firstTicks = anchorWallTicks - spanTicks;
+                if (firstTicks > 0) {
+                    long bootTicks = firstTicks - (long)(last.FirstUptimeMs * TimeSpan.TicksPerMillisecond);
+                    Windows.Add(new HeapGcClockWindow {
+                        First = firstTicks,
+                        Last = anchorWallTicks,
+                        Utc = false,
+                        AnchoredFromZip = true,
+                        LocalOffset = null,
+                        Boot = bootTicks > 0 ? (long?)bootTicks : null,
+                        GcCount = last.GcCount,
+                        FullGcCount = last.FullGcCount,
+                        EvacFailCount = last.EvacFailCount,
+                        FirstHeapAfterMb = last.FirstHeapAfterMb,
+                        LastHeapAfterMb = last.LastHeapAfterMb,
+                        MinHeapAfterMb = last.MinHeapAfterMb,
+                        MaxHeapAfterMb = last.MaxHeapAfterMb,
+                        HeapCapacityMb = last.HeapCapacityMb
+                    });
+                    if (_uptimeRuns.Count > 1) Incomplete = true;
+                } else {
+                    SawUnsupportedTimestamp = true;
+                }
+            } else {
+                SawUnsupportedTimestamp = true;
+            }
         }
     }
 
     public static HeapGcClockEvidence Read(Stream stream, long charLimit) {
-        var res = new HeapGcClockEvidence();
+        return Read(stream, charLimit, 0L);
+    }
+
+    public static HeapGcClockEvidence Read(Stream stream, long charLimit, long anchorWallTicks) {
+        var res = new HeapGcClockEvidence(charLimit);
         // Bound decompressed input and retained line prefix even on malformed/compressed files.
         using (var reader = new StreamReader(stream, new UTF8Encoding(false, false), true, 16384, true)) {
             var buffer = new char[16384];
@@ -2491,14 +2888,25 @@ public sealed class HeapGcClockEvidence {
                     int keep = Math.Min(end - pos, 768 - line.Length);
                     if (keep > 0) line.Append(buffer, pos, keep);
                     if (newline >= 0) {
-                        if (line.Length > 0 && line[0] == '[') res.Observe(line.ToString());
+                        if (line.Length > 0) {
+                            char c0 = line[0];
+                            if (c0 == '[' || (c0 >= '0' && c0 <= '9') || (res._inLegacyEvent && (c0 == ' ' || c0 == '\t'))) {
+                                res.Observe(line.ToString());
+                            }
+                        }
                         line.Length = 0;
                     }
                     pos = newline < 0 ? n : newline + 1;
                 }
             }
-            if (!res.Incomplete && line.Length > 0 && line[0] == '[') res.Observe(line.ToString());
+            if (!res.Incomplete && line.Length > 0) {
+                char c0 = line[0];
+                if (c0 == '[' || (c0 >= '0' && c0 <= '9') || (res._inLegacyEvent && (c0 == ' ' || c0 == '\t'))) {
+                    res.Observe(line.ToString());
+                }
+            }
         }
+        res.Finish(anchorWallTicks);
         return res;
     }
 }

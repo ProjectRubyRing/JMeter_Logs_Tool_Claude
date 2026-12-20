@@ -545,7 +545,7 @@ function Format-ListRowBasis {
     # CLI (-EstimateListTime) と GUI で共用する、候補行数のラベルと根拠の説明
     # (末尾まで読んだ場合も簡易カウントの「候補行数」であり、本解析の最終出力行数「実数」とは区別する)
     param($Stats)
-    $scopeCaveat = '行頭に日時があり同じ行に XML 開始タグを含む候補行 (一覧に出力するのは、そのうち ErrorFlag / CA_ERRORFLG が 0 以外の行。同じ行にタグがない XML は 0 と同じ扱い)。時刻なし先頭行・継続行開始の XML・対象期間 (開始時刻 ～ 終了時刻) による絞り込みは反映していません'
+    $scopeCaveat = '行頭に日時があり同じ行に XML 開始タグを含む候補行 (一覧に出力するのは、そのうち ErrorFlag / CA_ERRORFLG が正常値以外の行。同じ行にタグがない XML は正常値と同じ扱い)。時刻なし先頭行・継続行開始の XML・対象期間 (開始時刻 ～ 終了時刻) による絞り込みは反映していません'
     if ($Stats.Exact) {
         return [pscustomobject]@{
             Label  = '全ファイル走査済みの候補行数'
