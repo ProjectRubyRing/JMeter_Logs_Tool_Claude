@@ -2202,16 +2202,6 @@ function Complete-TextEntry {
         if ($null -ne $sql) { Write-SqlRecord $Time $LineNo $sql }
         return
     }
-    if ($script:Fast) {
-        # 高速化の処理 (C#): 下と同じ処理で記録し、SQL の手がかりがある場合だけ全文を受け取る
-        $full = $script:FastTextEntry::Write($script:Ckpt, $script:CkTimeUnknown, $Time.Ticks, $Level, $Class, $LineNo, $Logger, $Rest, $Cont, $EndLine, $Thread, $script:optSql)
-        if ($Class -eq 'ERROR') { $script:CkErr++ } else { $script:CkWarn++ }
-        if ($null -ne $full) {
-            $sql = Get-SqlFromText $full $script:FastTextEntry::Logger
-            if ($null -ne $sql) { Write-SqlRecord $Time $LineNo $sql }
-        }
-        return
-    }
 
     $msgRaw = ''
     if ($null -ne $Logger) {
@@ -3701,35 +3691,55 @@ function Read-Checkpoint {
                 if ($wOn -and $ticks -gt 0 -and ($ticks -lt $wS -or $ticks -gt $wE)) { Add-WinOut $File 'SEARCH' 1; continue }
                 Add-SearchHit $File $ticks $ln $wi $text
             }
-            elseif ($tag -eq 4) {
-                if ($fastXml) {
-                    # 高速化の処理 (C#): 続くレコード 4 を C# で集計・登録する (下と同じ処理。C# で登録できない行は Add-TraceHit で登録する)
-                    if ($null -eq $trRep) {
-                        $trRep = $script:FastTraceReplay::new()
-                        $trRep.OptTrace = [bool]$script:optTrace
-                        $trRep.IsTaskTrace = ($File.TaskSrc -eq 'TRACE')
-                        $trRep.IdxCache = $script:TraceIdxCache
-                        $trRep.Counts = $script:TraceCounts
-                        $trRep.Rows = $script:TraceRows
-                        $trRep.MaxRows = $script:MaxTraceRows
-                        $trRep.MinuteTicks = $script:MinuteTicks
-                        $trRep.WinOn = $wOn; $trRep.WinStart = $wS; $trRep.WinEnd = $wE
-                        $trRep.KindLabel = [string]$script:KindLabel[$File.Kind]
-                        $trRep.Container = $File.Container; $trRep.Service = $File.Service; $trRep.Task = $File.Task; $trRep.RelPath = $File.RelPath
-                    }
-                    if ($null -eq $trRep.TaskMin -and $null -ne $File.TaskLoad) {
-                        $trRep.TaskMin = $File.TaskLoad.Min; $trRep.TaskWidth = $File.TaskLoad.Width; $trRep.TaskCounts = $File.TaskCounts
-                    }
-                    $hasRow = $trRep.Run($br)
-                    if ($trRep.Hits -gt 0) {
-                        $File.TraceHits += $trRep.Hits
-                        $script:TraceTotal += $trRep.Hits
-                    }
-                    if ($trRep.OutWin -gt 0) { Add-WinOut $File 'TRACE' $trRep.OutWin }
-                    if ($hasRow) { Add-TraceHit $File $trRep.PendingTicks $trRep.PendingLineNo $trRep.PendingIndexes $trRep.PendingText }
-                    else { $pendTag = $trRep.NextTag }
-                    continue
+            elseif ($fastXml -and ($tag -eq 4 -or $tag -eq 13)) {
+                # 高速化の処理 (C#): tracelog の抽出行 (レコード 4) と XML (レコード 13) が続く部分をまとめて読み戻す (下のそれぞれの処理と同じ。
+                # C# で登録できない行は Add-TraceHit / Add-TraceXmlRow で登録する)
+                if ($null -eq $trRep) {
+                    $trRep = $script:FastTraceReplay::new()
+                    $trRep.OptTrace = [bool]$script:optTrace
+                    $trRep.IsTaskTrace = ($File.TaskSrc -eq 'TRACE')
+                    $trRep.IdxCache = $script:TraceIdxCache
+                    $trRep.Counts = $script:TraceCounts
+                    $trRep.Rows = $script:TraceRows
+                    $trRep.MaxRows = $script:MaxTraceRows
+                    $trRep.MinuteTicks = $script:MinuteTicks
+                    $trRep.WinOn = $wOn; $trRep.WinStart = $wS; $trRep.WinEnd = $wE
+                    $trRep.KindLabel = [string]$script:KindLabel[$File.Kind]
+                    $trRep.Container = $File.Container; $trRep.Service = $File.Service; $trRep.Task = $File.Task; $trRep.RelPath = $File.RelPath
+                    $txRep = New-FastXmlReplay ($File.Seq - 1) $script:TraceXmlFlagHours $script:TraceXmlFlagValues $wOn $wS $wE `
+                        $script:TraceXmlColIndex $script:TraceXmlColNames $script:TraceXmlColWidth $script:MaxTraceXmlCols $script:MaxTraceXmlRows `
+                        $script:TraceXmlRowTicks $script:TraceXmlRowOffsets $script:TraceXmlSpillWriter
                 }
+                if ($null -eq $trRep.TaskMin -and $null -ne $File.TaskLoad) {
+                    $trRep.TaskMin = $File.TaskLoad.Min; $trRep.TaskWidth = $File.TaskLoad.Width; $trRep.TaskCounts = $File.TaskCounts
+                }
+                $txRep.SpillWriter = $script:TraceXmlSpillWriter
+                $pendTag = $trRep.Run($br, $tag, $txRep)
+                if ($trRep.Hits -gt 0) {
+                    $File.TraceHits += $trRep.Hits
+                    $script:TraceTotal += $trRep.Hits
+                }
+                if ($trRep.OutWin -gt 0) { Add-WinOut $File 'TRACE' $trRep.OutWin }
+                if ($txRep.Rows -gt 0) {
+                    $File.TraceXmlRows += $txRep.Rows
+                    $script:TraceXmlTotal += $txRep.Rows
+                    $File.TraceXmlFlagErr += $txRep.FlagErr
+                    $script:TraceXmlFlagErr += $txRep.FlagErr
+                }
+                if ($txRep.HasOver) { $script:TraceXmlHasOver = $true }
+                if ($txRep.HasNote) { $script:TraceXmlHasNote = $true }
+                $script:CalTraceKeep += $txRep.CalKeepTicks
+                $script:CalTraceReplay += $txRep.CalTicks
+                if ($txRep.OutWin -gt 0) { Add-WinOut $File 'TRACEXML' $txRep.OutWin }
+                if ($trRep.HasPending) { Add-TraceHit $File $trRep.PendingTicks $trRep.PendingLineNo $trRep.PendingIndexes $trRep.PendingText }
+                elseif ($null -ne $txRep.Pending) {
+                    $calT0 = [System.Diagnostics.Stopwatch]::GetTimestamp()
+                    $xr = $txRep.Pending
+                    Add-TraceXmlRow $File $xr.Ticks $xr.LineNo $xr.Root $xr.Note $xr.Other $xr.Raw $xr.Flag $xr.Names $xr.Values
+                    $script:CalTraceReplay += [System.Diagnostics.Stopwatch]::GetTimestamp() - $calT0
+                }
+            }
+            elseif ($tag -eq 4) {
                 $ticks = $br.ReadInt64()
                 $ln = $br.ReadInt32()
                 $wi = $br.ReadString()
@@ -3786,6 +3796,16 @@ function Read-Checkpoint {
                 if ($wOn -and $ticks -gt 0 -and ($ticks -lt $wS -or $ticks -gt $wE)) { Add-WinOut $File 'ACCESS' 1; continue }
                 Add-AccessRow $File $ticks $ln $axRoot $axNote $axOther $axRaw $axFlag $axNames $axValues $httpStatus
                 $script:CalAccessReplay += [System.Diagnostics.Stopwatch]::GetTimestamp() - $calT0
+            }
+            elseif ($script:Fast -and ($tag -eq 6 -or $tag -eq 8)) {
+                # 高速化の処理 (C#): GC イベント・安全点の停止が続く部分をまとめて読み戻す (下のそれぞれの処理と同じ)
+                $jvm = Get-GcJvm $File
+                $e0 = $jvm.Events.Count; $s0 = $jvm.Safepoints.Count
+                $pendTag = $script:FastGcStats::Replay($br, $tag, $jvm.Events, $jvm.Safepoints, $File.RelPath, $File, $script:GcNaN)
+                if ($script:GcFileFirst -lt 0 -and $jvm.Events.Count -gt $e0) { $script:GcFileFirst = $e0 }
+                if ($script:GcFileSpFirst -lt 0 -and $jvm.Safepoints.Count -gt $s0) { $script:GcFileSpFirst = $s0 }
+                $File.GcEvents += $script:FastGcStats::GcCount
+                $script:GcEventTotal += $script:FastGcStats::GcCount
             }
             elseif ($tag -eq 6) {
                 # GC イベント
@@ -3917,34 +3937,6 @@ function Read-Checkpoint {
             elseif ($tag -eq 13) {
                 # tracelog の XML 1 件 (ErrorFlag + 展開した項目)
                 $calT0 = [System.Diagnostics.Stopwatch]::GetTimestamp()
-                if ($fastXml) {
-                    # 高速化の処理 (C#): 下と同じ形式を読み戻す。正常行・期間外行・上限超過行は文字列を生成せず集計し、保持行は一時ファイルへ書き出す
-                    if ($null -eq $txRep) {
-                        $txRep = New-FastXmlReplay ($File.Seq - 1) $script:TraceXmlFlagHours $script:TraceXmlFlagValues $wOn $wS $wE `
-                            $script:TraceXmlColIndex $script:TraceXmlColNames $script:TraceXmlColWidth $script:MaxTraceXmlCols $script:MaxTraceXmlRows `
-                            $script:TraceXmlRowTicks $script:TraceXmlRowOffsets $script:TraceXmlSpillWriter
-                    }
-                    else { $txRep.SpillWriter = $script:TraceXmlSpillWriter }
-                    $hasRow = $txRep.Run($br, 13)
-                    if ($txRep.Rows -gt 0) {
-                        $File.TraceXmlRows += $txRep.Rows
-                        $script:TraceXmlTotal += $txRep.Rows
-                        $File.TraceXmlFlagErr += $txRep.FlagErr
-                        $script:TraceXmlFlagErr += $txRep.FlagErr
-                    }
-                    if ($txRep.HasOver) { $script:TraceXmlHasOver = $true }
-                    if ($txRep.HasNote) { $script:TraceXmlHasNote = $true }
-                    if ($txRep.CalKeepTicks -gt 0) { $script:CalTraceKeep += $txRep.CalKeepTicks }
-                    if ($txRep.OutWin -gt 0) { Add-WinOut $File 'TRACEXML' $txRep.OutWin }
-                    if ($hasRow) {
-                        $xr = $txRep.Pending
-                        Add-TraceXmlRow $File $xr.Ticks $xr.LineNo $xr.Root $xr.Note $xr.Other $xr.Raw $xr.Flag $xr.Names $xr.Values
-                        $txRep.SpillWriter = $script:TraceXmlSpillWriter
-                    }
-                    else { $pendTag = $txRep.NextTag }
-                    $script:CalTraceReplay += [System.Diagnostics.Stopwatch]::GetTimestamp() - $calT0
-                    continue
-                }
                 $ticks = $br.ReadInt64()
                 $ln = $br.ReadInt32()
                 $txRoot = $br.ReadString()
@@ -11040,8 +11032,8 @@ function Write-TaskTable {
     $r = $Row
     foreach ($item in $Rows) {       # (変数名は大文字・小文字を区別しないため、$row は [int]$Row と同じ変数になる。別の名前にすること)
         $r++
-        $vals = New-Object object[] $n
-        $sts = New-Object int[] $n
+        $vals = [object[]]::new($n)
+        $sts = [int[]]::new($n)
         for ($i = 0; $i -lt $n; $i++) {
             $v = $item[$i]
             if ($v -is [hashtable] -and $v.ContainsKey('S')) { $vals[$i] = $v.V; $sts[$i] = [int]$v.S }
@@ -11173,8 +11165,8 @@ function Write-TaskAnalysisSheet {
     foreach ($g in $Groups) {
         $no++
         $r++
-        $rv = New-Object object[] $nc
-        $rs = New-Object int[] $nc
+        $rv = [object[]]::new($nc)
+        $rs = [int[]]::new($nc)
         for ($i = 0; $i -lt $nc; $i++) { $rs[$i] = $script:S_WRAP }
         $rv[0] = $no; $rs[0] = $script:S_INT
         $rv[1] = $g.Judge; $rs[1] = $script:TaskJudgeStyles[$g.JudgeLevel]
@@ -11294,8 +11286,8 @@ function Write-TaskChartSheet {
         for ($q = 0; $q -lt $g.N; $q++) {
             $t = $g.Tasks[$q]
             $rr++
-            $rv = New-Object object[] 24
-            $rs = New-Object int[] 24
+            $rv = [object[]]::new(24)
+            $rs = [int[]]::new(24)
             for ($i = 0; $i -lt 24; $i++) { $rs[$i] = -1 }
             $rv[12] = $t.Label; $rs[12] = $script:S_TEXT; $rs[13] = $script:S_TEXT
             $rv[14] = (Get-TaskIdText $t)
@@ -11312,8 +11304,8 @@ function Write-TaskChartSheet {
             $labels[$q] = $t.Label; $totals[$q] = $t.Total; $evens[$q] = $t.Even
         }
         $rr++
-        $rv = New-Object object[] 24
-        $rs = New-Object int[] 24
+        $rv = [object[]]::new(24)
+        $rs = [int[]]::new(24)
         for ($i = 0; $i -lt 24; $i++) { $rs[$i] = -1 }
         $rv[12] = '合計'
         for ($i = 12; $i -le 17; $i++) { $rs[$i] = $script:S_LABEL }
@@ -11393,8 +11385,8 @@ function Write-TaskHourlySheet {
         Write-XlsxRow $sheet ($r + 1) $hv $hs 32
         $first = $r + 2
         for ($b = 0; $b -lt $bk.Count; $b++) {
-            $rv = New-Object object[] $nCols
-            $rs = New-Object int[] $nCols
+            $rv = [object[]]::new($nCols)
+            $rs = [int[]]::new($nCols)
             for ($i = 0; $i -lt $nCols; $i++) { $rs[$i] = -1 }
             $rv[0] = [datetime]::new($bk.First + [long]$b * $bk.Unit)
             $rs[0] = $script:S_DT_MIN
@@ -11685,8 +11677,8 @@ function Write-TaskEcsSheet {
         if ($null -eq $p.MaxTask -or $p.Max -le 0) { continue }
         $r++
         $no++
-        $rv = New-Object object[] $nc
-        $rs = New-Object int[] $nc
+        $rv = [object[]]::new($nc)
+        $rs = [int[]]::new($nc)
         for ($i = 0; $i -lt $nc; $i++) { $rs[$i] = -1 }
         $rv[0] = $no; $rs[0] = $script:S_INT
         $rs[1] = $script:S_TEXT
@@ -11755,8 +11747,8 @@ function Write-TaskEcsSheet {
     for ($i = 4; $i -lt $nc; $i++) { $textW += $widths[$i] }
     foreach ($gd in $guide) {
         $r++
-        $rv = New-Object object[] $nc
-        $rs = New-Object int[] $nc
+        $rv = [object[]]::new($nc)
+        $rs = [int[]]::new($nc)
         for ($i = 0; $i -lt $nc; $i++) { $rs[$i] = -1 }
         $rv[1] = $gd[0]
         for ($i = 1; $i -le 3; $i++) { $rs[$i] = $script:S_LABEL }
@@ -11809,13 +11801,13 @@ function Write-TaskDataSheet {
         $hv[$gl.ActiveCol] = '稼働タスク数'
         $hv[$gl.MaxNameCol] = '最大のタスク (表示名)'
         Write-XlsxRow $sheet $gl.Header $hv $hs 32
-        $rs = New-Object int[] $n
+        $rs = [int[]]::new($n)
         for ($i = 0; $i -lt $n; $i++) { $rs[$i] = $script:S_INT }
         $rs[0] = $script:S_DT_MIN
         $rs[$gl.AvgCol] = $script:S_DEC1
         $rs[$gl.MaxNameCol] = $script:S_TEXT
         for ($b = 0; $b -lt $bk.Count; $b++) {
-            $rv = New-Object object[] $n
+            $rv = [object[]]::new($n)
             $rv[0] = [datetime]::new($bk.First + [long]$b * $bk.Unit)
             for ($s = 0; $s -lt $gl.SeriesCount; $s++) { $rv[1 + $s] = (Get-TaskNum $bk.Data[$s][$b]) }
             $rv[$gl.TotalCol] = (Get-TaskNum $bk.Total[$b])
@@ -12237,7 +12229,7 @@ function Write-MwAccessSheets {
         if ($cats[$item.Cat].Total -gt 0) { $share = 100.0 * $b.Total / $cats[$item.Cat].Total }
         $errRate = $null
         if ($b.Total -gt 0) { $errRate = 100.0 * ($b.B[2] + $b.B[3]) / $b.Total }
-        $row = New-Object object[] (15 + $nSt)
+        $row = [object[]]::new(15 + $nSt)
         $row[0] = $script:MwAccessCatLabels[$item.Cat]
         $row[1] = $item.Container
         $row[2] = $item.Service
@@ -12293,7 +12285,7 @@ function Write-MwAccessSheets {
         $b = $item.Stat
         $errRate = $null
         if ($b.Total -gt 0) { $errRate = 100.0 * ($b.B[2] + $b.B[3]) / $b.Total }
-        $row = New-Object object[] (13 + $nSt)
+        $row = [object[]]::new(13 + $nSt)
         $row[0] = $script:MwAccessCatLabels[$item.Cat]
         $row[1] = Get-TaskDate $item.Hour
         $row[2] = $item.Container
@@ -13504,7 +13496,7 @@ namespace LogAnalysisFast
         // 結果 (Run を呼ぶたびに 0 から数える)
         public int Rows, FlagErr, OutWin, HttpKnown, Http4xx, Http5xx;
         public bool HasOver, HasNote;
-        public long CalKeepTicks;
+        public long CalKeepTicks, CalTicks;      // 一覧に残す行の書き出し / 読み戻し全体にかかった時間 (Stopwatch の単位)
         public StoredXmlRecord Pending;
         public int NextTag;
 
@@ -13560,8 +13552,27 @@ namespace LogAnalysisFast
         // tag (5 / 13) を読み込んだ後に呼ぶ。戻り値: true = Pending の行を登録する (次のタグは未読) / false = 次のタグを読み込み済み (NextTag)
         public bool Run(BinaryReader br, int tag)
         {
+            Reset();
+            return Continue(br, tag);
+        }
+
+        public void Reset()
+        {
             Rows = 0; FlagErr = 0; OutWin = 0; HttpKnown = 0; Http4xx = 0; Http5xx = 0;
-            HasOver = false; HasNote = false; CalKeepTicks = 0; Pending = null; NextTag = -1;
+            HasOver = false; HasNote = false; CalKeepTicks = 0; CalTicks = 0; Pending = null; NextTag = -1;
+        }
+
+        // 結果を 0 に戻さずに続きを読み戻す
+        public bool Continue(BinaryReader br, int tag)
+        {
+            long start = Stopwatch.GetTimestamp();
+            bool pending = ReadRecords(br, tag);
+            CalTicks += Stopwatch.GetTimestamp() - start;
+            return pending;
+        }
+
+        private bool ReadRecords(BinaryReader br, int tag)
+        {
             bool isAccess = (tag == 5);
             while (true)
             {
@@ -13709,10 +13720,30 @@ namespace LogAnalysisFast
         public string PendingIndexes, PendingText;
         public int NextTag;
 
-        // tag (4) を読み込んだ後に呼ぶ。戻り値: true = Pending の行を登録する (次のタグは未読) / false = 次のタグを読み込み済み (NextTag)
-        public bool Run(BinaryReader br)
+        // tag (4 = 抽出行 / 13 = XML) を読み込んだ後に呼び、どちらかの記録が続く間を読み戻す (抽出行と XML は交互に並ぶことが多いため、まとめて処理する)。
+        // 戻り値: 次のタグ。-1 = 登録が必要な行がある (HasPending の場合はこのオブジェクトの Pending、それ以外は xml.Pending。次のタグは未読)
+        public int Run(BinaryReader br, int tag, XmlReplay xml)
         {
             Hits = 0; OutWin = 0; HasPending = false; NextTag = -1;
+            xml.Reset();
+            while (true)
+            {
+                if (tag == 4)
+                {
+                    if (ReadHits(br)) { return -1; }
+                    tag = NextTag;
+                }
+                else if (tag == 13)
+                {
+                    if (xml.Continue(br, 13)) { return -1; }
+                    tag = xml.NextTag;
+                }
+                else { return tag; }
+            }
+        }
+
+        private bool ReadHits(BinaryReader br)
+        {
             while (true)
             {
                 long t = br.ReadInt64();
@@ -15668,6 +15699,47 @@ namespace LogAnalysisFast
         private static void Inc(Hashtable h, string key) { h[key] = (int)h[key] + 1; }
         private static void Add(Hashtable h, string key, double v) { h[key] = (double)h[key] + v; }
 
+        // 再開用ファイルの GC イベント (レコード 6) と安全点の停止 (レコード 8) が続く部分を読み戻し、JVM の一覧に加える (Add-GcEvent / Add-GcSafepoint と同じ処理)。
+        // 戻り値: 次のタグ。GcCount = 登録した GC の件数 (JVM の起動・停止を除く)
+        public static int GcCount;
+        public static int CatConc;
+
+        public static int Replay(BinaryReader br, int tag, List<object> events, List<object> safepoints, string relPath, object file, double[] template)
+        {
+            GcCount = 0;
+            while (true)
+            {
+                if (tag == 6)
+                {
+                    long ticks = br.ReadInt64();
+                    double up = br.ReadDouble();
+                    int lineNo = br.ReadInt32();
+                    int id = br.ReadInt32();
+                    int cat = br.ReadByte();
+                    string type = br.ReadString();
+                    string cause = br.ReadString();
+                    int flags = br.ReadInt32();
+                    string note = br.ReadString();
+                    string raw = br.ReadString();
+                    byte[] bytes = br.ReadBytes(br.ReadByte() * 8);
+                    double[] nums = (double[])template.Clone();
+                    Buffer.BlockCopy(bytes, 0, nums, 0, Math.Min(bytes.Length, nums.Length * 8));
+                    events.Add(new object[] { ticks, up, cat, type, cause, id, relPath, lineNo, flags, note, raw, nums, file });
+                    if (cat <= CatConc) { GcCount++; }
+                }
+                else if (tag == 8)
+                {
+                    long ticks = br.ReadInt64();
+                    double up = br.ReadDouble();
+                    double total = br.ReadDouble();
+                    double reach = br.ReadDouble();
+                    safepoints.Add(new object[] { ticks, up, total, reach, br.ReadString() });
+                }
+                else { return tag; }
+                tag = br.ReadByte();
+            }
+        }
+
         public static void AddCause(Dictionary<string, object> causes, int cat, string type, string cause, double pause, long ticks)
         {
             string key = cat.ToString(CultureInfo.InvariantCulture) + "|" + type + "|" + cause;
@@ -16488,13 +16560,12 @@ function Initialize-FastPath {
         $gs::Work = $script:GN_WORK; $gs::Fp1 = $script:GN_FP1
         $gs::PPre = $script:GN_PPRE; $gs::PEvac = $script:GN_PEVAC; $gs::PPost = $script:GN_PPOST; $gs::POther = $script:GN_POTHER
         $gs::FlagEvacFail = $script:GF_EVACFAIL; $gs::FlagConcStart = $script:GF_CONCSTART
-        $gs::CatYoung = $script:GcCatYoung; $gs::CatMixed = $script:GcCatMixed; $gs::CatFull = $script:GcCatFull
+        $gs::CatConc = $script:GcCatConc; $gs::CatYoung = $script:GcCatYoung; $gs::CatMixed = $script:GcCatMixed; $gs::CatFull = $script:GcCatFull
         $gs::AggOverTarget = $script:GA_TGTX
         $script:FastGcStats = $gs
         $te = [type]($ns + '.TextEntry')
         $te::ReHdrJboss = $script:ReHdrJboss; $te::ReHdrSpring = $script:ReHdrSpring; $te::ReHdrLogback = $script:ReHdrLogback; $te::ReHdrBracket = $script:ReHdrBracket
         $te::ReStackCont = $script:ReStackCont; $te::ReSqlHint = $script:ReSqlHint
-        $script:FastTextEntry = $te
         $script:FastEventReplayType = [type]($ns + '.EventReplay')
         $script:FastTaskMinutes = [type]($ns + '.TaskMinutes')
         $script:FastMwAccess = [type]($ns + '.MwAccess')
@@ -17635,7 +17706,7 @@ try {
                                     }
                                     else {
                                         if ($null -eq $tpPrevMinArr) { $tpFirstMinute = $tpKey }
-                                        if (-not $tpMin.TryGetValue($tpKey, [ref]$tpCnt)) { $tpCnt = New-Object int[] 8; $tpMin.Add($tpKey, $tpCnt) }
+                                        if (-not $tpMin.TryGetValue($tpKey, [ref]$tpCnt)) { $tpCnt = [int[]]::new(8); $tpMin.Add($tpKey, $tpCnt) }
                                         $tpPrevMinKey = $tpKey; $tpPrevMinArr = $tpCnt
                                         $tpPrevMinIps = $null
                                         [void]$tpMinIps.TryGetValue($tpKey, [ref]$tpPrevMinIps)
@@ -17817,7 +17888,7 @@ try {
                                     }
                                     else {
                                         $tpCnt = $null
-                                        if (-not $tpMin.TryGetValue($tpKey, [ref]$tpCnt)) { $tpCnt = New-Object int[] 1; $tpMin.Add($tpKey, $tpCnt) }
+                                        if (-not $tpMin.TryGetValue($tpKey, [ref]$tpCnt)) { $tpCnt = [int[]]::new(1); $tpMin.Add($tpKey, $tpCnt) }
                                         $tpPrevMinKey = $tpKey; $tpPrevMinArr = $tpCnt
                                     }
                                     $tpCnt[0]++
