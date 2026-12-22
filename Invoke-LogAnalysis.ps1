@@ -1865,6 +1865,19 @@ function Add-SqlRecord {
     if (-not $grp.Scopes.ContainsKey($sk)) { $grp.Scopes[$sk] = 1 }
 }
 
+function Get-EventCause {
+    # エラー／警告の原因を推定し、@(原因分類, 考えられる原因, 推奨対応) を返す (本文で判定できない場合はロガー名で判定する)
+    param([string]$Text, [string]$Logger)
+    $rule = Find-CauseRule $Text
+    if ($null -eq $rule -and $Logger.Length -gt 0) { $rule = Find-CauseRule $Logger }
+    if ($null -eq $rule) { return $script:DefaultCause }
+    $action = $rule.Action
+    if ($rule.Category -in 'DB接続障害', 'DB接続プール枯渇', 'DB接続リーク・接続検証', 'SQL実行タイムアウト') {
+        $action += (' 発生時刻の接続待ちは、RDS Proxy と実際の接続先インスタンスの両方で確認してください (DB 構成の前提 ― {0})。' -f $script:DatabaseText)
+    }
+    return @($rule.Category, $rule.Cause, $action)
+}
+
 function Get-EventGroup {
     # エラー／警告 1 件の、同種メッセージの集約グループを返す (なければ原因を推定して作成する)。
     # 例外クラス・根本原因 (最後の Caused by) もあわせて求め、Info (@(例外クラス, 根本原因)) に設定する
@@ -1916,17 +1929,7 @@ function Get-EventGroup {
                 if (-not $script:ReStackLine.IsMatch($cl)) { [void]$sbc.Append("`n").Append($cl) }
             }
         }
-        $rule = Find-CauseRule $sbc.ToString()
-        if ($null -eq $rule -and $Logger.Length -gt 0) { $rule = Find-CauseRule $Logger }
-        if ($null -ne $rule) {
-            $cat = $rule.Category; $cause = $rule.Cause; $action = $rule.Action
-        }
-        else {
-            $cat = $script:DefaultCause[0]; $cause = $script:DefaultCause[1]; $action = $script:DefaultCause[2]
-        }
-        if ($cat -in 'DB接続障害', 'DB接続プール枯渇', 'DB接続リーク・接続検証', 'SQL実行タイムアウト') {
-            $action += (' 発生時刻の接続待ちは、RDS Proxy と実際の接続先インスタンスの両方で確認してください (DB 構成の前提 ― {0})。' -f $script:DatabaseText)
-        }
+        $cat, $cause, $action = Get-EventCause $sbc.ToString() $Logger
         # 集約用のキーは短縮するが、警告の代表メッセージは全文を残す。
         $shownMessage = if ($Class -eq 'WARN') { $Message } else { Get-Truncated $Message 600 }
         $grp = [pscustomobject]@{
@@ -2197,6 +2200,16 @@ function Complete-TextEntry {
         if ($Cont.Count -gt 0) { $full = $Rest + "`n" + [string]::Join("`n", $Cont.ToArray()) }
         $sql = Get-SqlFromText $full ([string]$Logger)
         if ($null -ne $sql) { Write-SqlRecord $Time $LineNo $sql }
+        return
+    }
+    if ($script:Fast) {
+        # 高速化の処理 (C#): 下と同じ処理で記録し、SQL の手がかりがある場合だけ全文を受け取る
+        $full = $script:FastTextEntry::Write($script:Ckpt, $script:CkTimeUnknown, $Time.Ticks, $Level, $Class, $LineNo, $Logger, $Rest, $Cont, $EndLine, $Thread, $script:optSql)
+        if ($Class -eq 'ERROR') { $script:CkErr++ } else { $script:CkWarn++ }
+        if ($null -ne $full) {
+            $sql = Get-SqlFromText $full $script:FastTextEntry::Logger
+            if ($null -ne $sql) { Write-SqlRecord $Time $LineNo $sql }
+        }
         return
     }
 
@@ -2919,6 +2932,62 @@ function Write-EventRecord {
     if ($Class -eq 'ERROR') { $script:CkErr++ } else { $script:CkWarn++ }
 }
 
+function Write-JsonEntry {
+    # JSON 形式 (1 行 1 エントリ) のログ 1 行を解釈し、エラー・警告と SQL を再開用ファイルに記録する
+    #   Time: 行の時刻 (読み取れない場合は $null)
+    param([string]$Line, [int]$LineNo, $Time, [datetime]$BaseDate, [bool]$IsAp, [bool]$NeedEvents, [bool]$NeedSql)
+    $lv = $script:ReJsonLevel.Match($Line).Groups['lv'].Value.ToUpperInvariant()
+    $cls = $null
+    if ($NeedEvents) {
+        $cls = $script:LevelClass[$lv]
+        # アプリケーションログ: 「例外が発生しました」を含む行は、レベルにかかわらずエラーとする
+        if ($IsAp -and $cls -ne 'ERROR') {
+            $kwHit = ($Line.IndexOf($script:ApErrorText, [System.StringComparison]::Ordinal) -ge 0)
+            if (-not $kwHit -and $Line.IndexOf('\u', [System.StringComparison]::Ordinal) -ge 0) {
+                # 日本語が \uXXXX 形式でエスケープされている場合
+                $kwHit = ((ConvertFrom-JsonEscaped $Line).IndexOf($script:ApErrorText, [System.StringComparison]::Ordinal) -ge 0)
+            }
+            if ($kwHit) { $cls = 'ERROR' }
+        }
+    }
+    $sqlHint = ($NeedSql -and $script:ReSqlHint.IsMatch($Line))
+    if ($null -eq $cls -and -not $sqlHint) { return }
+
+    $script:CkTimeUnknown = ($null -eq $Time)
+    if ($null -eq $Time) { $Time = $BaseDate }
+    $jmsg = ''
+    $x = $script:ReJsonMsg.Match($Line)
+    if ($x.Success) { $jmsg = ConvertFrom-JsonEscaped $x.Groups['v'].Value }
+    $jlogger = ''
+    $x = $script:ReJsonLogger.Match($Line)
+    if ($x.Success) { $jlogger = $x.Groups['v'].Value }
+    if ($null -ne $cls) {
+        $jthread = ''
+        $x = $script:ReJsonThread.Match($Line)
+        if ($x.Success) { $jthread = $x.Groups['v'].Value }
+        $jstack = ''
+        $x = $script:ReJsonStack.Match($Line)
+        if ($x.Success) { $jstack = (ConvertFrom-JsonEscaped $x.Groups['v'].Value).Replace("`r", '') }
+        if ($cls -eq 'WARN') {
+            # 警告は message の全文 (改行を含む) を本文にする。前後の空白・空行はテキスト形式と同じく除く
+            $jhead = $jmsg.Replace("`r`n", "`n").Replace("`r", "`n").Trim()
+        }
+        else {
+            $jlines = $jmsg.Replace("`r", '').Split("`n")
+            $jhead = $jlines[0].Trim()
+            if ($jlines.Length -gt 1) {
+                $jrest = [string]::Join("`n", $jlines, 1, $jlines.Length - 1)
+                if ($jstack.Length -gt 0) { $jstack = $jrest + "`n" + $jstack } else { $jstack = $jrest }
+            }
+        }
+        Write-EventRecord $Time $lv $cls $LineNo $jlogger $jhead $jstack $LineNo $jthread ''
+    }
+    if ($sqlHint) {
+        $sql = Get-SqlFromText $jmsg $jlogger
+        if ($null -ne $sql) { Write-SqlRecord $Time $LineNo $sql }
+    }
+}
+
 function Write-SqlRecord {
     # Sql: Get-SqlFromText の戻り値 @(SQL 文, 実値を埋め込む前の SQL 文, パラメーターの置換の状態)
     param([datetime]$Time, [int]$LineNo, $Sql)
@@ -3521,6 +3590,35 @@ function New-FastXmlReplay {
     return $rep
 }
 
+function New-EventReplay {
+    # 高速化の処理 (C#): 再開用ファイルのエラー・警告 (タグ 1) を読み戻して集計する EventReplay を作る (全ファイルで 1 つを使い回す)
+    $rep = $script:FastEventReplayType::new()
+    $rep.ReException = $script:ReException; $rep.ReCausedBy = $script:ReCausedBy
+    $rep.ReNormUuid = $script:ReNormUuid; $rep.ReNormHex = $script:ReNormHex; $rep.ReNormNum = $script:ReNormNum
+    $rep.ReStackLine = $script:ReStackLine; $rep.ReStackCont = $script:ReStackCont; $rep.ReStackFrame = $script:ReStackFrame; $rep.ReExHeader = $script:ReExHeader
+    $rep.MaxDetailRows = $script:MaxDetailRows; $rep.MaxContLines = $script:MaxContLinesEvent
+    $rep.MaxMergeExtraLines = $script:MaxMergeExtraLines; $rep.MaxMergeDetailChars = $script:MaxMergeDetailChars
+    $rep.MinuteTicks = $script:MinuteTicks; $rep.MergeGapTicks = $script:MergeGapTicks; $rep.MergeMessageTicks = $script:MergeMessageTicks
+    $rep.Groups = $script:Groups; $rep.RawGroups = $script:RawGroups; $rep.SeriesMap = $script:SeriesMap
+    $rep.Counts = $script:Counts; $rep.CatCounts = $script:CatCounts
+    $rep.ApErrors = $script:Details['AP|ERROR']; $rep.ApWarns = $script:Details['AP|WARN']
+    $rep.MwErrors = $script:Details['MW|ERROR']; $rep.MwWarns = $script:Details['MW|WARN']; $rep.RawRows = $script:RawDetails
+    $rep.WinOn = $script:WinOn; $rep.WinStart = $script:WinStart; $rep.WinEnd = $script:WinEnd
+    return $rep
+}
+
+function Complete-EventReplay {
+    # 1 ファイル分の読み戻しの終わり: まとめ途中のまとまりを確定し、新しい集約グループの原因を推定して、件数をファイルの情報に加える
+    param($File, $Rep)
+    $Rep.EndFile()
+    foreach ($g in $Rep.NewGroups) { $g.Category, $g.Cause, $g.Action = Get-EventCause $g.CauseText $g.Logger }
+    $Rep.ApplyCauses()
+    $File.Err += $Rep.Errors; $File.Warn += $Rep.Warns
+    $File.RawErr += $Rep.RawErrors; $script:RawErrTotal += $Rep.RawErrors
+    if ($Rep.OutErrors -gt 0) { Add-WinOut $File ($File.Kind + '|ERROR') $Rep.OutErrors }
+    if ($Rep.OutWarns -gt 0) { Add-WinOut $File ($File.Kind + '|WARN') $Rep.OutWarns }
+}
+
 function Read-Checkpoint {
     # 再開用ファイルを読み戻し、集計に反映する
     param($File, [string]$Path)
@@ -3545,13 +3643,20 @@ function Read-Checkpoint {
             $File.Format = $script:LogFormatById[$fid].Name
             $File.FormatBy = $script:FormatByLabel[$fby]
         }
-        if ($isMw) { Reset-MergeState }
+        $evRep = $null
+        if ($script:Fast) {
+            if ($null -eq $script:EventReplay) { $script:EventReplay = New-EventReplay }
+            $evRep = $script:EventReplay
+            $evRep.BeginFile($File.Kind, $File.Container, $File.Service, $File.Task, $File.RelPath, [long]$File.Seq)
+        }
+        elseif ($isMw) { Reset-MergeState }
         $pendTag = -1      # 高速化の処理 (C#) が先に読み込んだ次のタグ (-1 = なし)
         $axRep = $null; $txRep = $null; $trRep = $null
         while ($true) {
             if ($pendTag -ge 0) { $tag = $pendTag; $pendTag = -1 }
             else { $tag = $br.ReadByte() }
             if ($tag -eq 1) {
+                if ($null -ne $evRep) { $pendTag = $evRep.Run($br); continue }      # 高速化の処理 (C#): 続いているエラー・警告をまとめて読み戻す
                 $ticks = $br.ReadInt64()
                 $lv = $br.ReadString()
                 $cls = $br.ReadString()
@@ -3749,33 +3854,50 @@ function Read-Checkpoint {
                 $tl = $null
                 $keptZoneMask = 0
                 $winMinStart = $wS - ($wS % $script:MinuteTicks)
-                for ($ti = 0; $ti -lt $nMin; $ti++) {
-                    $mk = $br.ReadInt64()
-                    $c0 = $br.ReadInt32(); $c1 = $br.ReadInt32(); $c2 = $br.ReadInt32(); $c3 = $br.ReadInt32()
-                    $c4 = $br.ReadInt32(); $c5 = $br.ReadInt32(); $c6 = $br.ReadInt32(); $c7 = $br.ReadInt32()
-                    $mIpN = [int]$br.ReadByte()
-                    if ($wOn -and ($mk -lt $winMinStart -or $mk -gt $wE)) {
-                        for ($pi = 0; $pi -lt $mIpN; $pi++) { [void]$br.ReadString(); [void]$br.ReadInt32() }
-                        Add-WinOut $File 'TASK' $c0
-                        continue
+                if ($script:Fast) {
+                    $tm = $script:FastTaskMinutes::new()
+                    $tm.Read($br, $nMin, $firstMinute, $wOn, $winMinStart, $wE)
+                    if ($tm.Excluded -gt 0) { Add-WinOut $File 'TASK' $tm.Excluded }
+                    if ($tm.Kept -gt 0) {
+                        $tl = Get-TaskLoad $File
+                        $tm.AddTo($tl.Min, $tl.Width, $tl.IpCounts)
+                        for ($ti = 0; $ti -lt 4; $ti++) { $File.TaskCounts[$ti] += $tm.Sums[$ti] }
+                        $keptZoneMask = $tm.ZoneMask
+                        if ($tm.HasFirstMinute) { $tl.LeadingUnparsed += $fUnbucketed }
+                        $tl.Unparsed += $tm.Unparsed
+                        $tl.NoStatus += $tm.NoStatus
+                        $tl.Sampled += $tm.Sampled
                     }
-                    if ($null -eq $tl) { $tl = Get-TaskLoad $File }
-                    $arr = $null
-                    if (-not $tl.Min.TryGetValue($mk, [ref]$arr)) { $arr = [int[]]::new($tl.Width); $tl.Min.Add($mk, $arr) }
-                    $arr[0] += $c0; $arr[1] += $c1; $arr[2] += $c2; $arr[3] += $c3
-                    $File.TaskCounts[0] += $c0; $File.TaskCounts[1] += $c1; $File.TaskCounts[2] += $c2; $File.TaskCounts[3] += $c3
-                    $keptZoneMask = $keptZoneMask -bor $c4
-                    # 先頭の未解析行は時刻を推定できない。最初に読めた時刻が期間内なら別掲する。
-                    if ($mk -eq $firstMinute) { $tl.LeadingUnparsed += $fUnbucketed }
-                    $tl.Unparsed += $c5
-                    $tl.NoStatus += $c6
-                    $tl.Sampled += $c7
-                    for ($pi = 0; $pi -lt $mIpN; $pi++) {
-                        $ip = $br.ReadString()
-                        $ic = $br.ReadInt32()
-                        $prev = 0
-                        [void]$tl.IpCounts.TryGetValue($ip, [ref]$prev)
-                        $tl.IpCounts[$ip] = $prev + $ic
+                }
+                else {
+                    for ($ti = 0; $ti -lt $nMin; $ti++) {
+                        $mk = $br.ReadInt64()
+                        $c0 = $br.ReadInt32(); $c1 = $br.ReadInt32(); $c2 = $br.ReadInt32(); $c3 = $br.ReadInt32()
+                        $c4 = $br.ReadInt32(); $c5 = $br.ReadInt32(); $c6 = $br.ReadInt32(); $c7 = $br.ReadInt32()
+                        $mIpN = [int]$br.ReadByte()
+                        if ($wOn -and ($mk -lt $winMinStart -or $mk -gt $wE)) {
+                            for ($pi = 0; $pi -lt $mIpN; $pi++) { [void]$br.ReadString(); [void]$br.ReadInt32() }
+                            Add-WinOut $File 'TASK' $c0
+                            continue
+                        }
+                        if ($null -eq $tl) { $tl = Get-TaskLoad $File }
+                        $arr = $null
+                        if (-not $tl.Min.TryGetValue($mk, [ref]$arr)) { $arr = [int[]]::new($tl.Width); $tl.Min.Add($mk, $arr) }
+                        $arr[0] += $c0; $arr[1] += $c1; $arr[2] += $c2; $arr[3] += $c3
+                        $File.TaskCounts[0] += $c0; $File.TaskCounts[1] += $c1; $File.TaskCounts[2] += $c2; $File.TaskCounts[3] += $c3
+                        $keptZoneMask = $keptZoneMask -bor $c4
+                        # 先頭の未解析行は時刻を推定できない。最初に読めた時刻が期間内なら別掲する。
+                        if ($mk -eq $firstMinute) { $tl.LeadingUnparsed += $fUnbucketed }
+                        $tl.Unparsed += $c5
+                        $tl.NoStatus += $c6
+                        $tl.Sampled += $c7
+                        for ($pi = 0; $pi -lt $mIpN; $pi++) {
+                            $ip = $br.ReadString()
+                            $ic = $br.ReadInt32()
+                            $prev = 0
+                            [void]$tl.IpCounts.TryGetValue($ip, [ref]$prev)
+                            $tl.IpCounts[$ip] = $prev + $ic
+                        }
                     }
                 }
                 if ($keptZoneMask -ne 0 -and $null -ne $tl) {
@@ -3843,6 +3965,12 @@ function Read-Checkpoint {
             }
             elseif ($tag -eq 14) {
                 # MW アクセスログ (access_log) の集約レコード (区分 × 時間帯 × 送信元IP × ステータス)
+                if ($script:Fast) {
+                    $mwRes = $script:FastMwAccess::Replay($br, $script:MwAccessAgg, $File.Container, $File.Service, $File.TaskKey, $File.MwAccessCounts, $script:MwAccessCatTotals, $wOn, $wS, $wE, $script:MinuteTicks)
+                    if ($mwRes[0] -gt 0) { Add-WinOut $File 'MWACCESS' $mwRes[0] }
+                    $script:MwAccessTotal += $mwRes[1]
+                    continue
+                }
                 $n = $br.ReadInt32()
                 for ($ti = 0; $ti -lt $n; $ti++) {
                     $mCat = [int]$br.ReadByte()
@@ -3951,7 +4079,8 @@ function Read-Checkpoint {
                 }
                 if ($t1 -gt 0) { $File.First = [datetime]::new($t1) }
                 if ($t2 -gt 0) { $File.Last = [datetime]::new($t2) }
-                if ($isMw) { Complete-MergeFile $File }
+                if ($null -ne $evRep) { Complete-EventReplay $File $evRep }
+                elseif ($isMw) { Complete-MergeFile $File }
                 break
             }
             else {
@@ -11797,6 +11926,7 @@ function Get-MwStatGroups {
     #   By: All (全体) / Cat (区分) / Svc (区分 × コンテナ × サービス) / Ip (区分 × コンテナ × サービス × 送信元IP) / Hour (区分 × 時間帯 × コンテナ × サービス)
     #   戻り値: キー → @{ Cat; Container; Service; Ip; Hour; Stat } の辞書 (項目の値は、まとまりの最初のレコードの値。キーの順はレコードの順)
     param($Records, [string]$By)
+    if ($script:Fast) { return $script:FastMwAccess::Group($Records, $By, $script:MwUnknownText) }
     $map = [System.Collections.Generic.Dictionary[string,object]]::new([System.StringComparer]::OrdinalIgnoreCase)
     $unknown = $script:MwUnknownText
     foreach ($rec in $Records) {
@@ -13800,34 +13930,6 @@ namespace LogAnalysisFast
             arr[4] = nMin + 1;
         }
 
-        // 読み込みエラー (ProcessLines が読み込みを中止した原因。InvalidDataException / IOException / DecoderFallbackException の GetBaseException)
-        public Exception ReadError;
-        // ProcessLines で最後に読み込んだ文字数 (行ごとの 行の長さ + 1 の合計。解析ループの $chars と同じ数え方)
-        public long ReadChars;
-
-        // 最大 maxLines 行を読み込んで Process に渡す (解析ループの access_log 専用の処理で、文字列検索をしない場合の 1 行ごとの処理と同じ)。
-        // 戻り値: 読み込んだ行数 (maxLines より少ない場合はファイルの終わり、または読み込みエラー)
-        public int ProcessLines(TextReader reader, int maxLines)
-        {
-            int n = 0;
-            long chars = 0;
-            ReadError = null;
-            while (n < maxLines)
-            {
-                string line;
-                try { line = reader.ReadLine(); }
-                catch (InvalidDataException ex) { ReadError = ex.GetBaseException(); break; }
-                catch (IOException ex) { ReadError = ex.GetBaseException(); break; }
-                catch (DecoderFallbackException ex) { ReadError = ex.GetBaseException(); break; }
-                if (line == null) { break; }
-                n++;
-                chars += line.Length + 1;
-                Process(line);
-            }
-            ReadChars = chars;
-            return n;
-        }
-
         // 時刻のみの access_log について、ファイル内で時刻が 12 時間以上戻った回数を数える (Get-TimeOnlyRolloverCount の access_log の処理と同じ。
         // 読めない場合は 0)。日付のある時刻は数えない。時刻の日付の繰り上げは時刻 (TimeOfDay) を変えないため、MatchTicks の結果の時刻を使う
         public int CountTimeOnlyRollovers(TextReader reader)
@@ -14138,16 +14240,16 @@ namespace LogAnalysisFast
         }
     }
 
-    // 解析対象のファイル (access_log 以外) の行の読み込み。時刻の取り出し、検索語・tracelog・XML の抽出、エントリの継続行の保持までを行い、
-    // PowerShell の処理が必要な行 (エラー・警告・SQL のエントリの始まりと終わり、統合ログ以外の GC の行) だけを返す。
-    // スクリプトの行ごとのループと同じ判定で、大部分を占める INFO などの行と継続行が PowerShell の処理を通らないようにする
+    // 解析対象のファイルの行の読み込み。スクリプトの行ごとのループと同じ判定で、時刻の取り出し、検索語・tracelog・XML の抽出、
+    // エラー・警告のエントリの記録までを行い、PowerShell の処理が必要なもの (SQL の取り出し、JSON 形式のエントリ、統合ログ以外の GC の行) だけを返す
     public sealed class LineScanner
     {
-        // Next / Resume / NextSearchOnly の戻り値
+        // Next / NextSearchOnly の戻り値
         public const int End = 0;       // ファイルの終わり、または読み込みエラー (ReadError)
-        public const int Row = 1;       // PowerShell の処理が必要な行 (Line, M, KnownHeader, HasTime, TimeTicks)
+        public const int Json = 1;      // エラー・警告・SQL を含む JSON 形式の行 (Line, HasTime, TimeTicks)
         public const int Tick = 2;      // 進捗の表示 (20 万行ごと)
-        public const int GcLine = 3;    // 統合ログではない GC の行 (Read-GcLine で解析してから Resume を呼ぶ)
+        public const int GcLine = 3;    // 統合ログではない GC の行 (Read-GcLine で解析し、結果を GcUnified・GcTicks に設定してから Next を呼ぶ)
+        public const int Sql = 4;       // SQL の手がかりがあるエントリ (SqlText から SQL を取り出して記録してから Next を呼ぶ)
 
         private const int TickLines = 200000;
 
@@ -14157,7 +14259,7 @@ namespace LogAnalysisFast
         public string ApErrorText, TraceRequired, TruncSuffix;
         public string[] TraceKeywords;
         public StringComparison TraceCmp;
-        public int MaxContEvent, MaxCellChars;
+        public int MaxContEvent, MaxContSql, MaxCellChars;
         public long MinuteTicks;
 
         // ファイルごとの設定
@@ -14168,10 +14270,11 @@ namespace LogAnalysisFast
         public bool IsJvmFormat;
         public DateTime BaseDate;
         public bool NeedEvents, NeedSql, IsAp, IsTrace, IsTaskTrace;
+        public bool FindSql;                        // エラー・警告のメッセージからも SQL を探すか
         public XmlEntryReader TraceXml, AccessXml;
         public GcUnifiedParser Gc;
+        public AccessLogScanner Access;             // access_log の集計 (null = access_log 以外)
         public Action<string> LineTap;              // すべての行を渡す先 (メモリリーク調査の GC 照合)
-        public List<string> Cont;                   // エントリの継続行 ($pCont)
         public Dictionary<long, int[]> Minutes;     // tracelog の分ごとの行数
         public string[] SearchWords;                // 検索語 (null = 検索しない)
         public StringComparison SearchCmp;
@@ -14179,18 +14282,29 @@ namespace LogAnalysisFast
 
         // 結果
         public Exception ReadError;
-        public int LineNo, HitCount, TraceCount;
+        public int LineNo, HitCount, TraceCount, Errors, Warns;
         public long Chars, LastTicks, FirstTicks = long.MaxValue, MaxTicks;
         public bool HasLast;                        // 時刻を読み取れた行があるか (LastTicks が有効か)
         public string Line;
-        public Match M;
-        public bool KnownHeader, HasTime;
+        public bool HasTime;
         public long TimeTicks;
-        public int ContMax;                         // 継続行の保持行数の上限 ($pMax)
+        public string SqlText, SqlLogger;           // SQL を探す文と、そのエントリのロガー・時刻・行番号
+        public bool SqlTimeUnknown;
+        public long SqlTicks;
+        public int SqlLineNo;
+        public bool GcUnified;                      // GcLine で返した行の解析結果 (統合ログの行か、行の時刻)
+        public long GcTicks;
 
         private readonly AccessLogScanner times = new AccessLogScanner();   // 時刻の解釈 (Get-MatchTime と同じ)
-        private int si, ticked, tsKind;
-        private bool active, hasClass, isError, isWarn;
+        private int si, ticked, tsKind, stage;     // stage: 次の Next で続きから行う処理 (1 = エントリの処理 / 2 = Hibernate: の行 / 3 = GC の行)
+        private Match cur;                          // 処理中の行のヘッダー
+        private bool known, header;
+        // 読み込み中のエントリ
+        private bool active, entUnknown;
+        private long entTicks;
+        private int entLineNo, contMax;             // contMax: 継続行の保持行数の上限
+        private string entClass, entLevel, entLogger, entThread, entRest;
+        private readonly List<string> cont = new List<string>();
         private string prev23 = "", prev19 = "";
         private long prevTicks23, prevTicks19;
         private long minKey = -1;
@@ -14202,26 +14316,21 @@ namespace LogAnalysisFast
             s.ReTs = ReTs; s.ReJsonTs = ReJsonTs; s.ReJsonLevel = ReJsonLevel; s.ReLevel = ReLevel; s.ReLevelLower = ReLevelLower;
             s.ReSqlHint = ReSqlHint; s.ReStackCont = ReStackCont; s.ReGcLevelWord = ReGcLevelWord;
             s.LevelClass = LevelClass; s.ApErrorText = ApErrorText; s.TraceRequired = TraceRequired; s.TruncSuffix = TruncSuffix;
-            s.TraceKeywords = TraceKeywords; s.TraceCmp = TraceCmp; s.MaxContEvent = MaxContEvent; s.MaxCellChars = MaxCellChars;
+            s.TraceKeywords = TraceKeywords; s.TraceCmp = TraceCmp; s.MaxContEvent = MaxContEvent; s.MaxContSql = MaxContSql; s.MaxCellChars = MaxCellChars;
             s.MinuteTicks = MinuteTicks;
             return s;
         }
 
-        // 次に PowerShell の処理が必要な行まで読み進める (entryActive: 読み込み中のエントリがあるか / cls: そのエントリの集計区分 / contMax: 継続行の上限)
-        public int Next(bool entryActive, string cls, int contMax)
+        // 次に PowerShell の処理が必要な行まで読み進める
+        public int Next()
         {
-            active = entryActive;
-            hasClass = !string.IsNullOrEmpty(cls);
-            isError = hasClass && Ps.Ieq(cls, "ERROR");
-            isWarn = hasClass && Ps.Ieq(cls, "WARN");
-            ContMax = contMax;
-            return Loop();
-        }
-
-        // GcLine で返した行の残りの処理を行い、続きを読み進める (unified / ticks: Read-GcLine の結果)
-        public int Resume(bool unified, long ticks)
-        {
-            int r = GcOnly(Line, unified, ticks) ? 0 : Parse(Line);
+            int r = 0;
+            if (stage == 1 || stage == 2) { r = Entry(); }
+            else if (stage == 3)
+            {
+                stage = 0;
+                if (!GcOnly(Line, GcUnified, GcTicks)) { r = Parse(Line); }
+            }
             return r != 0 ? r : Loop();
         }
 
@@ -14231,11 +14340,19 @@ namespace LogAnalysisFast
             {
                 if (LineNo != ticked && LineNo % TickLines == 0) { ticked = LineNo; return Tick; }
                 string line = Read();
-                if (line == null) { return End; }
+                if (line == null) { return active && Flush(LineNo) ? Sql : End; }
+                if (Access != null)
+                {
+                    // access_log: 1 行を 1 リクエストとして集計する (エラー・警告・SQL の解析は行わない)
+                    Access.Process(line);
+                    LastTicks = Access.LastTicks;
+                    Search(line);
+                    continue;
+                }
                 int r = 0;
                 if (Gc != null)
                 {
-                    if (!Gc.ParseLine(line, LineNo)) { Line = line; return GcLine; }
+                    if (!Gc.ParseLine(line, LineNo)) { Line = line; stage = 3; return GcLine; }
                     if (GcOnly(line, true, Gc.LineTicks)) { continue; }
                 }
                 r = Parse(line);
@@ -14303,7 +14420,7 @@ namespace LogAnalysisFast
         {
             int len = line.Length;
             Match m = (FormatRegex != null) ? FormatRegex.Match(line) : null;
-            bool known = m != null && m.Success;
+            known = m != null && m.Success;
             if (!known)
             {
                 if (len < 8) { m = Match.Empty; }
@@ -14324,7 +14441,7 @@ namespace LogAnalysisFast
                     }
                 }
             }
-            bool header = m.Success;
+            header = m.Success;
             bool hasTime = false;
             long t = 0;
             if (header)
@@ -14348,74 +14465,138 @@ namespace LogAnalysisFast
             if (!NeedEvents && !NeedSql) { return 0; }
             if (len < 8)
             {
-                if (active && Cont.Count < ContMax) { Cont.Add(line); }
+                if (active && cont.Count < contMax) { cont.Add(line); }
                 return 0;
             }
-            if (!NeedsScript(line, m, known, header)) { return 0; }
-            Line = line; M = m; KnownHeader = known; HasTime = hasTime; TimeTicks = t;
-            return Row;
+            Line = line; cur = m; HasTime = hasTime; TimeTicks = t;
+            return Entry();
         }
 
-        // PowerShell の処理が必要な行か。不要な行のうち、読み込み中のエントリの継続行はここで保持する
-        private bool NeedsScript(string line, Match m, bool known, bool header)
+        // 行をエントリの始まり、または継続行として処理する。直前のエントリの確定で SQL の処理が必要な場合は Sql を返し、続きは次の Next で行う
+        private int Entry()
         {
-            if (known)
+            int from = stage;
+            stage = 0;
+            string line = Line;
+            if (from != 2)
             {
-                if (active) { return true; }
-                return IsEventLevel(m.Groups["lv"].Value, line) || (NeedSql && ReSqlHint.IsMatch(line));
-            }
-            if (line[0] == '{')
-            {
-                Match jm = ReJsonLevel.Match(line);
-                if (jm.Success)
+                if (known)
                 {
-                    if (active || IsEventLevel(jm.Groups["lv"].Value.ToUpperInvariant(), line)) { return true; }
-                    // (日本語が \uXXXX 形式の場合の判定は PowerShell の処理で行う)
-                    if (NeedEvents && IsAp && line.IndexOf("\\u", StringComparison.Ordinal) >= 0) { return true; }
-                    return NeedSql && ReSqlHint.IsMatch(line);
-                }
-            }
-            else if (header)
-            {
-                if (active) { return true; }
-                if (NeedEvents)
-                {
-                    int start = m.Length;
-                    string lv = null;
-                    Group g = m.Groups["plv"];
-                    if (g.Success) { lv = g.Value; }
-                    else
+                    if (active && Flush(LineNo - 1)) { stage = 1; return Sql; }
+                    string lv = cur.Groups["lv"].Value;
+                    string cls = ClassOf(lv, line);
+                    if (cls != null || (NeedSql && ReSqlHint.IsMatch(line)))
                     {
-                        Match lm = ReLevel.Match(line, start, Math.Min(line.Length - start, 120));
-                        if (lm.Success) { lv = lm.Value; }
+                        Begin(cls, lv.ToUpperInvariant(), HasTime, TimeTicks, cur.Groups["lg"].Value.Trim(), cur.Groups["th"].Value.Trim(), cur.Groups["msg"].Value);
+                    }
+                    return 0;
+                }
+                // 判定済みの形式に一致しない行も、汎用処理で解釈を試みる
+                if (line[0] == '{')
+                {
+                    // JSON 形式 (1 行 1 エントリ)
+                    Match jm = ReJsonLevel.Match(line);
+                    if (jm.Success)
+                    {
+                        if (active && Flush(LineNo - 1)) { stage = 1; return Sql; }
+                        if (ClassOf(jm.Groups["lv"].Value, line) != null || (NeedSql && ReSqlHint.IsMatch(line))) { return Json; }
+                        // (日本語が \uXXXX 形式の場合の「例外が発生しました」の判定は PowerShell の処理で行う)
+                        return NeedEvents && IsAp && line.IndexOf("\\u", StringComparison.Ordinal) >= 0 ? Json : 0;
+                    }
+                }
+                else if (header)
+                {
+                    // テキスト形式のヘッダー行
+                    if (active && Flush(LineNo - 1)) { stage = 1; return Sql; }
+                    int start = cur.Length;
+                    string lv = null, cls = null;
+                    if (NeedEvents)
+                    {
+                        Group g = cur.Groups["plv"];
+                        if (g.Success) { lv = g.Value; }
                         else
                         {
-                            lm = ReLevelLower.Match(line, start);
-                            if (lm.Success) { lv = lm.Groups["lv"].Value.ToUpperInvariant(); }
+                            Match lm = ReLevel.Match(line, start, Math.Min(line.Length - start, 120));
+                            if (lm.Success) { lv = lm.Value; start = lm.Index + lm.Length; }
+                            else
+                            {
+                                lm = ReLevelLower.Match(line, start);
+                                if (lm.Success) { lv = lm.Groups["lv"].Value.ToUpperInvariant(); start = lm.Index + lm.Length; }
+                            }
                         }
+                        cls = ClassOf(lv, line);
                     }
-                    if (IsEventLevel(lv, line)) { return true; }
+                    if (cls != null || (NeedSql && ReSqlHint.IsMatch(line))) { Begin(cls, lv, HasTime, TimeTicks, null, null, line.Substring(start)); }
+                    return 0;
                 }
-                return NeedSql && ReSqlHint.IsMatch(line);
+                // 継続行 (スタックトレース、複数行 SQL など)
+                if (NeedEvents && IsAp && !(active && entClass == "ERROR") && line.IndexOf(ApErrorText, StringComparison.Ordinal) >= 0)
+                {
+                    if (active)
+                    {
+                        // 警告 / SQL 抽出のみのエントリの継続行: そのエントリをエラーに変更する (警告の本文として上限なしに集めていた場合は、エラーの保持行数に戻す)
+                        if (contMax == int.MaxValue) { contMax = Math.Max(MaxContEvent, cont.Count + 1); }
+                        entClass = "ERROR";
+                        if (cont.Count < contMax) { cont.Add(line); }
+                    }
+                    else { Begin("ERROR", null, HasLast, LastTicks, null, null, line); }      // 集計対象外のレベルのエントリの継続行: この行を先頭とするエラーとして扱う
+                    return 0;
+                }
             }
-            // 継続行 (スタックトレース、複数行 SQL など)
-            if (NeedEvents && IsAp && !(active && isError) && line.IndexOf(ApErrorText, StringComparison.Ordinal) >= 0) { return true; }
-            if (NeedSql && line.StartsWith("Hibernate:", StringComparison.Ordinal)) { return true; }
-            if (active)
+            if (NeedSql && line.StartsWith("Hibernate:", StringComparison.Ordinal))
             {
-                if (isWarn && ContMax == int.MaxValue && ReStackCont.IsMatch(line)) { ContMax = Cont.Count + MaxContEvent; }
-                if (Cont.Count < ContMax) { Cont.Add(line); }
-                else if (hasClass && Cont.Count < (long)ContMax + 10 && line.StartsWith("Caused by:", StringComparison.Ordinal)) { Cont.Add(line); }
+                if (active && Flush(LineNo - 1)) { stage = 2; return Sql; }
+                Begin(null, null, HasLast, LastTicks, null, null, line);
             }
-            return false;
+            else if (active)
+            {
+                if (entClass == "WARN" && contMax == int.MaxValue && ReStackCont.IsMatch(line)) { contMax = cont.Count + MaxContEvent; }
+                if (cont.Count < contMax) { cont.Add(line); }
+                else if (entClass != null && cont.Count < (long)contMax + 10 && line.StartsWith("Caused by:", StringComparison.Ordinal)) { cont.Add(line); }
+            }
+            return 0;
         }
 
-        // エラー・警告として集計する行か (アプリケーションログの「例外が発生しました」を含む行は、レベルにかかわらずエラー)
-        private bool IsEventLevel(string level, string line)
+        // エントリの読み込みを始める (logger / thread: 判定済みの形式で取り出した値。null の場合は本文から推定する)
+        private void Begin(string cls, string level, bool hasTime, long ticks, string logger, string thread, string rest)
         {
-            if (!NeedEvents) { return false; }
-            if (!string.IsNullOrEmpty(level) && LevelClass[level] != null) { return true; }
-            return IsAp && line.IndexOf(ApErrorText, StringComparison.Ordinal) >= 0;
+            active = true;
+            contMax = cls == null ? MaxContSql : (cls == "WARN" ? int.MaxValue : MaxContEvent);
+            entUnknown = !hasTime;
+            entTicks = hasTime ? ticks : BaseDate.Ticks;
+            entClass = cls; entLevel = level ?? ""; entLineNo = LineNo; entLogger = logger; entThread = thread; entRest = rest;
+            cont.Clear();
+        }
+
+        // 読み込み中のエントリを確定して記録する。SQL の取り出しが必要な場合は、その対象を設定して true を返す
+        private bool Flush(int endLine)
+        {
+            active = false;
+            string text, logger;
+            if (entClass == null)
+            {
+                // SQL 抽出のみが目的のエントリ (INFO / DEBUG など)
+                text = cont.Count > 0 ? entRest + "\n" + string.Join("\n", cont.ToArray()) : entRest;
+                logger = entLogger ?? "";
+            }
+            else
+            {
+                text = TextEntry.Write(Writer, entUnknown, entTicks, entLevel, entClass, entLineNo, entLogger, entRest, cont, endLine, entThread, FindSql);
+                if (entClass == "ERROR") { Errors++; } else { Warns++; }
+                logger = TextEntry.Logger;
+            }
+            if (text == null) { return false; }
+            SqlText = text; SqlLogger = logger; SqlTimeUnknown = entUnknown; SqlTicks = entTicks; SqlLineNo = entLineNo;
+            return true;
+        }
+
+        // エラー・警告として集計する行の区分 (アプリケーションログの「例外が発生しました」を含む行は、レベルにかかわらずエラー)。対象外は null
+        private string ClassOf(string level, string line)
+        {
+            if (!NeedEvents) { return null; }
+            string cls = string.IsNullOrEmpty(level) ? null : Ps.Unwrap(LevelClass[level]) as string;
+            if (IsAp && cls != "ERROR" && line.IndexOf(ApErrorText, StringComparison.Ordinal) >= 0) { cls = "ERROR"; }
+            return cls;
         }
 
         private void SetLast(long ticks)
@@ -14555,16 +14736,15 @@ namespace LogAnalysisFast
 
         private static Node ReadFull(object rec, int idx, Dictionary<string, int> contMap)
         {
-            PSObject po = PSObject.AsPSObject(rec);
-            PSMemberInfoCollection<PSPropertyInfo> props = po.Properties;
+            MwAccessRec r = (MwAccessRec)Ps.Unwrap(rec);
             Node n = new Node();
-            n.Cat = Convert.ToInt32(props["Cat"].Value, CultureInfo.InvariantCulture);
-            n.Hour = Convert.ToInt64(props["Hour"].Value, CultureInfo.InvariantCulture);
-            n.ContOrd = ContOrder(contMap, Convert.ToString(props["Container"].Value, CultureInfo.InvariantCulture));
-            n.Service = Convert.ToString(props["Service"].Value, CultureInfo.InvariantCulture) ?? "";
-            n.Task = Convert.ToString(props["Task"].Value, CultureInfo.InvariantCulture) ?? "";
-            n.Ip = Convert.ToString(props["Ip"].Value, CultureInfo.InvariantCulture) ?? "";
-            n.Status = Convert.ToString(props["Status"].Value, CultureInfo.InvariantCulture) ?? "";
+            n.Cat = r.Cat;
+            n.Hour = r.Hour;
+            n.ContOrd = ContOrder(contMap, r.Container);
+            n.Service = r.Service ?? "";
+            n.Task = r.Task ?? "";
+            n.Ip = r.Ip ?? "";
+            n.Status = r.Status ?? "";
             n.Idx = idx;
             n.Rec = rec;
             return n;
@@ -14608,26 +14788,8 @@ namespace LogAnalysisFast
                 for (int s = (k / 2) - 1; s >= 0; s--) { SiftDown(heap, k, s, cmp); }
                 for (int i = k; i < n; i++)
                 {
-                    object rec = records[i];
-                    PSMemberInfoCollection<PSPropertyInfo> props = PSObject.AsPSObject(rec).Properties;
-                    Node top = heap[0];
-                    int rc = Convert.ToInt32(props["Cat"].Value, CultureInfo.InvariantCulture);
-                    if (rc > top.Cat) { continue; }
-                    long rh = Convert.ToInt64(props["Hour"].Value, CultureInfo.InvariantCulture);
-                    if (rc == top.Cat && rh > top.Hour) { continue; }
-                    int co = ContOrder(contMap, Convert.ToString(props["Container"].Value, CultureInfo.InvariantCulture));
-                    if (rc == top.Cat && rh == top.Hour && co > top.ContOrd) { continue; }
-                    Node cand = new Node();
-                    cand.Cat = rc;
-                    cand.Hour = rh;
-                    cand.ContOrd = co;
-                    cand.Service = Convert.ToString(props["Service"].Value, CultureInfo.InvariantCulture) ?? "";
-                    cand.Task = Convert.ToString(props["Task"].Value, CultureInfo.InvariantCulture) ?? "";
-                    cand.Ip = Convert.ToString(props["Ip"].Value, CultureInfo.InvariantCulture) ?? "";
-                    cand.Status = Convert.ToString(props["Status"].Value, CultureInfo.InvariantCulture) ?? "";
-                    cand.Idx = i;
-                    cand.Rec = rec;
-                    if (cmp.Compare(cand, top) < 0)
+                    Node cand = ReadFull(records[i], i, contMap);
+                    if (cmp.Compare(cand, heap[0]) < 0)
                     {
                         heap[0] = cand;
                         SiftDown(heap, k, 0, cmp);
@@ -15660,6 +15822,641 @@ namespace LogAnalysisFast
             d["MixedLastHa"] = double.NaN;
         }
     }
+
+    // エラー・警告の 1 エントリを再開用ファイルに記録する (Complete-TextEntry の、クラスが ERROR / WARN のエントリの処理と Write-EventRecord と同じ処理)
+    public static class TextEntry
+    {
+        public static Regex ReHdrJboss, ReHdrSpring, ReHdrLogback, ReHdrBracket, ReStackCont, ReSqlHint;
+        public static string Logger = "";         // 直前に記録したエントリのロガー名 (本文から推定した場合を含む)
+        private const string Omit = " …(省略)";
+
+        // 戻り値: SQL の手がかりがある場合は SQL を探す全文、ない場合は null
+        public static string Write(BinaryWriter w, bool timeUnknown, long ticks, string level, string cls, int lineNo, string logger, string rest, List<string> cont, int endLine, string thread, bool findSql)
+        {
+            string msg, msgRaw;
+            if (logger != null)
+            {
+                if (thread == null) { thread = ""; }
+                msgRaw = rest;
+                msg = rest.Trim();
+            }
+            else
+            {
+                logger = ""; thread = ""; msgRaw = ""; msg = rest;
+                Match m = ReHdrJboss.Match(rest);
+                if (!m.Success) { m = ReHdrSpring.Match(rest); }
+                if (!m.Success) { m = ReHdrLogback.Match(rest); }
+                if (!m.Success) { m = ReHdrBracket.Match(rest); }
+                if (m.Success)
+                {
+                    logger = m.Groups["lg"].Value.Trim();
+                    thread = m.Groups["th"].Value.Trim();
+                    msg = m.Groups["msg"].Value;
+                    msgRaw = msg;
+                }
+                msg = msg.Trim().TrimStart(':', '-', '|', ']').Trim();
+            }
+            Logger = logger;
+            // メッセージの行頭の字下げ (1 行マージで元の形に戻すために保存する)
+            int k = 0;
+            while (k < msgRaw.Length && k < 16 && (msgRaw[k] == ' ' || msgRaw[k] == '\t')) { k++; }
+            string indent = k > 0 ? msgRaw.Substring(0, k) : "";
+            string contText = cont.Count > 0 ? string.Join("\n", cont.ToArray()) : "";
+            string evMsg = msg, detail = contText;
+            bool isError = cls == "ERROR";
+            if (!isError && cont.Count > 0)
+            {
+                // スタックトレースが始まるまでを本文に含める
+                int n = 0;
+                while (n < cont.Count && !ReStackCont.IsMatch(cont[n])) { n++; }
+                if (n > 0)
+                {
+                    string[] parts = cont.ToArray();
+                    string body = string.Join("\n", parts, 0, n).TrimEnd();
+                    if (evMsg.Length > 0) { if (body.Length > 0) { evMsg += "\n" + body; } }
+                    else { evMsg = body.Trim(); }
+                    detail = string.Join("\n", parts, n, parts.Length - n);
+                }
+            }
+            if (evMsg.Length == 0)
+            {
+                foreach (string cl in cont)
+                {
+                    string t = cl.Trim();
+                    if (t.Length > 0) { evMsg = t; break; }
+                }
+            }
+            if (isError && evMsg.Length > 8000) { evMsg = evMsg.Substring(0, 8000) + Omit; }
+            if (detail.Length > 16000) { detail = detail.Substring(0, 16000) + "\n…(省略)"; }
+            if (thread.Length > 200) { thread = thread.Substring(0, 200); }
+            w.Write((byte)1);
+            w.Write(timeUnknown ? -ticks : ticks);
+            w.Write(level);
+            w.Write(cls);
+            w.Write(lineNo);
+            w.Write(logger);
+            w.Write(evMsg);
+            w.Write(detail);
+            w.Write(endLine);
+            w.Write(thread);
+            w.Write(indent);
+            if (!findSql) { return null; }
+            string full = contText.Length > 0 ? msg + "\n" + contText : msg;
+            return ReSqlHint.IsMatch(full) ? full : null;
+        }
+    }
+
+    // 同種メッセージの集約グループ (Get-EventGroup が作るものと同じ項目)
+    public sealed class EventGroup
+    {
+        public string Kind { get; set; }
+        public string Class { get; set; }
+        public string Container { get; set; }
+        public string Service { get; set; }
+        public string Level { get; set; }
+        public string Logger { get; set; }
+        public string Message { get; set; }
+        public string Exception { get; set; }
+        public string Root { get; set; }
+        public string Category { get; set; }
+        public string Cause { get; set; }
+        public string Action { get; set; }
+        public int Count { get; set; }
+        public DateTime First { get; set; }
+        public DateTime Last { get; set; }
+        public Dictionary<long, int> Minutes { get; set; }
+        public string SampleFile { get; set; }
+        public int SampleLine { get; set; }
+        public string CauseText { get; set; }     // 原因の推定に使う文 (推定が済んだら空にする)
+    }
+
+    // 再開用ファイルのエラー・警告 (タグ 1) を読み戻し、MW エラーの 1 行マージ・集約・件数・一覧に反映する
+    // (Add-MergeEvent / Add-MergeRow / Add-MergeDetail / Complete-MergeGroup / Add-RawEvent / Add-LogEvent / Get-EventGroup と同じ処理)。
+    // 新しい集約グループの原因は PowerShell のルール表で推定するため、ファイルの終わりにまとめて推定し、ApplyCauses で件数と一覧に反映する
+    public sealed class EventReplay
+    {
+        public Regex ReException, ReCausedBy, ReNormUuid, ReNormHex, ReNormNum, ReStackLine, ReStackCont, ReStackFrame, ReExHeader;
+        public int MaxDetailRows, MaxContLines, MaxMergeExtraLines, MaxMergeDetailChars;
+        public long MinuteTicks, MergeGapTicks, MergeMessageTicks;
+        public Dictionary<string, object> Groups, RawGroups, SeriesMap;
+        public Hashtable Counts, CatCounts;
+        public List<object[]> ApErrors, ApWarns, MwErrors, MwWarns, RawRows;
+        public bool WinOn;
+        public long WinStart, WinEnd;
+        // ファイルごとの結果
+        public int Errors, Warns, RawErrors;
+        public long OutErrors, OutWarns;
+        public readonly List<EventGroup> NewGroups = new List<EventGroup>();
+
+        private const string Omit = " …(省略)";
+        private bool isMw;
+        private string kind, container, service, task, relPath;
+        private long seq;
+        private int runStart, lastEnd;
+        private string exClass, root;
+        private readonly Dictionary<string, MergeGroup> open = new Dictionary<string, MergeGroup>();
+        private readonly List<KeyValuePair<object[], EventGroup>> pendingRows = new List<KeyValuePair<object[], EventGroup>>();
+        private readonly List<KeyValuePair<string, EventGroup>> pendingCats = new List<KeyValuePair<string, EventGroup>>();
+
+        private sealed class MergeGroup
+        {
+            public DateTime Time, LastTime;
+            public long LastTicks;
+            public int Line, LastEnd, Rows, DetailLines, Extra, KeepAfter, Omitted;
+            public string Level, Logger, Thread, Message;
+            public bool HasFrames, HeaderSeen, OutWin;
+            public readonly StringBuilder Sb = new StringBuilder();
+        }
+
+        public void BeginFile(string fileKind, string fileContainer, string fileService, string fileTask, string filePath, long fileSeq)
+        {
+            kind = fileKind; container = fileContainer; service = fileService; task = fileTask; relPath = filePath; seq = fileSeq;
+            isMw = fileKind == "MW";
+            Errors = 0; Warns = 0; RawErrors = 0; OutErrors = 0; OutWarns = 0;
+            NewGroups.Clear(); pendingRows.Clear(); pendingCats.Clear(); open.Clear();
+            runStart = -1; lastEnd = -1;
+        }
+
+        // 続いているエラー・警告の記録をすべて読み、次の記録のタグを返す (最初の記録のタグは読み込み済み)
+        public int Run(BinaryReader br)
+        {
+            while (true)
+            {
+                long ticks = br.ReadInt64();
+                string level = br.ReadString();
+                string cls = br.ReadString();
+                int lineNo = br.ReadInt32();
+                string logger = br.ReadString();
+                string msg = br.ReadString();
+                string cont = br.ReadString();
+                int endLine = br.ReadInt32();
+                string thread = br.ReadString();
+                string indent = br.ReadString();
+                bool outWin = WinOn && ticks > 0 && (ticks < WinStart || ticks > WinEnd);
+                if (ticks < 0) { ticks = -ticks; }
+                bool isError = cls == "ERROR";
+                if (isMw && isError) { AddMerge(new DateTime(ticks), level, lineNo, endLine, logger, thread, indent, msg, cont, outWin); }
+                else if (outWin) { if (isError) { OutErrors++; } else { OutWarns++; } }
+                else { AddEvent(new DateTime(ticks), level, isError, lineNo, logger, msg, cont, null); }
+                int tag = br.ReadByte();
+                if (tag != 1) { return tag; }
+            }
+        }
+
+        // ファイルの終わり: まとめ途中のまとまりをすべて確定する (先頭の行番号順)
+        public void EndFile()
+        {
+            if (open.Count == 0) { return; }
+            MergeGroup[] rest = new MergeGroup[open.Count];
+            open.Values.CopyTo(rest, 0);
+            Array.Sort(rest, delegate (MergeGroup a, MergeGroup b) { return a.Line.CompareTo(b.Line); });
+            foreach (MergeGroup g in rest) { Complete(g); }
+            open.Clear();
+        }
+
+        // 新しい集約グループの原因の推定結果を、件数と一覧に反映する
+        public void ApplyCauses()
+        {
+            foreach (KeyValuePair<object[], EventGroup> p in pendingRows)
+            {
+                p.Key[11] = p.Value.Category; p.Key[12] = p.Value.Cause; p.Key[13] = p.Value.Action;
+            }
+            foreach (KeyValuePair<string, EventGroup> p in pendingCats) { Inc(CatCounts, p.Key + "|" + p.Value.Category); }
+            foreach (EventGroup g in NewGroups) { g.CauseText = null; }
+            NewGroups.Clear(); pendingRows.Clear(); pendingCats.Clear();
+        }
+
+        private static void Inc(Hashtable h, string key)
+        {
+            object v = Ps.Unwrap(h[key]);
+            h[key] = (v == null ? 0 : (int)v) + 1;
+        }
+
+        private static string Cut(string s, int max) { return s.Length > max ? s.Substring(0, max) + Omit : s; }
+
+        private void AddMinute(Dictionary<long, int> d, long ticks)
+        {
+            long minute = ticks - ticks % MinuteTicks;
+            int cur;
+            d.TryGetValue(minute, out cur);
+            d[minute] = cur + 1;
+        }
+
+        private EventGroup FindGroup(Dictionary<string, object> dict, DateTime time, string level, string cls, int lineNo, string logger, string msg, string cont)
+        {
+            string all = cont.Length > 0 ? msg + "\n" + cont : msg;
+            Match em = ReException.Match(all);
+            exClass = em.Success ? em.Value : "";
+            root = "";
+            string rootClass = "";
+            if (cont.Length > 0)
+            {
+                Match last = null;
+                for (Match m = ReCausedBy.Match(cont); m.Success; m = m.NextMatch()) { last = m; }
+                if (last != null)
+                {
+                    rootClass = last.Groups["ex"].Value;
+                    root = rootClass;
+                    string rm = last.Groups["m"].Success ? last.Groups["m"].Value.Trim() : "";
+                    if (rm.Length > 0) { root = rootClass + ": " + Cut(rm, 300); }
+                }
+            }
+            string norm = msg;
+            int nl = norm.IndexOf('\n');
+            if (nl >= 0) { norm = norm.Substring(0, nl); }
+            if (norm.Length > 300) { norm = norm.Substring(0, 300); }
+            norm = ReNormUuid.Replace(norm, "<ID>");
+            norm = ReNormHex.Replace(norm, "<HEX>");
+            norm = ReNormNum.Replace(norm, "<N>");
+            if (norm.Length > 160) { norm = norm.Substring(0, 160); }
+            string key = kind + "|" + cls + "|" + container + "|" + service + "|" + logger + "|" + norm + "|" + exClass + "|" + rootClass;
+            object o;
+            EventGroup g;
+            if (dict.TryGetValue(key, out o)) { g = (EventGroup)Ps.Unwrap(o); }
+            else
+            {
+                // 原因の推定: メッセージ + 例外行 (スタックフレーム行は除外)
+                StringBuilder sb = new StringBuilder(msg);
+                if (cont.Length > 0)
+                {
+                    foreach (string cl in cont.Split('\n')) { if (!ReStackLine.IsMatch(cl)) { sb.Append('\n').Append(cl); } }
+                }
+                g = new EventGroup();
+                g.Kind = kind; g.Class = cls; g.Container = container; g.Service = service; g.Level = level; g.Logger = logger;
+                g.Message = cls == "WARN" ? msg : Cut(msg, 600);
+                g.Exception = exClass; g.Root = root;
+                g.First = time; g.Last = time;
+                g.Minutes = new Dictionary<long, int>();
+                g.SampleFile = relPath; g.SampleLine = lineNo;
+                g.CauseText = sb.ToString();
+                dict.Add(key, g);
+                NewGroups.Add(g);
+            }
+            g.Count++;
+            if (time < g.First) { g.First = time; }
+            if (time > g.Last) { g.Last = time; }
+            AddMinute(g.Minutes, time.Ticks);
+            return g;
+        }
+
+        private void AddRow(List<object[]> list, object[] row, EventGroup g)
+        {
+            if (g.Category == null) { pendingRows.Add(new KeyValuePair<object[], EventGroup>(row, g)); }
+            else { row[11] = g.Category; row[12] = g.Cause; row[13] = g.Action; }
+            list.Add(row);
+        }
+
+        private object[] NewRow(int width, DateTime time, int lineNo, string level, string logger, string msg, string detail)
+        {
+            object[] row = new object[width];
+            row[0] = time; row[1] = container; row[2] = service; row[3] = task; row[4] = relPath; row[5] = lineNo; row[6] = level; row[7] = logger;
+            row[8] = msg; row[9] = exClass; row[10] = root; row[14] = detail;
+            return row;
+        }
+
+        // エラー・警告 1 件を件数・グラフ・一覧に反映する。g: MW エラーを 1 行マージした場合のまとまり (それ以外は null)
+        private void AddEvent(DateTime time, string level, bool isError, int lineNo, string logger, string msg, string cont, MergeGroup g)
+        {
+            string cls = isError ? "ERROR" : "WARN";
+            if (isError) { Errors++; } else { Warns++; }
+            EventGroup grp = FindGroup(Groups, time, level, cls, lineNo, logger, msg, cont);
+            string kc = kind + "|" + cls;
+            string seriesKey = kc + "|" + container + "|" + service;
+            object so;
+            Dictionary<long, int> series;
+            if (SeriesMap.TryGetValue(seriesKey, out so)) { series = (Dictionary<long, int>)Ps.Unwrap(so); }
+            else { series = new Dictionary<long, int>(); SeriesMap.Add(seriesKey, series); }
+            AddMinute(series, time.Ticks);
+            Inc(Counts, seriesKey);
+            if (grp.Category == null) { pendingCats.Add(new KeyValuePair<string, EventGroup>(kc, grp)); }
+            else { Inc(CatCounts, kc + "|" + grp.Category); }
+            List<object[]> list = isMw ? (isError ? MwErrors : MwWarns) : (isError ? ApErrors : ApWarns);
+            if (list.Count >= MaxDetailRows) { return; }
+            string msgCell = isError ? Cut(msg, 1000) : msg;
+            if (g == null) { AddRow(list, NewRow(15, time, lineNo, level, logger, msgCell, Cut(cont, 2500)), grp); return; }
+            // 1 行マージした MW エラー: 15 終了行番号 / 16 マージした行数 / 17 スレッド / 18 最終行の時刻 / 19 並べ替え用の番号 (ファイル順・行番号)
+            object[] row = NewRow(20, time, lineNo, level, logger, msgCell, Cut(cont, MaxMergeDetailChars));
+            row[15] = g.LastEnd; row[16] = g.Rows; row[17] = g.Thread; row[18] = g.LastTime; row[19] = seq * 4294967296L + g.Line;
+            AddRow(list, row, grp);
+        }
+
+        // MW エラー 1 件 (マージ前のログ 1 件) を、1 行マージの判定にかける
+        private void AddMerge(DateTime time, string level, int lineNo, int endLine, string logger, string thread, string indent, string msg, string cont, bool outWin)
+        {
+            if (endLine < lineNo) { endLine = lineNo; }
+            // 行番号の連続: エラーの行だけが続いている範囲 (ラン) の先頭
+            if (lastEnd < 0 || lineNo > lastEnd + 1) { runStart = lineNo; }
+            string key = level + "|" + logger + "|" + thread;
+            MergeGroup g;
+            open.TryGetValue(key, out g);
+            bool isCont = ReStackCont.IsMatch(msg);
+            bool isFrame = isCont && ReStackFrame.IsMatch(msg);
+            // Caused by: / Suppressed: は、例外の先頭行と同じく扱う (続く行はその例外のメッセージ)
+            bool isHeader = isCont ? !isFrame : ReExHeader.IsMatch(msg);
+            bool merge = false;
+            if (g != null)
+            {
+                long dt = Math.Abs(time.Ticks - g.LastTicks);
+                bool adjacent = g.LastEnd + 1 >= runStart;
+                bool near = thread.Length > 0 && dt <= MergeGapTicks;
+                if (adjacent || near)
+                {
+                    if (isCont) { merge = true; }
+                    else if (!(isHeader && g.HasFrames)) { merge = dt == 0 || (g.HeaderSeen && !g.HasFrames && dt <= MergeMessageTicks); }
+                }
+            }
+            if (merge)
+            {
+                g.Rows++;
+                if (isFrame) { g.HasFrames = true; }
+                if (isHeader) { g.HeaderSeen = true; }
+                AddDetail(g, indent + msg);
+                AddContLines(g, cont);
+                g.LastTicks = time.Ticks; g.LastTime = time;
+                if (endLine > g.LastEnd) { g.LastEnd = endLine; }
+            }
+            else
+            {
+                if (g != null) { Complete(g); }
+                g = new MergeGroup();
+                g.Time = time; g.Line = lineNo; g.Level = level; g.Logger = logger; g.Thread = thread; g.Message = msg;
+                g.LastTicks = time.Ticks; g.LastTime = time; g.LastEnd = endLine; g.Rows = 1;
+                g.HasFrames = isFrame; g.HeaderSeen = isHeader; g.OutWin = outWin;
+                AddContLines(g, cont);
+                open[key] = g;
+            }
+            if (endLine > lastEnd) { lastEnd = endLine; }
+            if (g.OutWin) { OutErrors++; return; }
+            // マージ前の分析・一覧 (件数・グラフには反映しない)
+            RawErrors++;
+            EventGroup grp = FindGroup(RawGroups, time, level, "ERROR", lineNo, logger, msg, cont);
+            if (RawRows.Count < MaxDetailRows) { AddRow(RawRows, NewRow(15, time, lineNo, level, logger, Cut(msg, 1000), Cut(cont, 2500)), grp); }
+        }
+
+        private void AddContLines(MergeGroup g, string cont)
+        {
+            if (cont.Length == 0) { return; }
+            foreach (string cl in cont.Split('\n'))
+            {
+                AddDetail(g, cl);
+                if (!g.HasFrames && ReStackFrame.IsMatch(cl)) { g.HasFrames = true; }
+            }
+        }
+
+        // まとめたスタックトレースの詳細に 1 行追加する (保持行数を超えた行は、Caused by の行とその直後の数行だけを残す)
+        private void AddDetail(MergeGroup g, string line)
+        {
+            if (g.DetailLines < MaxContLines && g.Sb.Length < 16000)
+            {
+                if (g.Sb.Length > 0) { g.Sb.Append('\n'); }
+                g.Sb.Append(line);
+                g.DetailLines++;
+                return;
+            }
+            bool keep = false;
+            if (g.Extra < MaxMergeExtraLines && g.Sb.Length < 16000)
+            {
+                if (line.TrimStart().StartsWith("Caused by:", StringComparison.Ordinal)) { keep = true; g.KeepAfter = 2; }
+                else if (g.KeepAfter > 0) { keep = true; g.KeepAfter--; }
+            }
+            if (!keep) { g.Omitted++; return; }
+            FlushOmitted(g);
+            g.Sb.Append('\n').Append(line);
+            g.Extra++;
+        }
+
+        private static void FlushOmitted(MergeGroup g)
+        {
+            if (g.Omitted <= 0) { return; }
+            g.Sb.Append("\n\t…(").Append(g.Omitted).Append(" 行省略)");
+            g.Omitted = 0;
+        }
+
+        private void Complete(MergeGroup g)
+        {
+            if (g.OutWin) { return; }
+            FlushOmitted(g);
+            AddEvent(g.Time, g.Level, true, g.Line, g.Logger, g.Message, g.Sb.ToString(), g);
+        }
+    }
+
+    // MW アクセスログ (access_log) の集約レコード (Add-MwAccessAgg が作るものと同じ項目)
+    public sealed class MwAccessRec
+    {
+        public string Container { get; set; }
+        public string Service { get; set; }
+        public string Task { get; set; }
+        public int Cat { get; set; }
+        public long Hour { get; set; }
+        public string Ip { get; set; }
+        public string Status { get; set; }
+        public long Count { get; set; }
+        public long ElbCount { get; set; }
+        public long First { get; set; }
+        public long Last { get; set; }
+    }
+
+    // MW アクセスログの統計 (New-MwStatBucket と同じ項目) と、統計の対象のまとまり
+    public sealed class MwStat
+    {
+        public long Total { get; set; }
+        public long[] B { get; set; }
+        public long ElbErr { get; set; }
+        public HashSet<string> Ips { get; set; }
+        public Dictionary<string, long> Status { get; set; }
+        public long First { get; set; }
+        public long Last { get; set; }
+        public MwStat()
+        {
+            B = new long[5];
+            Ips = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            Status = new Dictionary<string, long>(StringComparer.Ordinal);
+            First = long.MaxValue;
+        }
+    }
+
+    public sealed class MwStatGroup
+    {
+        public int Cat { get; set; }
+        public string Container { get; set; }
+        public string Service { get; set; }
+        public string Ip { get; set; }
+        public long Hour { get; set; }
+        public MwStat Stat { get; set; }
+    }
+
+    public static class MwAccess
+    {
+        // 再開用ファイルのタグ 14 (区分 × 時間帯 × 送信元IP × ステータス) を読み戻し、対象期間内の件数を集計に登録する (Add-MwAccessAgg と同じ処理)。
+        // 戻り値: { 対象期間外の件数, 登録した件数 }
+        public static long[] Replay(BinaryReader br, Dictionary<string, object> agg, string container, string service, string task, long[] fileCounts, long[] catTotals, bool winOn, long winStart, long winEnd, long minuteTicks)
+        {
+            long excludedAll = 0, keptAll = 0;
+            string head = container + "\n" + service + "\n" + task + "\n";
+            int n = br.ReadInt32();
+            for (int i = 0; i < n; i++)
+            {
+                int cat = br.ReadByte();
+                long hour = br.ReadInt64();
+                string ip = br.ReadString();
+                string status = br.ReadString();
+                int cnt = br.ReadInt32();
+                long first = br.ReadInt64();
+                long last = br.ReadInt64();
+                int elb = cat == 1 ? br.ReadInt32() : 0;
+                int minutes = br.ReadByte();
+                int kept = 0, keptElb = 0, excluded = 0;
+                long keptFirst = long.MaxValue, keptLast = 0;
+                for (int k = 0; k < minutes; k++)
+                {
+                    int idx = br.ReadByte();
+                    int mc = br.ReadInt32();
+                    int me = cat == 1 ? br.ReadInt32() : 0;
+                    long mf = br.ReadInt64();
+                    long ml = br.ReadInt64();
+                    long mt = hour + idx * minuteTicks;
+                    if (winOn && mt > 0 && (mt < winStart || mt > winEnd)) { excluded += mc; continue; }
+                    kept += mc;
+                    keptElb += me;
+                    if (mf > 0 && mf < keptFirst) { keptFirst = mf; }
+                    if (ml > keptLast) { keptLast = ml; }
+                }
+                if (minutes <= 0)
+                {
+                    // 分の内訳がない記録は、時間帯全体で判定する
+                    if (winOn && hour > 0 && (hour > winEnd || (last > 0 && last < winStart) || (last <= 0 && hour < winStart))) { excluded = cnt; kept = 0; }
+                    else { kept = cnt; keptElb = elb; keptFirst = first; keptLast = last; }
+                }
+                excludedAll += excluded;
+                if (kept <= 0) { continue; }
+                if (keptFirst == long.MaxValue) { keptFirst = 0; }
+                keptAll += kept;
+                catTotals[cat] += kept;
+                fileCounts[cat] += kept;
+                string key = head + cat.ToString(CultureInfo.InvariantCulture) + "\n" + hour.ToString(CultureInfo.InvariantCulture) + "\n" + ip + "\n" + status;
+                object o;
+                if (agg.TryGetValue(key, out o))
+                {
+                    MwAccessRec r = (MwAccessRec)Ps.Unwrap(o);
+                    r.Count += kept;
+                    r.ElbCount += keptElb;
+                    if (keptFirst > 0 && (r.First <= 0 || keptFirst < r.First)) { r.First = keptFirst; }
+                    if (keptLast > r.Last) { r.Last = keptLast; }
+                }
+                else
+                {
+                    MwAccessRec r = new MwAccessRec();
+                    r.Container = container; r.Service = service; r.Task = task;
+                    r.Cat = cat; r.Hour = hour; r.Ip = ip; r.Status = status;
+                    r.Count = kept; r.ElbCount = keptElb; r.First = keptFirst; r.Last = keptLast;
+                    agg.Add(key, r);
+                }
+            }
+            return new long[] { excludedAll, keptAll };
+        }
+
+        // 集約レコードを、区分と指定の項目の組み合わせごとにまとめた統計を返す (Get-MwStatGroups と同じ処理)
+        public static Dictionary<string, object> Group(IEnumerable records, string by, string unknown)
+        {
+            Dictionary<string, object> map = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
+            foreach (object o in records)
+            {
+                MwAccessRec r = (MwAccessRec)Ps.Unwrap(o);
+                string key;
+                string cat = r.Cat.ToString(CultureInfo.InvariantCulture);
+                if (by == "Ip") { key = cat + "\n" + r.Container + "\n" + r.Service + "\n" + r.Ip; }
+                else if (by == "Hour") { key = cat + "\n" + r.Hour.ToString(CultureInfo.InvariantCulture) + "\n" + r.Container + "\n" + r.Service; }
+                else if (by == "Svc") { key = cat + "\n" + r.Container + "\n" + r.Service; }
+                else if (by == "Cat") { key = cat; }
+                else { key = "*"; }
+                object go;
+                MwStatGroup g;
+                if (map.TryGetValue(key, out go)) { g = (MwStatGroup)go; }
+                else
+                {
+                    g = new MwStatGroup();
+                    g.Cat = r.Cat; g.Container = r.Container; g.Service = r.Service; g.Ip = r.Ip; g.Hour = r.Hour; g.Stat = new MwStat();
+                    map.Add(key, g);
+                }
+                MwStat s = g.Stat;
+                s.Total += r.Count;
+                int b = 4;          // 0 2xx / 1 3xx / 2 4xx / 3 5xx / 4 その他・不明
+                if (!string.IsNullOrEmpty(r.Status) && !Ps.Ieq(r.Status, unknown))
+                {
+                    char c = r.Status[0];
+                    if (c >= '2' && c <= '5') { b = c - '2'; }
+                }
+                s.B[b] += r.Count;
+                if (r.Cat == 1 && (b == 2 || b == 3)) { s.ElbErr += r.ElbCount; }
+                s.Ips.Add(r.Ip);
+                long prev;
+                s.Status.TryGetValue(r.Status, out prev);
+                s.Status[r.Status] = prev + r.Count;
+                if (r.First > 0 && r.First < s.First) { s.First = r.First; }
+                if (r.Last > s.Last) { s.Last = r.Last; }
+            }
+            return map;
+        }
+    }
+
+    // 再開用ファイルのタグ 12 の、access_log の分ごとの件数 (対象期間内の分だけを読み込んで合計する)
+    public sealed class TaskMinutes
+    {
+        public int Kept, ZoneMask, Unparsed, NoStatus, Sampled;
+        public bool HasFirstMinute;
+        public long Excluded;
+        public readonly long[] Sums = new long[4];
+        private readonly List<KeyValuePair<long, int[]>> mins = new List<KeyValuePair<long, int[]>>();
+        private readonly Dictionary<string, int> ips = new Dictionary<string, int>();
+        private readonly List<string> ipOrder = new List<string>();
+
+        public void Read(BinaryReader br, int count, long firstMinute, bool winOn, long winMinStart, long winEnd)
+        {
+            for (int i = 0; i < count; i++)
+            {
+                long minute = br.ReadInt64();
+                int[] c = new int[8];
+                for (int k = 0; k < 8; k++) { c[k] = br.ReadInt32(); }
+                int nIp = br.ReadByte();
+                if (winOn && (minute < winMinStart || minute > winEnd))
+                {
+                    for (int k = 0; k < nIp; k++) { br.ReadString(); br.ReadInt32(); }
+                    Excluded += c[0];
+                    continue;
+                }
+                Kept++;
+                for (int k = 0; k < 4; k++) { Sums[k] += c[k]; }
+                ZoneMask |= c[4];
+                if (minute == firstMinute) { HasFirstMinute = true; }
+                Unparsed += c[5]; NoStatus += c[6]; Sampled += c[7];
+                mins.Add(new KeyValuePair<long, int[]>(minute, c));
+                for (int k = 0; k < nIp; k++)
+                {
+                    string ip = br.ReadString();
+                    int n = br.ReadInt32(), prev;
+                    if (!ips.TryGetValue(ip, out prev)) { ipOrder.Add(ip); }
+                    ips[ip] = prev + n;
+                }
+            }
+        }
+
+        // 分ごとの件数と送信元 IP の件数を、タスクの集計に加える
+        public void AddTo(Dictionary<long, int[]> min, int width, Dictionary<string, int> ipCounts)
+        {
+            foreach (KeyValuePair<long, int[]> p in mins)
+            {
+                int[] arr;
+                if (!min.TryGetValue(p.Key, out arr)) { arr = new int[width]; min.Add(p.Key, arr); }
+                for (int k = 0; k < 4; k++) { arr[k] += p.Value[k]; }
+            }
+            foreach (string ip in ipOrder)
+            {
+                int prev;
+                ipCounts.TryGetValue(ip, out prev);
+                ipCounts[ip] = prev + ips[ip];
+            }
+        }
+    }
 }
 '@
 
@@ -15694,9 +16491,15 @@ function Initialize-FastPath {
         $gs::CatYoung = $script:GcCatYoung; $gs::CatMixed = $script:GcCatMixed; $gs::CatFull = $script:GcCatFull
         $gs::AggOverTarget = $script:GA_TGTX
         $script:FastGcStats = $gs
+        $te = [type]($ns + '.TextEntry')
+        $te::ReHdrJboss = $script:ReHdrJboss; $te::ReHdrSpring = $script:ReHdrSpring; $te::ReHdrLogback = $script:ReHdrLogback; $te::ReHdrBracket = $script:ReHdrBracket
+        $te::ReStackCont = $script:ReStackCont; $te::ReSqlHint = $script:ReSqlHint
+        $script:FastTextEntry = $te
+        $script:FastEventReplayType = [type]($ns + '.EventReplay')
+        $script:FastTaskMinutes = [type]($ns + '.TaskMinutes')
+        $script:FastMwAccess = [type]($ns + '.MwAccess')
         $script:FastXmlReplay = [type]($ns + '.XmlReplay')
         $script:FastTraceReplay = [type]($ns + '.TraceReplay')
-        $script:FastTraceLine = [type]($ns + '.TraceLine')
         $texts = New-Object ($ns + '.Texts')
         $texts.TruncSuffix = $script:TruncSuffix
         $texts.NoValue = $script:FlagNoValue
@@ -15768,7 +16571,7 @@ function Initialize-FastPath {
         $ls.TraceKeywords = [string[]]$script:TraceKeywords
         $ls.TraceCmp = $script:TraceCmp
         $ls.TruncSuffix = $script:TruncSuffix
-        $ls.MaxContEvent = $script:MaxContLinesEvent
+        $ls.MaxContEvent = $script:MaxContLinesEvent; $ls.MaxContSql = $script:MaxContLinesSql
         $ls.MaxCellChars = $script:MaxCellChars
         $ls.MinuteTicks = $script:MinuteTicks
         $script:FastLineTemplate = $ls
@@ -16421,7 +17224,6 @@ try {
     $tpMinIps = New-Object 'System.Collections.Generic.Dictionary[long,object]'
     $tpLineIps = New-Object 'System.Collections.Generic.HashSet[string]'
     $mwAgg = New-Object 'System.Collections.Generic.Dictionary[string,long[]]' ([System.StringComparer]::Ordinal)
-    $traceKwArr = [string[]]$TraceKeywords      # (高速化の処理 (C#) に渡す tracelog の抽出区分の文字列)
     # メモリリーク調査: Stage 2 で通常解析と同時に gc.log の時刻窓を収集し、ZIP からの二度読みを避ける
     $heapTaskKeys = $null
     $script:PreReadHeapGc = $null
@@ -16686,298 +17488,93 @@ try {
                     $txTicks = [long]0; $txLineNo = 0; $txLines = 0; $txDepth = 0; $txSeenTag = $false
                     $si = 0
 
-                    if ($null -ne $accScan -and -not $hasSearch -and $sampleCount -eq 0) {
-                        # 高速化の処理 (C#): access_log 専用の処理 (下のループの $accScan.Process を呼ぶ部分) を、20 万行ずつ C# で読み込んで行う
-                        # (読み終えた場合と読み込みエラーの場合は、下のループはすぐに終わる)
-                        while ($null -eq $readError) {
-                            $accRead = $accScan.ProcessLines($reader, 200000)
-                            $lineNo += $accRead
-                            $chars += $accScan.ReadChars
-                            if ($null -ne $accScan.ReadError) { $readError = $accScan.ReadError; break }
-                            if ($accRead -lt 200000) { break }
-                            $progress['Status'] = ('{0}/{1}  {2}  ({3:N0} 行)' -f $fileNo, $nAll, $f.ZipPath, $lineNo)
-                            if (-not $isGz) { $progress['PercentComplete'] = [int][Math]::Min(100, [Math]::Floor((($doneBytes + [Math]::Min($chars, [long]$f.Size)) * 100) / $totalBytes)) }
-                            Write-Progress @progress
-                        }
-                    }
-
                     $scan = $null
-                    if ($script:Fast -and -not $isAccessLogLoop -and (-not $isGc -or $null -ne $gcFast)) {
-                        # 高速化の処理 (C#): 行の読み込みから継続行の保持まで (下のループの $scan を使わない場合の処理と同じ) を行い、
-                        # エントリの始まり・終わりなど、このループの後半の処理が必要な行だけを受け取る
+                    if ($script:Fast) {
+                        # 高速化の処理 (C#): 下の行ごとのループと同じ処理を行い、PowerShell の処理が必要な行だけを受け取る
                         $scan = New-LineScan $f $reader $baseDate
                         if ($sampleCount -gt 0) { $scan.Sample = $sample }
                         $scan.ReadError = $readError
                         $scan.FormatRegex = $fmtRegex
                         $scan.IsJvmFormat = ($fmt.Id -eq 'jvm')
-                        $scan.NeedEvents = $needEvents; $scan.NeedSql = $needSql; $scan.IsAp = $isAp
+                        $scan.NeedEvents = $needEvents; $scan.NeedSql = $needSql; $scan.FindSql = $script:optSql; $scan.IsAp = $isAp
                         $scan.IsTrace = $isTrace; $scan.IsTaskTrace = $isTaskTrace
-                        $scan.TraceXml = $txEntry; $scan.AccessXml = $axEntry; $scan.Gc = $gcFast
-                        $scan.Cont = $pCont; $scan.Minutes = $tpMin
+                        $scan.TraceXml = $txEntry; $scan.AccessXml = $axEntry; $scan.Gc = $gcFast; $scan.Access = $accScan
+                        $scan.Minutes = $tpMin
                         if ($null -ne $heapGcEv) { $scan.LineTap = [System.Delegate]::CreateDelegate([System.Action[string]], $heapGcEv, 'FeedLine') }
-                    }
 
-                    while ($true) {
-                        if ($null -ne $scan) {
-                            $scanState = $scan.Next($pActive, $pClass, $pMax)
-                            while ($scanState -eq 3) {
+                        while (($scanState = $scan.Next()) -ne 0) {
+                            if ($scanState -eq 4) {
+                                # SQL の手がかりがあるエントリ
+                                $sql = Get-SqlFromText $scan.SqlText $scan.SqlLogger
+                                if ($null -ne $sql) {
+                                    $script:CkTimeUnknown = $scan.SqlTimeUnknown
+                                    Write-SqlRecord ([datetime]::new($scan.SqlTicks)) $scan.SqlLineNo $sql
+                                }
+                            }
+                            elseif ($scanState -eq 1) {
+                                # エラー・警告・SQL を含む JSON 形式の行
+                                $lineTime = $null
+                                if ($scan.HasTime) { $lineTime = [datetime]::new($scan.TimeTicks) }
+                                Write-JsonEntry $scan.Line $scan.LineNo $lineTime $baseDate $isAp $needEvents $needSql
+                            }
+                            elseif ($scanState -eq 2) {
+                                $progress['Status'] = ('{0}/{1}  {2}  ({3:N0} 行)' -f $fileNo, $nAll, $f.ZipPath, $scan.LineNo)
+                                if (-not $isGz) { $progress['PercentComplete'] = [int][Math]::Min(100, [Math]::Floor((($doneBytes + [Math]::Min($scan.Chars, [long]$f.Size)) * 100) / $totalBytes)) }
+                                Write-Progress @progress
+                            }
+                            else {
                                 # 統合ログではない GC の行 (JDK 8 以前の形式など)
                                 Sync-GcLineState $gcFast
                                 Read-GcLine $scan.Line $scan.LineNo
                                 if ($script:GcLastTicks -gt 0) { $gcFast.LastTicks = $script:GcLastTicks }
                                 if ($script:GcLastUptime -ge 0) { $gcFast.LastUptime = $script:GcLastUptime }
                                 if ($script:GcRegionMb -gt 0 -and $gcFast.RegionMb -le 0) { $gcFast.RegionMb = $script:GcRegionMb }
-                                $scanState = $scan.Resume($script:GcLineUnified, $script:GcLineTicks)
+                                $scan.GcUnified = $script:GcLineUnified
+                                $scan.GcTicks = $script:GcLineTicks
                             }
-                            if ($scanState -eq 0) { break }
-                            if ($scanState -eq 2) {
-                                $progress['Status'] = ('{0}/{1}  {2}  ({3:N0} 行)' -f $fileNo, $nAll, $f.ZipPath, $scan.LineNo)
-                                if (-not $isGz) { $progress['PercentComplete'] = [int][Math]::Min(100, [Math]::Floor((($doneBytes + [Math]::Min($scan.Chars, [long]$f.Size)) * 100) / $totalBytes)) }
-                                Write-Progress @progress
-                                $pMax = $scan.ContMax
-                                continue
-                            }
-                            $line = $scan.Line; $len = $line.Length; $lineNo = $scan.LineNo
-                            $m = $scan.M; $knownHeader = $scan.KnownHeader; $pMax = $scan.ContMax
-                            $lineTime = $null
-                            if ($scan.HasTime) { $lineTime = [datetime]::new($scan.TimeTicks) }
-                            $lastTime = $null
-                            if ($scan.HasLast) { $lastTime = [datetime]::new($scan.LastTicks) }
+                        }
+                        $lineNo = $scan.LineNo; $chars = $scan.Chars
+                        $lastTicks = $scan.LastTicks; $firstTicks = $scan.FirstTicks; $maxTicks = $scan.MaxTicks
+                        $readError = $scan.ReadError
+                        $script:CkHit += $scan.HitCount; $script:CkTrace += $scan.TraceCount
+                        $script:CkErr += $scan.Errors; $script:CkWarn += $scan.Warns
+                        if ($null -ne $gcFast) { Sync-GcLineState $gcFast }
+                    }
+
+                    # C# を使用できない場合は、1 行ずつ PowerShell で処理する
+                    while ($null -eq $scan) {
+                        if ($si -lt $sampleCount) {
+                            $line = $sample[$si]
+                            $si++
                         }
                         else {
-                            if ($si -lt $sampleCount) {
-                                $line = $sample[$si]
-                                $si++
+                            if ($null -ne $readError) { break }
+                            try { $line = $reader.ReadLine() }
+                            catch [IO.InvalidDataException], [IO.IOException], [Text.DecoderFallbackException] {
+                                $readError = $_.Exception.GetBaseException()
+                                break
                             }
-                            else {
-                                if ($null -ne $readError) { break }
-                                try { $line = $reader.ReadLine() }
-                                catch [IO.InvalidDataException], [IO.IOException], [Text.DecoderFallbackException] {
-                                    $readError = $_.Exception.GetBaseException()
-                                    break
-                                }
-                                if ($null -eq $line) { break }
-                            }
-                            $lineNo++
-                            $len = $line.Length
-                            $chars += $len + 1
-                            if ($null -ne $heapGcEv) { $heapGcEv.FeedLine($line) }
-                            if (($lineNo % 200000) -eq 0) {
-                                $progress['Status'] = ('{0}/{1}  {2}  ({3:N0} 行)' -f $fileNo, $nAll, $f.ZipPath, $lineNo)
-                                if (-not $isGz) { $progress['PercentComplete'] = [int][Math]::Min(100, [Math]::Floor((($doneBytes + [Math]::Min($chars, [long]$f.Size)) * 100) / $totalBytes)) }
-                                Write-Progress @progress
-                            }
+                            if ($null -eq $line) { break }
+                        }
+                        $lineNo++
+                        $len = $line.Length
+                        $chars += $len + 1
+                        if ($null -ne $heapGcEv) { $heapGcEv.FeedLine($line) }
+                        if (($lineNo % 200000) -eq 0) {
+                            $progress['Status'] = ('{0}/{1}  {2}  ({3:N0} 行)' -f $fileNo, $nAll, $f.ZipPath, $lineNo)
+                            if (-not $isGz) { $progress['PercentComplete'] = [int][Math]::Min(100, [Math]::Floor((($doneBytes + [Math]::Min($chars, [long]$f.Size)) * 100) / $totalBytes)) }
+                            Write-Progress @progress
+                        }
 
-                            # GC ログ (gc.log*): GC の停止・並行サイクル・JVM の設定を解析する (エラー・警告の解析とは別に行う)
-                            if ($isGc) {
-                                # (統合ログの行は C# で解析する。JDK 8 以前の形式の行と、C# を使用できない場合は Read-GcLine)
-                                if ($null -ne $gcFast -and $gcFast.ParseLine($line, $lineNo)) {
-                                    $script:GcLineUnified = $true; $script:GcLineTicks = $gcFast.LineTicks
-                                    if ($gcFast.LastTicks -gt 0) { $script:GcLastTicks = $gcFast.LastTicks }
-                                    if ($gcFast.LastUptime -ge 0) { $script:GcLastUptime = $gcFast.LastUptime }
-                                    if ($gcFast.RegionMb -gt 0 -and $script:GcRegionMb -le 0) { $script:GcRegionMb = $gcFast.RegionMb }
-                                }
-                                else {
-                                    Read-GcLine $line $lineNo
-                                    if ($null -ne $gcFast) {
-                                        if ($script:GcLastTicks -gt 0) { $gcFast.LastTicks = $script:GcLastTicks }
-                                        if ($script:GcLastUptime -ge 0) { $gcFast.LastUptime = $script:GcLastUptime }
-                                        if ($script:GcRegionMb -gt 0 -and $gcFast.RegionMb -le 0) { $gcFast.RegionMb = $script:GcRegionMb }
-                                    }
-                                }
-                                if ($script:GcLineUnified -and ($null -eq $fmtRegex -or $fmt.Id -eq 'jvm') -and -not $pActive -and -not $isTrace -and -not $isTaskTrace -and (-not $needEvents -or -not $ReGcLevelWord.IsMatch($line))) {
-                                    if ($script:GcLineTicks -gt 0 -and $script:GcLineTicks -ne $lastTicks) {
-                                        $lastTicks = $script:GcLineTicks
-                                        $lastTime = [datetime]::new($lastTicks)
-                                        if ($lastTicks -lt $firstTicks) { $firstTicks = $lastTicks }
-                                        if ($lastTicks -gt $maxTicks) { $maxTicks = $lastTicks }
-                                    }
-                                    if ($hasSearch) {
-                                        if ($nSearch -eq 1) { if ($line.IndexOf($searchWord0, $searchCmp) -ge 0) { Write-HitRecord $line $lineNo $lastTicks } }
-                                        elseif ($null -eq $reSearchAny -or $reSearchAny.IsMatch($line)) { Write-HitRecord $line $lineNo $lastTicks }
-                                    }
-                                    continue
-                                }
-                            }
-
-                            # access_log (タスク負荷分散・MW アクセス集計): [日/月/年:時:分:秒 タイムゾーン] の時刻を持つ 1 行を 1 リクエストとして集計する
-                            # (ログレベルのない形式のため、エラー・警告・SQL の解析は行わない。文字列検索は行う)
-                            if ($isAccessLogLoop) {
-                                if ($null -ne $accScan) {
-                                    $accScan.Process($line)
-                                    if ($hasSearch) {
-                                        $lastTicks = $accScan.LastTicks
-                                        if ($nSearch -eq 1) { if ($line.IndexOf($searchWord0, $searchCmp) -ge 0) { Write-HitRecord $line $lineNo $lastTicks } }
-                                        elseif ($null -eq $reSearchAny -or $reSearchAny.IsMatch($line)) { Write-HitRecord $line $lineNo $lastTicks }
-                                    }
-                                    continue
-                                }
-                                $lb = $line.IndexOf([char]'[')
-                                $tpMatched = $false
-                                if ($lb -ge 0 -and $tpPrevTsLen -gt 0 -and ($lb + $tpPrevTsLen) -le $len -and [string]::CompareOrdinal($line, $lb, $tpPrevTs, 0, $tpPrevTsLen) -eq 0) {
-                                    # 同じ秒の行が続くため、直前の時刻文字列と一致する場合は正規表現と変換を省く
-                                    $tpMatched = ($tpPrevTicks -gt 0)
-                                }
-                                else {
-                                    $tpM = $null
-                                    if ($lb -ge 0) { $tpM = $ReTaskTs.Match($line, $lb) }
-                                    if ($null -eq $tpM -or -not $tpM.Success) { $tpM = $ReTs.Match($line) }    # 行頭の日時 (2026-11-28 10:00:00 など) で始まる書式
-                                    if ($tpM.Success) {
-                                        if ($tsKind -eq 0) { if ($tpM.Groups['y'].Success) { $tsKind = 1 } else { $tsKind = 2 } }
-                                        elseif ($tsKind -eq 1 -and -not $tpM.Groups['y'].Success) { $tpM = $matchEmpty }
-                                    }
-                                    if ($tpM.Success) {
-                                        if ($tpM.Value -cne $tpPrevTs) {
-                                            $tpPrevTs = $tpM.Value
-                                            $tpPrevTsLen = 0
-                                            if ($tpPrevTs.Length -gt 0 -and $tpPrevTs[0] -eq '[') { $tpPrevTsLen = $tpPrevTs.Length }
-                                            $tpPrevTicks = [long]0
-                                            $tpT = Get-MatchTime $tpM $baseDate
-                                            if ($null -ne $tpT) { $tpPrevTicks = $tpT.Ticks }
-                                            $tpPrevZoneMask = 0
-                                            if ($tpPrevTicks -gt 0 -and $tpM.Groups['z'].Success) {
-                                                $zv = $tpM.Groups['z'].Value
-                                                if ($zv.Length -gt 0) {
-                                                    $zi = $tpZones.IndexOf($zv)
-                                                    if ($zi -lt 0 -and $tpZones.Count -lt 16) { $zi = $tpZones.Count; $tpZones.Add($zv) }
-                                                    if ($zi -ge 0) { $tpPrevZoneMask = 1 -shl $zi }
-                                                }
-                                            }
-                                        }
-                                        $tpMatched = ($tpPrevTicks -gt 0)
-                                    }
-                                }
-                                if ($tpMatched) {
-                                    $lastTicks = $tpPrevTicks
+                        # GC ログ (gc.log*): GC の停止・並行サイクル・JVM の設定を解析する (エラー・警告の解析とは別に行う)
+                        if ($isGc) {
+                            Read-GcLine $line $lineNo
+                            if ($script:GcLineUnified -and ($null -eq $fmtRegex -or $fmt.Id -eq 'jvm') -and -not $pActive -and -not $isTrace -and -not $isTaskTrace -and (-not $needEvents -or -not $ReGcLevelWord.IsMatch($line))) {
+                                if ($script:GcLineTicks -gt 0 -and $script:GcLineTicks -ne $lastTicks) {
+                                    $lastTicks = $script:GcLineTicks
+                                    $lastTime = [datetime]::new($lastTicks)
                                     if ($lastTicks -lt $firstTicks) { $firstTicks = $lastTicks }
                                     if ($lastTicks -gt $maxTicks) { $maxTicks = $lastTicks }
-                                    $tpCnt = $null
-                                    $tpKey = [long]0
-                                    if ($isTaskAccess) {
-                                        $tpKey = $lastTicks - ($lastTicks % $MinuteTicks)
-                                        if ($tpKey -eq $tpPrevMinKey) {
-                                            $tpCnt = $tpPrevMinArr
-                                        }
-                                        else {
-                                            if ($null -eq $tpPrevMinArr) { $tpFirstMinute = $tpKey }
-                                            if (-not $tpMin.TryGetValue($tpKey, [ref]$tpCnt)) { $tpCnt = New-Object int[] 8; $tpMin.Add($tpKey, $tpCnt) }
-                                            $tpPrevMinKey = $tpKey; $tpPrevMinArr = $tpCnt
-                                            $tpPrevMinIps = $null
-                                            [void]$tpMinIps.TryGetValue($tpKey, [ref]$tpPrevMinIps)
-                                        }
-                                        if ($tpPrevZoneMask -ne 0) { $tpCnt[4] = $tpCnt[4] -bor $tpPrevZoneMask }
-                                    }
-                                    $mwIp = $MwUnknownText
-                                    if ($isMwAccess -and $lb -gt 0) {
-                                        $sp0 = $line.IndexOf([char]' ')
-                                        if ($sp0 -gt 0 -and $sp0 -lt $lb) {
-                                            $tok = $line.Substring(0, $sp0).TrimEnd([char]',')
-                                            if ($tok.Length -gt 0 -and $tok -ne '-' -and ($tok.IndexOf([char]'.') -ge 0 -or $tok.IndexOf([char]':') -ge 0)) { $mwIp = $tok }
-                                        }
-                                        elseif ($lb -gt 1) {
-                                            $tok = $line.Substring(0, $lb).Trim().TrimEnd([char]',')
-                                            if ($tok.Length -gt 0 -and $tok -ne '-' -and ($tok.IndexOf([char]'.') -ge 0 -or $tok.IndexOf([char]':') -ge 0)) { $mwIp = $tok }
-                                        }
-                                    }
-                                    $mwStatus = $MwUnknownText
-                                    $tpStatusParsed = $false
-                                    $qPos = $line.IndexOf([char]'"')
-                                    $reqStart = $qPos
-                                    $reqEnd = -1
-                                    $tailPos = 0
-                                    if ($qPos -ge 0) {
-                                        $tpS = $ReTaskStatus.Match($line, $qPos)
-                                        if ($tpS.Success) {
-                                            $mwStatus = $tpS.Groups['st'].Value
-                                            $tpStatusParsed = $true
-                                            $reqStart = $tpS.Index
-                                            $reqEnd = $line.IndexOf([char]'"', $reqStart + 1)
-                                            $tailPos = $tpS.Index + $tpS.Length
-                                        }
-                                        else {
-                                            $reqEnd = $line.IndexOf([char]'"', $qPos + 1)
-                                            if ($reqEnd -gt $qPos) {
-                                                $fbS = $ReTaskStatusFallback.Match($line, $reqEnd + 1)
-                                                if ($fbS.Success) {
-                                                    $mwStatus = $fbS.Groups['st'].Value
-                                                    $tpStatusParsed = $true
-                                                    $tailPos = $fbS.Index + $fbS.Length
-                                                }
-                                                else { $tailPos = $reqEnd + 1 }
-                                            }
-                                            else { $tailPos = $len }
-                                        }
-                                    }
-                                    $isElbHealth = ($line.IndexOf($TaskHealthWord, $TraceCmp) -ge 0)
-                                    $isHealth = $isElbHealth
-                                    $isJmeter = $false
-                                    if (-not $isHealth) {
-                                        # (JMeter のリクエストは、/healthcheck へのリクエストでもヘルスチェックとはみなさない。タスク負荷分散・MW アクセス集計で共通)
-                                        if ($tailPos -lt $len -and ($line.IndexOf($MwAccessJmeterWord, $tailPos, $TraceCmp) -ge 0 -or $line.IndexOf('JMeter', $tailPos, $TraceCmp) -ge 0)) {
-                                            $isJmeter = $true
-                                        }
-                                        elseif ($reqStart -ge 0 -and $reqEnd -gt $reqStart) {
-                                            $reqSpan = $reqEnd - $reqStart
-                                            if ($line.IndexOf($MwAccessHealthPath, $reqStart, $reqSpan, $TraceCmp) -ge 0) {
-                                                $hmPath = $ReHealthPath.Match($line, $reqStart)
-                                                # クエリ文字列の中の /healthcheck (例: /login?next=/healthcheck) はパスではない
-                                                if ($hmPath.Success -and $hmPath.Index -lt $reqEnd -and $line.IndexOf([char]'?', $reqStart, $hmPath.Index - $reqStart) -lt 0) { $isHealth = $true }
-                                            }
-                                        }
-                                    }
-                                    if ($isTaskAccess) {
-                                        if ($isHealth) {
-                                            $tpCnt[3]++
-                                        }
-                                        else {
-                                            $tpCnt[0]++
-                                            $tpReq++
-                                            if ($tpStatusParsed) {
-                                                $tpSt = $mwStatus[0]
-                                                if ($tpSt -eq '5') { $tpCnt[2]++ } elseif ($tpSt -eq '4') { $tpCnt[1]++ }
-                                            }
-                                            else { $tpCnt[6]++ }
-                                        }
-                                    }
-                                    if ($isMwAccess) {
-                                        $mwReq++
-                                        if ($isHealth) { $mwCat = 1 }
-                                        elseif ($isJmeter) { $mwCat = 0 }
-                                        else { $mwCat = 2 }
-                                        $elbAdd = if ($isElbHealth) { 1L } else { 0L }
-                                        $mwHour = $lastTicks - ($lastTicks % $HourTicks)
-                                        # [int] への変換は四捨五入する。余りを引いてから割ると、30 秒以降が次の分にならない
-                                        $mwDelta = $lastTicks - $mwHour
-                                        $mwMinIdx = [int](($mwDelta - ($mwDelta % $MinuteTicks)) / $MinuteTicks)
-                                        $mwKey = ([string]$mwCat) + "`n" + $mwHour + "`n" + $mwIp + "`n" + $mwStatus
-                                        $mwOther = ([string]$mwCat) + "`n" + $mwHour + "`n" + $MwOtherIpText + "`n" + $mwStatus
-                                        Update-MwAccessFileAgg $mwAgg $mwKey $mwOther $MaxMwAccessFileKeys $lastTicks $mwMinIdx $elbAdd
-                                    }
-                                    if ($isTaskAccess -and $tpCnt[7] -lt $TaskIpSamplePerMin) {
-                                        # 行に出現する IP アドレス (対象期間内の行だけでタスク対応できるように分ごとに標本を取る)
-                                        $tpCnt[7]++
-                                        $tpLineIps.Clear()
-                                        $tpIp = $ReIpv4.Match($line)
-                                        while ($tpIp.Success) {
-                                            if ($tpLineIps.Add($tpIp.Value)) {
-                                                if ($null -eq $tpPrevMinIps) {
-                                                    $tpPrevMinIps = New-Object 'System.Collections.Generic.Dictionary[string,int]' ([System.StringComparer]::Ordinal)
-                                                    $tpMinIps.Add($tpKey, $tpPrevMinIps)
-                                                }
-                                                $tpIc = 0
-                                                if ($tpPrevMinIps.TryGetValue($tpIp.Value, [ref]$tpIc)) { $tpPrevMinIps[$tpIp.Value] = $tpIc + 1 }
-                                                elseif ($tpPrevMinIps.Count -lt 64) { $tpPrevMinIps.Add($tpIp.Value, 1) }
-                                            }
-                                            $tpIp = $tpIp.NextMatch()
-                                        }
-                                    }
-                                }
-                                elseif ($len -gt 0 -and $line.Trim().Length -gt 0) {
-                                    $tpUnparsed++
-                                    if ($isTaskAccess) {
-                                        if ($null -ne $tpPrevMinArr) { $tpPrevMinArr[5]++ }
-                                        else { $tpUnbucketedUnparsed++ }
-                                    }
                                 }
                                 if ($hasSearch) {
                                     if ($nSearch -eq 1) { if ($line.IndexOf($searchWord0, $searchCmp) -ge 0) { Write-HitRecord $line $lineNo $lastTicks } }
@@ -16985,159 +17582,330 @@ try {
                                 }
                                 continue
                             }
+                        }
 
-                            $m = $null
-                            if ($null -ne $fmtRegex) { $m = $fmtRegex.Match($line) }
-                            $knownHeader = $null -ne $m -and $m.Success
-                            if (-not $knownHeader) {
-                                if ($len -lt 8) {
-                                    $m = $matchEmpty
+                        # access_log (タスク負荷分散・MW アクセス集計): [日/月/年:時:分:秒 タイムゾーン] の時刻を持つ 1 行を 1 リクエストとして集計する
+                        # (ログレベルのない形式のため、エラー・警告・SQL の解析は行わない。文字列検索は行う)
+                        if ($isAccessLogLoop) {
+                            $lb = $line.IndexOf([char]'[')
+                            $tpMatched = $false
+                            if ($lb -ge 0 -and $tpPrevTsLen -gt 0 -and ($lb + $tpPrevTsLen) -le $len -and [string]::CompareOrdinal($line, $lb, $tpPrevTs, 0, $tpPrevTsLen) -eq 0) {
+                                # 同じ秒の行が続くため、直前の時刻文字列と一致する場合は正規表現と変換を省く
+                                $tpMatched = ($tpPrevTicks -gt 0)
+                            }
+                            else {
+                                $tpM = $null
+                                if ($lb -ge 0) { $tpM = $ReTaskTs.Match($line, $lb) }
+                                if ($null -eq $tpM -or -not $tpM.Success) { $tpM = $ReTs.Match($line) }    # 行頭の日時 (2026-11-28 10:00:00 など) で始まる書式
+                                if ($tpM.Success) {
+                                    if ($tsKind -eq 0) { if ($tpM.Groups['y'].Success) { $tsKind = 1 } else { $tsKind = 2 } }
+                                    elseif ($tsKind -eq 1 -and -not $tpM.Groups['y'].Success) { $tpM = $matchEmpty }
                                 }
-                                else {
-                                    $ch0 = $line[0]
-                                    if ($ch0 -eq '{') {
-                                        $jt = $ReJsonTs.Match($line)
-                                        if ($jt.Success) { $m = $ReTs.Match($jt.Groups['v'].Value) } else { $m = $matchEmpty }
+                                if ($tpM.Success) {
+                                    if ($tpM.Value -cne $tpPrevTs) {
+                                        $tpPrevTs = $tpM.Value
+                                        $tpPrevTsLen = 0
+                                        if ($tpPrevTs.Length -gt 0 -and $tpPrevTs[0] -eq '[') { $tpPrevTsLen = $tpPrevTs.Length }
+                                        $tpPrevTicks = [long]0
+                                        $tpT = Get-MatchTime $tpM $baseDate
+                                        if ($null -ne $tpT) { $tpPrevTicks = $tpT.Ticks }
+                                        $tpPrevZoneMask = 0
+                                        if ($tpPrevTicks -gt 0 -and $tpM.Groups['z'].Success) {
+                                            $zv = $tpM.Groups['z'].Value
+                                            if ($zv.Length -gt 0) {
+                                                $zi = $tpZones.IndexOf($zv)
+                                                if ($zi -lt 0 -and $tpZones.Count -lt 16) { $zi = $tpZones.Count; $tpZones.Add($zv) }
+                                                if ($zi -ge 0) { $tpPrevZoneMask = 1 -shl $zi }
+                                            }
+                                        }
                                     }
-                                    elseif ($ch0 -eq '<' -or ([int]$ch0 -ge 97 -and [int]$ch0 -le 122)) {
-                                        $m = $matchEmpty
+                                    $tpMatched = ($tpPrevTicks -gt 0)
+                                }
+                            }
+                            if ($tpMatched) {
+                                $lastTicks = $tpPrevTicks
+                                if ($lastTicks -lt $firstTicks) { $firstTicks = $lastTicks }
+                                if ($lastTicks -gt $maxTicks) { $maxTicks = $lastTicks }
+                                $tpCnt = $null
+                                $tpKey = [long]0
+                                if ($isTaskAccess) {
+                                    $tpKey = $lastTicks - ($lastTicks % $MinuteTicks)
+                                    if ($tpKey -eq $tpPrevMinKey) {
+                                        $tpCnt = $tpPrevMinArr
                                     }
                                     else {
-                                        $m = $ReTs.Match($line)
-                                        # 最初の時刻が日付付きのファイルでは、時刻だけで始まる行 (メッセージの続き) をエントリの先頭とみなさない
-                                        if ($tsKind -eq 1 -and $m.Success -and -not $m.Groups['y'].Success) { $m = $matchEmpty }
+                                        if ($null -eq $tpPrevMinArr) { $tpFirstMinute = $tpKey }
+                                        if (-not $tpMin.TryGetValue($tpKey, [ref]$tpCnt)) { $tpCnt = New-Object int[] 8; $tpMin.Add($tpKey, $tpCnt) }
+                                        $tpPrevMinKey = $tpKey; $tpPrevMinArr = $tpCnt
+                                        $tpPrevMinIps = $null
+                                        [void]$tpMinIps.TryGetValue($tpKey, [ref]$tpPrevMinIps)
+                                    }
+                                    if ($tpPrevZoneMask -ne 0) { $tpCnt[4] = $tpCnt[4] -bor $tpPrevZoneMask }
+                                }
+                                $mwIp = $MwUnknownText
+                                if ($isMwAccess -and $lb -gt 0) {
+                                    $sp0 = $line.IndexOf([char]' ')
+                                    if ($sp0 -gt 0 -and $sp0 -lt $lb) {
+                                        $tok = $line.Substring(0, $sp0).TrimEnd([char]',')
+                                        if ($tok.Length -gt 0 -and $tok -ne '-' -and ($tok.IndexOf([char]'.') -ge 0 -or $tok.IndexOf([char]':') -ge 0)) { $mwIp = $tok }
+                                    }
+                                    elseif ($lb -gt 1) {
+                                        $tok = $line.Substring(0, $lb).Trim().TrimEnd([char]',')
+                                        if ($tok.Length -gt 0 -and $tok -ne '-' -and ($tok.IndexOf([char]'.') -ge 0 -or $tok.IndexOf([char]':') -ge 0)) { $mwIp = $tok }
+                                    }
+                                }
+                                $mwStatus = $MwUnknownText
+                                $tpStatusParsed = $false
+                                $qPos = $line.IndexOf([char]'"')
+                                $reqStart = $qPos
+                                $reqEnd = -1
+                                $tailPos = 0
+                                if ($qPos -ge 0) {
+                                    $tpS = $ReTaskStatus.Match($line, $qPos)
+                                    if ($tpS.Success) {
+                                        $mwStatus = $tpS.Groups['st'].Value
+                                        $tpStatusParsed = $true
+                                        $reqStart = $tpS.Index
+                                        $reqEnd = $line.IndexOf([char]'"', $reqStart + 1)
+                                        $tailPos = $tpS.Index + $tpS.Length
+                                    }
+                                    else {
+                                        $reqEnd = $line.IndexOf([char]'"', $qPos + 1)
+                                        if ($reqEnd -gt $qPos) {
+                                            $fbS = $ReTaskStatusFallback.Match($line, $reqEnd + 1)
+                                            if ($fbS.Success) {
+                                                $mwStatus = $fbS.Groups['st'].Value
+                                                $tpStatusParsed = $true
+                                                $tailPos = $fbS.Index + $fbS.Length
+                                            }
+                                            else { $tailPos = $reqEnd + 1 }
+                                        }
+                                        else { $tailPos = $len }
+                                    }
+                                }
+                                $isElbHealth = ($line.IndexOf($TaskHealthWord, $TraceCmp) -ge 0)
+                                $isHealth = $isElbHealth
+                                $isJmeter = $false
+                                if (-not $isHealth) {
+                                    # (JMeter のリクエストは、/healthcheck へのリクエストでもヘルスチェックとはみなさない。タスク負荷分散・MW アクセス集計で共通)
+                                    if ($tailPos -lt $len -and ($line.IndexOf($MwAccessJmeterWord, $tailPos, $TraceCmp) -ge 0 -or $line.IndexOf('JMeter', $tailPos, $TraceCmp) -ge 0)) {
+                                        $isJmeter = $true
+                                    }
+                                    elseif ($reqStart -ge 0 -and $reqEnd -gt $reqStart) {
+                                        $reqSpan = $reqEnd - $reqStart
+                                        if ($line.IndexOf($MwAccessHealthPath, $reqStart, $reqSpan, $TraceCmp) -ge 0) {
+                                            $hmPath = $ReHealthPath.Match($line, $reqStart)
+                                            # クエリ文字列の中の /healthcheck (例: /login?next=/healthcheck) はパスではない
+                                            if ($hmPath.Success -and $hmPath.Index -lt $reqEnd -and $line.IndexOf([char]'?', $reqStart, $hmPath.Index - $reqStart) -lt 0) { $isHealth = $true }
+                                        }
+                                    }
+                                }
+                                if ($isTaskAccess) {
+                                    if ($isHealth) {
+                                        $tpCnt[3]++
+                                    }
+                                    else {
+                                        $tpCnt[0]++
+                                        $tpReq++
+                                        if ($tpStatusParsed) {
+                                            $tpSt = $mwStatus[0]
+                                            if ($tpSt -eq '5') { $tpCnt[2]++ } elseif ($tpSt -eq '4') { $tpCnt[1]++ }
+                                        }
+                                        else { $tpCnt[6]++ }
+                                    }
+                                }
+                                if ($isMwAccess) {
+                                    $mwReq++
+                                    if ($isHealth) { $mwCat = 1 }
+                                    elseif ($isJmeter) { $mwCat = 0 }
+                                    else { $mwCat = 2 }
+                                    $elbAdd = if ($isElbHealth) { 1L } else { 0L }
+                                    $mwHour = $lastTicks - ($lastTicks % $HourTicks)
+                                    # [int] への変換は四捨五入する。余りを引いてから割ると、30 秒以降が次の分にならない
+                                    $mwDelta = $lastTicks - $mwHour
+                                    $mwMinIdx = [int](($mwDelta - ($mwDelta % $MinuteTicks)) / $MinuteTicks)
+                                    $mwKey = ([string]$mwCat) + "`n" + $mwHour + "`n" + $mwIp + "`n" + $mwStatus
+                                    $mwOther = ([string]$mwCat) + "`n" + $mwHour + "`n" + $MwOtherIpText + "`n" + $mwStatus
+                                    Update-MwAccessFileAgg $mwAgg $mwKey $mwOther $MaxMwAccessFileKeys $lastTicks $mwMinIdx $elbAdd
+                                }
+                                if ($isTaskAccess -and $tpCnt[7] -lt $TaskIpSamplePerMin) {
+                                    # 行に出現する IP アドレス (対象期間内の行だけでタスク対応できるように分ごとに標本を取る)
+                                    $tpCnt[7]++
+                                    $tpLineIps.Clear()
+                                    $tpIp = $ReIpv4.Match($line)
+                                    while ($tpIp.Success) {
+                                        if ($tpLineIps.Add($tpIp.Value)) {
+                                            if ($null -eq $tpPrevMinIps) {
+                                                $tpPrevMinIps = New-Object 'System.Collections.Generic.Dictionary[string,int]' ([System.StringComparer]::Ordinal)
+                                                $tpMinIps.Add($tpKey, $tpPrevMinIps)
+                                            }
+                                            $tpIc = 0
+                                            if ($tpPrevMinIps.TryGetValue($tpIp.Value, [ref]$tpIc)) { $tpPrevMinIps[$tpIp.Value] = $tpIc + 1 }
+                                            elseif ($tpPrevMinIps.Count -lt 64) { $tpPrevMinIps.Add($tpIp.Value, 1) }
+                                        }
+                                        $tpIp = $tpIp.NextMatch()
                                     }
                                 }
                             }
-                            $lineTime = $null
-                            if ($m.Success) {
-                                if ($tsKind -eq 0) { if ($m.Groups['y'].Success) { $tsKind = 1 } else { $tsKind = 2 } }
-                                # 通常の固定幅ヘッダーは .NET で直接変換し、大量の INFO 行ごとのグループ参照と同一時刻の再変換を省く。
-                                if ($len -ge 19 -and $line[4] -eq '-' -and $line[7] -eq '-') {
-                                    if ($len -ge 23 -and ($line[19] -eq '.' -or $line[19] -eq ',')) {
-                                        $tsStr = $line.Substring(0, 23)
-                                        if ($tsStr -ceq $prevTs23) { $lineTime = $prevTime23 }
-                                        elseif ([datetime]::TryParseExact($tsStr, $fixedTimeFormats, $script:Inv, $DtStyleNone, [ref]$parsedTime)) {
-                                            $prevTs23 = $tsStr; $prevTime23 = $parsedTime; $lineTime = $parsedTime
-                                        }
-                                    }
-                                    elseif ($len -eq 19 -or ($line[19] -ne '.' -and $line[19] -ne ',')) {
-                                        $tsStr = $line.Substring(0, 19)
-                                        if ($tsStr -ceq $prevTs19) { $lineTime = $prevTime19 }
-                                        elseif ([datetime]::TryParseExact($tsStr, $fixedTimeFormats19, $script:Inv, $DtStyleNone, [ref]$parsedTime)) {
-                                            $prevTs19 = $tsStr; $prevTime19 = $parsedTime; $lineTime = $parsedTime
-                                        }
-                                    }
-                                }
-                                if ($null -eq $lineTime) { $lineTime = Get-MatchTime $m $baseDate }
-                                if ($null -ne $lineTime) {
-                                    $lastTime = $lineTime; $lastTicks = $lineTime.Ticks
-                                    if ($lastTicks -lt $firstTicks) { $firstTicks = $lastTicks }
-                                    if ($lastTicks -gt $maxTicks) { $maxTicks = $lastTicks }
-                                    # tracelog (タスク負荷分散): タイムスタンプ付きの行を分ごとに数える (抽出条件に一致する行がない場合の計数の基準)
-                                    if ($isTaskTrace) {
-                                        $tpKey = $lastTicks - ($lastTicks % $MinuteTicks)
-                                        if ($tpKey -eq $tpPrevMinKey) {
-                                            $tpCnt = $tpPrevMinArr
-                                        }
-                                        else {
-                                            $tpCnt = $null
-                                            if (-not $tpMin.TryGetValue($tpKey, [ref]$tpCnt)) { $tpCnt = [int[]]::new(1); $tpMin.Add($tpKey, $tpCnt) }
-                                            $tpPrevMinKey = $tpKey; $tpPrevMinArr = $tpCnt
-                                        }
-                                        $tpCnt[0]++
-                                    }
+                            elseif ($len -gt 0 -and $line.Trim().Length -gt 0) {
+                                $tpUnparsed++
+                                if ($isTaskAccess) {
+                                    if ($null -ne $tpPrevMinArr) { $tpPrevMinArr[5]++ }
+                                    else { $tpUnbucketedUnparsed++ }
                                 }
                             }
                             if ($hasSearch) {
                                 if ($nSearch -eq 1) { if ($line.IndexOf($searchWord0, $searchCmp) -ge 0) { Write-HitRecord $line $lineNo $lastTicks } }
                                 elseif ($null -eq $reSearchAny -or $reSearchAny.IsMatch($line)) { Write-HitRecord $line $lineNo $lastTicks }
                             }
+                            continue
+                        }
 
-                            # tracelog: ApiAuthInterceptor を含み、かつ RequestHeaders / 入力情報 を含む行を抽出する (タスク負荷分散でも使用)
-                            if (($isTrace -or $isTaskTrace) -and $line.IndexOf($TraceRequired, $TraceCmp) -ge 0) {
-                                if ($script:Fast) {
-                                    # 高速化の処理 (C#): Write-TraceRecord と同じ判定・記録
-                                    if ($script:FastTraceLine::Write($script:Ckpt, $line, $lineNo, $lastTicks, $isTrace, $traceKwArr, $MaxCellChars, $TruncSuffix, $TraceCmp)) { $script:CkTrace++ }
-                                }
-                                else { Write-TraceRecord $line $lineNo $lastTicks $isTrace }
+                        $m = $null
+                        if ($null -ne $fmtRegex) { $m = $fmtRegex.Match($line) }
+                        $knownHeader = $null -ne $m -and $m.Success
+                        if (-not $knownHeader) {
+                            if ($len -lt 8) {
+                                $m = $matchEmpty
                             }
-
-                            # tracelog (アプリケーションログ): XML (CA Dump!! の <CA><InfraHeader>... 等) を読み込み記録する
-                            if ($null -ne $txEntry) { $txEntry.Feed($line, $m.Success, $lineNo, $lastTicks) }
-                            elseif ($isTraceXml) {
-                                $txStart = $false
-                                if ($m.Success) {
-                                    if ($txActive) {
-                                        Write-TraceXmlRecord ($txSb.ToString()) $txLineNo $txTicks
-                                        $txActive = $false
-                                    }
-                                    if ($line.IndexOf([char]'<') -ge 0 -and $ReXmlTagStart.IsMatch($line)) {
-                                        $txStart = $true
+                            else {
+                                $ch0 = $line[0]
+                                if ($ch0 -eq '{') {
+                                    $jt = $ReJsonTs.Match($line)
+                                    if ($jt.Success) { $m = $ReTs.Match($jt.Groups['v'].Value) } else { $m = $matchEmpty }
+                                }
+                                elseif ($ch0 -eq '<' -or ([int]$ch0 -ge 97 -and [int]$ch0 -le 122)) {
+                                    $m = $matchEmpty
+                                }
+                                else {
+                                    $m = $ReTs.Match($line)
+                                    # 最初の時刻が日付付きのファイルでは、時刻だけで始まる行 (メッセージの続き) をエントリの先頭とみなさない
+                                    if ($tsKind -eq 1 -and $m.Success -and -not $m.Groups['y'].Success) { $m = $matchEmpty }
+                                }
+                            }
+                        }
+                        $lineTime = $null
+                        if ($m.Success) {
+                            if ($tsKind -eq 0) { if ($m.Groups['y'].Success) { $tsKind = 1 } else { $tsKind = 2 } }
+                            # 通常の固定幅ヘッダーは .NET で直接変換し、大量の INFO 行ごとのグループ参照と同一時刻の再変換を省く。
+                            if ($len -ge 19 -and $line[4] -eq '-' -and $line[7] -eq '-') {
+                                if ($len -ge 23 -and ($line[19] -eq '.' -or $line[19] -eq ',')) {
+                                    $tsStr = $line.Substring(0, 23)
+                                    if ($tsStr -ceq $prevTs23) { $lineTime = $prevTime23 }
+                                    elseif ([datetime]::TryParseExact($tsStr, $fixedTimeFormats, $script:Inv, $DtStyleNone, [ref]$parsedTime)) {
+                                        $prevTs23 = $tsStr; $prevTime23 = $parsedTime; $lineTime = $parsedTime
                                     }
                                 }
-                                elseif (-not $txActive -and $line.IndexOf([char]'<') -ge 0 -and -not $ReStackFrame.IsMatch($line) -and $ReXmlTagStart.IsMatch($line)) {
+                                elseif ($len -eq 19 -or ($line[19] -ne '.' -and $line[19] -ne ',')) {
+                                    $tsStr = $line.Substring(0, 19)
+                                    if ($tsStr -ceq $prevTs19) { $lineTime = $prevTime19 }
+                                    elseif ([datetime]::TryParseExact($tsStr, $fixedTimeFormats19, $script:Inv, $DtStyleNone, [ref]$parsedTime)) {
+                                        $prevTs19 = $tsStr; $prevTime19 = $parsedTime; $lineTime = $parsedTime
+                                    }
+                                }
+                            }
+                            if ($null -eq $lineTime) { $lineTime = Get-MatchTime $m $baseDate }
+                            if ($null -ne $lineTime) {
+                                $lastTime = $lineTime; $lastTicks = $lineTime.Ticks
+                                if ($lastTicks -lt $firstTicks) { $firstTicks = $lastTicks }
+                                if ($lastTicks -gt $maxTicks) { $maxTicks = $lastTicks }
+                                # tracelog (タスク負荷分散): タイムスタンプ付きの行を分ごとに数える (抽出条件に一致する行がない場合の計数の基準)
+                                if ($isTaskTrace) {
+                                    $tpKey = $lastTicks - ($lastTicks % $MinuteTicks)
+                                    if ($tpKey -eq $tpPrevMinKey) {
+                                        $tpCnt = $tpPrevMinArr
+                                    }
+                                    else {
+                                        $tpCnt = $null
+                                        if (-not $tpMin.TryGetValue($tpKey, [ref]$tpCnt)) { $tpCnt = New-Object int[] 1; $tpMin.Add($tpKey, $tpCnt) }
+                                        $tpPrevMinKey = $tpKey; $tpPrevMinArr = $tpCnt
+                                    }
+                                    $tpCnt[0]++
+                                }
+                            }
+                        }
+                        if ($hasSearch) {
+                            if ($nSearch -eq 1) { if ($line.IndexOf($searchWord0, $searchCmp) -ge 0) { Write-HitRecord $line $lineNo $lastTicks } }
+                            elseif ($null -eq $reSearchAny -or $reSearchAny.IsMatch($line)) { Write-HitRecord $line $lineNo $lastTicks }
+                        }
+
+                        # tracelog: ApiAuthInterceptor を含み、かつ RequestHeaders / 入力情報 を含む行を抽出する (タスク負荷分散でも使用)
+                        if (($isTrace -or $isTaskTrace) -and $line.IndexOf($TraceRequired, $TraceCmp) -ge 0) {
+                            Write-TraceRecord $line $lineNo $lastTicks $isTrace
+                        }
+
+                        # tracelog (アプリケーションログ): XML (CA Dump!! の <CA><InfraHeader>... 等) を読み込み記録する
+                        if ($isTraceXml) {
+                            $txStart = $false
+                            if ($m.Success) {
+                                if ($txActive) {
+                                    Write-TraceXmlRecord ($txSb.ToString()) $txLineNo $txTicks
+                                    $txActive = $false
+                                }
+                                if ($line.IndexOf([char]'<') -ge 0 -and $ReXmlTagStart.IsMatch($line)) {
                                     $txStart = $true
                                 }
-                                if ($txStart) {
-                                    $txActive = $true
-                                    $txTicks = $lastTicks
-                                    $txLineNo = $lineNo; $txLines = 0; $txDepth = 0; $txSeenTag = $false
-                                    [void]$txSb.Clear()
+                            }
+                            elseif (-not $txActive -and $line.IndexOf([char]'<') -ge 0 -and -not $ReStackFrame.IsMatch($line) -and $ReXmlTagStart.IsMatch($line)) {
+                                $txStart = $true
+                            }
+                            if ($txStart) {
+                                $txActive = $true
+                                $txTicks = $lastTicks
+                                $txLineNo = $lineNo; $txLines = 0; $txDepth = 0; $txSeenTag = $false
+                                [void]$txSb.Clear()
+                            }
+                            if ($txActive) {
+                                if ($txLines -gt 0) { [void]$txSb.Append("`n") }
+                                [void]$txSb.Append($line)
+                                $txLines++
+                                if ($line.IndexOf([char]'<') -ge 0) {
+                                    $xo = $ReXmlOpen.Matches($line).Count
+                                    $xc = $ReXmlClose.Matches($line).Count
+                                    if (($xo + $xc) -gt 0 -or $ReXmlSelfClose.IsMatch($line)) {
+                                        $txSeenTag = $true
+                                        $txDepth += $xo - $xc
+                                    }
                                 }
-                                if ($txActive) {
-                                    if ($txLines -gt 0) { [void]$txSb.Append("`n") }
-                                    [void]$txSb.Append($line)
-                                    $txLines++
-                                    if ($line.IndexOf([char]'<') -ge 0) {
-                                        $xo = $ReXmlOpen.Matches($line).Count
-                                        $xc = $ReXmlClose.Matches($line).Count
-                                        if (($xo + $xc) -gt 0 -or $ReXmlSelfClose.IsMatch($line)) {
-                                            $txSeenTag = $true
-                                            $txDepth += $xo - $xc
-                                        }
-                                    }
-                                    if (($txSeenTag -and $txDepth -le 0) -or $txSb.Length -gt $MaxAccessEntryChars -or $txLines -ge $MaxAccessEntryLines) {
-                                        Write-TraceXmlRecord ($txSb.ToString()) $txLineNo $txTicks
-                                        $txActive = $false
-                                    }
+                                if (($txSeenTag -and $txDepth -le 0) -or $txSb.Length -gt $MaxAccessEntryChars -or $txLines -ge $MaxAccessEntryLines) {
+                                    Write-TraceXmlRecord ($txSb.ToString()) $txLineNo $txTicks
+                                    $txActive = $false
                                 }
                             }
+                        }
 
-                            # accesslog: タイムスタンプ行から XML の終わりまでを 1 件として読み込み、XML の内容を記録する
-                            if ($null -ne $axEntry) { $axEntry.Feed($line, $m.Success, $lineNo, $lastTicks) }
-                            elseif ($isAccess) {
-                                $aStart = $false
-                                if ($m.Success) {
-                                    if ($aActive) { Write-AccessRecord ($aSb.ToString()) $aLineNo $aTicks }
-                                    $aStart = $true
-                                }
-                                elseif (-not $aActive -and $ReXmlTagStart.IsMatch($line)) {
-                                    $aStart = $true
-                                }
-                                if ($aStart) {
-                                    $aActive = $true
-                                    $aTicks = $lastTicks
-                                    $aLineNo = $lineNo; $aLines = 0; $aDepth = 0; $aSeenTag = $false
-                                    [void]$aSb.Clear()
-                                }
-                                if ($aActive) {
-                                    if ($aLines -gt 0) { [void]$aSb.Append("`n") }
-                                    [void]$aSb.Append($line)
-                                    $aLines++
-                                    if ($line.IndexOf('<') -ge 0) {
-                                        # タグの対応から XML の終わりを判定する
-                                        $xo = $ReXmlOpen.Matches($line).Count
-                                        $xc = $ReXmlClose.Matches($line).Count
-                                        if (($xo + $xc) -gt 0 -or $ReXmlSelfClose.IsMatch($line)) {
-                                            $aSeenTag = $true
-                                            $aDepth += $xo - $xc
-                                        }
+                        # accesslog: タイムスタンプ行から XML の終わりまでを 1 件として読み込み、XML の内容を記録する
+                        if ($isAccess) {
+                            $aStart = $false
+                            if ($m.Success) {
+                                if ($aActive) { Write-AccessRecord ($aSb.ToString()) $aLineNo $aTicks }
+                                $aStart = $true
+                            }
+                            elseif (-not $aActive -and $ReXmlTagStart.IsMatch($line)) {
+                                $aStart = $true
+                            }
+                            if ($aStart) {
+                                $aActive = $true
+                                $aTicks = $lastTicks
+                                $aLineNo = $lineNo; $aLines = 0; $aDepth = 0; $aSeenTag = $false
+                                [void]$aSb.Clear()
+                            }
+                            if ($aActive) {
+                                if ($aLines -gt 0) { [void]$aSb.Append("`n") }
+                                [void]$aSb.Append($line)
+                                $aLines++
+                                if ($line.IndexOf('<') -ge 0) {
+                                    # タグの対応から XML の終わりを判定する
+                                    $xo = $ReXmlOpen.Matches($line).Count
+                                    $xc = $ReXmlClose.Matches($line).Count
+                                    if (($xo + $xc) -gt 0 -or $ReXmlSelfClose.IsMatch($line)) {
+                                        $aSeenTag = $true
+                                        $aDepth += $xo - $xc
                                     }
-                                    if (($aSeenTag -and $aDepth -le 0) -or $aSb.Length -gt $MaxAccessEntryChars -or $aLines -ge $MaxAccessEntryLines) {
-                                        Write-AccessRecord ($aSb.ToString()) $aLineNo $aTicks
-                                        $aActive = $false
-                                    }
+                                }
+                                if (($aSeenTag -and $aDepth -le 0) -or $aSb.Length -gt $MaxAccessEntryChars -or $aLines -ge $MaxAccessEntryLines) {
+                                    Write-AccessRecord ($aSb.ToString()) $aLineNo $aTicks
+                                    $aActive = $false
                                 }
                             }
                         }
@@ -17187,63 +17955,12 @@ try {
                         # ----- 汎用: JSON 形式 (1 行 1 エントリ) -----
                         # 判定済みの形式に一致しない行も、ここ以降の汎用処理で解釈を試みる
                         if ($line[0] -eq '{') {
-                            $jm = $ReJsonLevel.Match($line)
-                            if ($jm.Success) {
+                            if ($ReJsonLevel.IsMatch($line)) {
                                 if ($pActive) {
                                     $script:CkTimeUnknown = $pTimeUnknown; Complete-TextEntry $pTime $pLevel $pClass $pLineNo $pLogger $pRest $pCont ($lineNo - 1) $pThread
                                     $pActive = $false
                                 }
-                                $lv = $jm.Groups['lv'].Value.ToUpperInvariant()
-                                $cls = $null
-                                if ($needEvents) {
-                                    $cls = $LevelClass[$lv]
-                                    # アプリケーションログ: 「例外が発生しました」を含む行は、レベルにかかわらずエラーとする
-                                    if ($isAp -and $cls -ne 'ERROR') {
-                                        $kwHit = ($line.IndexOf($ApErrorText, $OrdinalCmp) -ge 0)
-                                        if (-not $kwHit -and $line.IndexOf('\u', $OrdinalCmp) -ge 0) {
-                                            # 日本語が \uXXXX 形式でエスケープされている場合
-                                            $kwHit = ((ConvertFrom-JsonEscaped $line).IndexOf($ApErrorText, $OrdinalCmp) -ge 0)
-                                        }
-                                        if ($kwHit) { $cls = 'ERROR' }
-                                    }
-                                }
-                                $sqlHint = ($needSql -and $ReSqlHint.IsMatch($line))
-                                if ($null -ne $cls -or $sqlHint) {
-                                    $time = $lineTime
-                                    $script:CkTimeUnknown = ($null -eq $time)
-                                    if ($null -eq $time) { $time = $baseDate }
-                                    $jmsg = ''
-                                    $x = $ReJsonMsg.Match($line)
-                                    if ($x.Success) { $jmsg = ConvertFrom-JsonEscaped $x.Groups['v'].Value }
-                                    $jlogger = ''
-                                    $x = $ReJsonLogger.Match($line)
-                                    if ($x.Success) { $jlogger = $x.Groups['v'].Value }
-                                    $jthread = ''
-                                    $x = $ReJsonThread.Match($line)
-                                    if ($x.Success) { $jthread = $x.Groups['v'].Value }
-                                    if ($null -ne $cls) {
-                                        $jstack = ''
-                                        $x = $ReJsonStack.Match($line)
-                                        if ($x.Success) { $jstack = (ConvertFrom-JsonEscaped $x.Groups['v'].Value).Replace("`r", '') }
-                                        if ($cls -eq 'WARN') {
-                                            # 警告は message の全文 (改行を含む) を本文にする。前後の空白・空行はテキスト形式と同じく除く
-                                            $jhead = $jmsg.Replace("`r`n", "`n").Replace("`r", "`n").Trim()
-                                        }
-                                        else {
-                                            $jlines = $jmsg.Replace("`r", '').Split("`n")
-                                            $jhead = $jlines[0].Trim()
-                                            if ($jlines.Length -gt 1) {
-                                                $jrest = [string]::Join("`n", $jlines, 1, $jlines.Length - 1)
-                                                if ($jstack.Length -gt 0) { $jstack = $jrest + "`n" + $jstack } else { $jstack = $jrest }
-                                            }
-                                        }
-                                        Write-EventRecord $time $lv $cls $lineNo $jlogger $jhead $jstack $lineNo $jthread ''
-                                    }
-                                    if ($sqlHint) {
-                                        $sql = Get-SqlFromText $jmsg $jlogger
-                                        if ($null -ne $sql) { Write-SqlRecord $time $lineNo $sql }
-                                    }
-                                }
+                                Write-JsonEntry $line $lineNo $lineTime $baseDate $isAp $needEvents $needSql
                                 continue
                             }
                         }
@@ -17341,13 +18058,6 @@ try {
                             }
                         }
 
-                    }
-                    if ($null -ne $scan) {
-                        $lineNo = $scan.LineNo; $chars = $scan.Chars
-                        $lastTicks = $scan.LastTicks; $firstTicks = $scan.FirstTicks; $maxTicks = $scan.MaxTicks
-                        $readError = $scan.ReadError
-                        $script:CkHit += $scan.HitCount; $script:CkTrace += $scan.TraceCount
-                        if ($null -ne $gcFast) { Sync-GcLineState $gcFast }
                     }
                     if ($null -ne $accScan) {
                         $lastTicks = $accScan.LastTicks; $firstTicks = $accScan.FirstTicks; $maxTicks = $accScan.MaxTicks
@@ -17552,6 +18262,7 @@ $script:RawGroups = New-Object 'System.Collections.Generic.Dictionary[string,obj
 $script:RawDetails = New-Object 'System.Collections.Generic.List[object[]]'
 $script:RawErrTotal = 0
 $script:MgOpen = New-Object 'System.Collections.Generic.Dictionary[string,object]'
+$script:EventReplay = $null
 $script:MgRunStart = -1
 $script:MgLastEnd = -1
 # GC ログ: JVM ごとの集計 (Complete-GcJvm で確定する) と GC一覧の行
