@@ -661,6 +661,71 @@ try {
         throw "B8 failed: disjoint ArrayList sum wrong (elems=$totalAlElems, ret=$totalAlRet)"
     }
 
+    # --- DOM1: 長い双方向リスト (java.util.LinkedList) があっても、詳細グラフ (支配木) を最後まで作る ---
+    # 反復で支配木を求める方式は要素数と同じくらいの反復が必要で、100 回の上限に達して詳細グラフを破棄していた
+    function Build-FieldData([object[]]$Values) {
+        $ms = [IO.MemoryStream]::new(); $bw = [IO.BinaryWriter]::new($ms)
+        try {
+            foreach ($v in $Values) { if ($v -is [uint32]) { Write-BeUInt32 $bw $v } else { Write-BeUInt64 $bw ([uint64]$v) } }
+            return ,$ms.ToArray()
+        } finally { $bw.Dispose(); $ms.Dispose() }
+    }
+    $llStrings = @{
+        1 = 'java/lang/Object'; 2 = 'app/Queue'; 3 = 'chain'; 4 = 'java/util/LinkedList'; 5 = 'size'; 6 = 'first'; 7 = 'last'
+        8 = 'java/util/LinkedList$Node'; 9 = 'next'; 10 = 'prev'; 11 = 'java/util/ArrayList'; 12 = 'elementData'
+        13 = 'app/PluginLoader'; 14 = 'app/Plugin'
+    }
+    $llClasses = @(
+        @{ ClassId = 100; NameId = 1 }, @{ ClassId = 101; NameId = 2 }, @{ ClassId = 102; NameId = 4 }, @{ ClassId = 103; NameId = 8 },
+        @{ ClassId = 104; NameId = 11 }, @{ ClassId = 105; NameId = 13 }, @{ ClassId = 106; NameId = 14 }
+    )
+    $llCount = 600
+    $llParts = [Collections.Generic.List[object]]::new()
+    foreach ($rootId in 101, 105, 106, 910, 990) { $llParts.Add((Build-RootStickySub $rootId)) }
+    $llParts.Add((Build-ClassDumpSub -ClassId 100 -InstSize 0))
+    $llParts.Add((Build-ClassDumpSub -ClassId 101 -SuperId 100 -InstSize 0 -Statics @(@{ NameId = 3; Type = 2; Val = 900 })))
+    $llParts.Add((Build-ClassDumpSub -ClassId 102 -SuperId 100 -InstSize 20 -InstFields @(@{ NameId = 5; Type = 10 }, @{ NameId = 6; Type = 2 }, @{ NameId = 7; Type = 2 })))
+    $llParts.Add((Build-ClassDumpSub -ClassId 103 -SuperId 100 -InstSize 16 -InstFields @(@{ NameId = 9; Type = 2 }, @{ NameId = 10; Type = 2 })))
+    $llParts.Add((Build-ClassDumpSub -ClassId 104 -SuperId 100 -InstSize 12 -InstFields @(@{ NameId = 12; Type = 2 }, @{ NameId = 5; Type = 10 })))
+    $llParts.Add((Build-ClassDumpSub -ClassId 105 -SuperId 100 -InstSize 0))
+    $llParts.Add((Build-ClassDumpSub -ClassId 106 -SuperId 100 -LoaderId 500 -InstSize 0))
+    $llParts.Add((Build-InstanceSub 500 105))
+    $llParts.Add((Build-InstanceSub 900 102 (Build-FieldData @([uint32]$llCount, [uint64]1001, [uint64](1000 + $llCount)))))
+    for ($i = 1; $i -le $llCount; $i++) {
+        $nextId = if ($i -lt $llCount) { 1001 + $i } else { 0 }
+        $prevId = if ($i -gt 1) { 999 + $i } else { 0 }
+        $llParts.Add((Build-InstanceSub ([uint64](1000 + $i)) 103 (Build-FieldData @([uint64]$nextId, [uint64]$prevId))))
+    }
+    $llParts.Add((Build-InstanceSub 910 104 (Build-FieldData @([uint64]0, [uint32]700))))      # static ではない保持元の ArrayList
+    $llParts.Add((Build-InstanceSub 990 999))                                                  # クラスの情報 (CLASS_DUMP) がないインスタンス
+    $llPath = Join-Path $tmp 'linked_list.hprof'
+    [IO.File]::WriteAllBytes($llPath, (New-SyntheticHprof -Strings $llStrings -LoadClasses $llClasses -HeapSubRecords (Join-ByteArrays $llParts.ToArray())))
+    $llRes = [JMeterLogHeap.PerfLeakAnalyzer]::AnalyzeHprof($llPath, [string[]]@(), 100000)
+    if (-not $llRes.Valid -or -not $llRes.IsDetailedGraph -or $llRes.Warning) { throw ('DOM1 failed: detailed graph was discarded for a linked list: ' + $llRes.Warning) }
+    $llStatic = @($llRes.StaticRetainers | Where-Object { $_.DisplayName -like '*app.Queue.chain*' })
+    if ($llStatic.Count -ne 1 -or $llStatic[0].RetainedBytes -ne (24 + 24 * $llCount) -or $llStatic[0].CollectionSize -ne $llCount) {
+        throw ('DOM1 failed: wrong retained size of the linked list: ' + ($llStatic | ConvertTo-Json -Compress))
+    }
+    # クラスの情報がないインスタンスを、最初に登録したクラス (java.lang.Object など) の保持サイズへ加えない
+    if ($llRes.ByClass['(unknown)'].Instances -ne 1 -or $llRes.ByClass['(unknown)'].RetainedBytes -ne 16) { throw 'DOM1 failed: unknown class was counted as another class' }
+
+    # --- P1: 2 回目の読み込みのあとに詳細グラフを打ち切った場合は、読み直さずに、読み直した場合と同じ結果を出す ---
+    $llMemory = [JMeterLogHeap.PerfLeakAnalyzer]::AnalyzeHprof($llPath, [string[]]@(), 100000, $false, $null, $true, 0)
+    $llStream = [JMeterLogHeap.PerfLeakAnalyzer]::AnalyzeHprof($llPath, [string[]]@(), 3)
+    if (-not $llMemory.Valid -or $llMemory.IsDetailedGraph -or $llMemory.Warning -notlike '*計算量が上限に達したため、詳細グラフを破棄*') { throw ('P1 failed: ' + $llMemory.Warning) }
+    if ($llMemory.FullReads -ne 2 -or $llStream.FullReads -ne 2) { throw "P1 failed: dump was read $($llMemory.FullReads) times" }
+    $llTexts = foreach ($res in $llMemory, $llStream) {
+        $lines = @($res.LargeCollections | ForEach-Object { '{0}|{1}|{2}|{3}|{4}|{5}|[{6}]' -f $_.Key, $_.OwnerOrigin, $_.OwnerProgram, $_.ElementCount, $_.InstanceCount, $_.PathToRoot, $_.RetainedBytes })
+        $lines += @($res.ClassLoaders | ForEach-Object { '{0}|{1}|{2}|{3}|[{4}]' -f $_.LoaderId, $_.LoaderClass, $_.LoadedClasses, $_.SampleAppClasses, $_.RetainedBytes })
+        $lines += @($res.ByClass.Keys | Sort-Object | ForEach-Object { '{0}|{1}|{2}|{3}' -f $_, $res.ByClass[$_].Instances, $res.ByClass[$_].ShallowBytes, $res.ByClass[$_].RetainedBytes })
+        $lines -join "`n"
+    }
+    if ($llTexts[0] -cne $llTexts[1]) { throw ("P1 failed: result differs from the re-read result:`n" + $llTexts[0] + "`n---`n" + $llTexts[1]) }
+    foreach ($expected in '[Static] app.Queue.chain|java.util.LinkedList|', '(インスタンス保持・大規模ヒープ)|java.util.ArrayList|', '500|app.PluginLoader|1|app.Plugin|[]') {
+        if (-not $llTexts[0].Contains($expected)) { throw ('P1 failed: missing ' + $expected + ' in ' + $llTexts[0]) }
+    }
+    'HeapLeakAnalyzer linked list / budget fallback tests OK'
+
     # --- B4: Per-kind GC consistency gating (Histogram matches GC, HPROF mismatches GC via real Add-LogHeapGcConsistencyRows) ---
     $b4Scope = [pscustomobject]@{ Service='intra-api'; Container='back'; TaskId='b4task' }
     $b4Key = Get-LogHeapGcKey 'intra-api' 'back' 'b4task'
