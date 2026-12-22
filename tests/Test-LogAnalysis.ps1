@@ -4025,6 +4025,248 @@ broken-3
     $r9ChartText = $rGc['GCグラフ'].InnerText
     Assert-Equal $true ($r9ChartText.Contains('生存データ量 (10 分ごとの GC 後最小値の最大) が最大ヒープの 80.0% で基準 (70% / 85%) を超えています') -and $r9ChartText.Contains('Old 領域は最大 275.0 MB (最大ヒープの 55.0%)')) 'R9: GCグラフ領域評価で生存データ量 80% と Old 最大 55% を区別して表記'
 
+    # 原因分類: 規則は上から順に調べて最初に一致したものを使うため、代表的なメッセージと分類の組で、順序や条件の崩れを検出する
+    # (DB に接続できない障害と接続プールの枯渇、HTTP クライアントの接続プールの枯渇、ファイル名などに含まれるメッセージ ID に似た文字列、総称の例外など)
+    $causeTable = @'
+java.lang.ClassNotFoundException: jp.example.Missing => ライブラリ・モジュール不整合
+java.lang.NoClassDefFoundError: jp/example/Foo => ライブラリ・モジュール不整合
+javax.persistence.EntityNotFoundException: Unable to find jp.example.Order with id 12 => データ・リソース不存在
+org.hibernate.ObjectNotFoundException: No row with the given identifier exists: [Order#1] => データ・リソース不存在
+org.springframework.orm.ObjectRetrievalFailureException: Object of class [Order] with identifier [1]: not found => データ・リソース不存在
+javax.persistence.NoResultException: No entity found for query => データ・リソース不存在
+org.springframework.dao.EmptyResultDataAccessException: Incorrect result size: expected 1, actual 0 => データ・リソース不存在
+org.springframework.dao.IncorrectResultSizeDataAccessException: Incorrect result size: expected 1, actual 2 => アプリケーション不具合(想定外データ)
+javax.persistence.NonUniqueResultException: query did not return a unique result: 2 => アプリケーション不具合(想定外データ)
+javax.ws.rs.NotFoundException: HTTP 404 Not Found => 連携先API クライアントエラー(4xx)
+javax.ws.rs.NotFoundException: RESTEASY003210: Could not find resource for full path: http://x/y => 不正なリクエスト(URL・メソッド)
+org.springframework.web.client.HttpClientErrorException$NotFound: 404 Not Found: [no body] => 連携先API クライアントエラー(4xx)
+java.sql.SQLFeatureNotSupportedException: getObject is not supported => DB・SQLエラー(その他)
+javax.transaction.NotSupportedException: BaseTransaction.checkTransactionState - ARJUNA016051 => トランザクション異常
+javax.transaction.NotSupportedException: nested transaction not supported => トランザクション異常
+javax.ws.rs.NotSupportedException: HTTP 415 Unsupported Media Type => 不正なリクエスト(URL・メソッド)
+javax.ws.rs.NotAllowedException: RESTEASY003650: No resource method found for POST => 不正なリクエスト(URL・メソッド)
+org.springframework.web.HttpRequestMethodNotSupportedException: Request method 'POST' not supported => 不正なリクエスト(URL・メソッド)
+session timed out => セッション切れ・CSRF
+jp.example.SessionTimeoutException: セッションがタイムアウトしました => セッション切れ・CSRF
+セッションタイムアウトのためログイン画面へ遷移します => セッション切れ・CSRF
+java.lang.IllegalStateException: UT000010: Session is invalid abc => セッション切れ・CSRF
+java.net.SocketTimeoutException: Read timed out => タイムアウト
+java.util.concurrent.TimeoutException => タイムアウト
+トランザクションがタイムアウトしました => トランザクションタイムアウト
+java.sql.SQLTransientConnectionException: HikariPool-1 - Connection is not available, request timed out after 30000ms. => DB接続プール枯渇
+javax.resource.ResourceException: IJ000453: Unable to get managed connection for java:/DS|Caused by: javax.resource.ResourceException: IJ000655: No managed connections available within configured blocking timeout (30000 [ms]) => DB接続プール枯渇
+javax.resource.ResourceException: IJ000453: Unable to get managed connection for java:/DS|Caused by: javax.resource.ResourceException: IJ031084: Unable to create connection|Caused by: org.postgresql.util.PSQLException: Connection to db.example:5432 refused. Check that the hostname and port are correct|Caused by: java.net.ConnectException: Connection refused => DB接続障害
+org.springframework.jdbc.CannotGetJdbcConnectionException: Failed to obtain JDBC Connection|Caused by: com.mysql.cj.jdbc.exceptions.CommunicationsException: Communications link failure => DB接続障害
+org.hibernate.exception.JDBCConnectionException: Unable to acquire JDBC Connection|Caused by: org.postgresql.util.PSQLException: The connection attempt failed.|Caused by: java.net.SocketTimeoutException: connect timed out => DB接続障害
+java.sql.SQLTransientConnectionException: HikariPool-1 - Connection is not available, request timed out after 30000ms.|Caused by: java.sql.SQLNonTransientConnectionException: Could not connect to address=(host=x) => DB接続障害
+org.postgresql.util.PSQLException: Connection to db.example:5432 refused. Check that the hostname and port are correct and that the postmaster is accepting TCP/IP connections. => DB接続障害
+org.postgresql.util.PSQLException: FATAL: Timed-out waiting to acquire database connection => DB接続障害
+org.postgresql.util.PSQLException: FATAL: sorry, too many clients already => DB接続障害
+org.hibernate.exception.GenericJDBCException: Unable to acquire JDBC Connection => DB接続プール枯渇
+データベース接続に失敗しました => DB接続障害
+DB接続エラー: 接続できません => DB接続障害
+org.postgresql.util.PSQLException: ERROR: canceling statement due to lock timeout => DBロック待ちタイムアウト
+org.postgresql.util.PSQLException: ERROR: canceling statement due to statement timeout => SQL実行タイムアウト
+org.postgresql.util.PSQLException: ERROR: canceling statement due to user request => SQL実行タイムアウト
+org.postgresql.util.PSQLException: ERROR: deadlock detected => DBデッドロック
+com.mysql.cj.jdbc.exceptions.MySQLTransactionRollbackException: Lock wait timeout exceeded; try restarting transaction => DBロック待ちタイムアウト
+com.mysql.cj.jdbc.exceptions.MySQLTransactionRollbackException: Deadlock found when trying to get lock; try restarting transaction => DBデッドロック
+ORA-17006: Invalid column name => DB・SQLエラー(その他)
+ORA-17002: I/O error: Connection reset => DB接続障害
+java.sql.SQLRecoverableException: Closed Connection => DB接続障害
+org.springframework.dao.DataIntegrityViolationException: could not execute statement; Duplicate entry '1' for key => 一意制約違反
+org.postgresql.util.PSQLException: ERROR: relation "orders" does not exist => SQL文法・DBオブジェクト不備
+Salesforce への接続がタイムアウトしました: java.net.SocketTimeoutException: Read timed out => タイムアウト
+jp.example.salesforce.SfClientException: 連携失敗|Caused by: java.net.ConnectException: Connection refused => 連携先への接続失敗
+jp.example.salesforce.SfClientException: x|Caused by: java.lang.NullPointerException => NullPointerException
+Salesforce API エラー: [{"message":"No such column","errorCode":"INVALID_FIELD"}] => Salesforce連携エラー
+Salesforce 連携でエラーが発生しました => Salesforce連携エラー
+[{"message":"Session expired or invalid","errorCode":"INVALID_SESSION_ID"}] => Salesforce認証エラー
+SOQL の実行に失敗しました => Salesforce連携エラー
+org.springframework.web.client.HttpClientErrorException$Unauthorized: 401 Unauthorized: [no body] => 認証エラー
+org.springframework.web.client.HttpClientErrorException$TooManyRequests: 429 Too Many Requests => APIスロットリング(流量制限)
+org.springframework.web.client.HttpServerErrorException$InternalServerError: 500 Internal Server Error => 連携先API サーバーエラー(5xx)
+org.springframework.web.client.HttpServerErrorException$ServiceUnavailable: 503 Service Unavailable => 連携先への接続失敗
+org.springframework.web.client.HttpServerErrorException$GatewayTimeout: 504 Gateway Timeout => タイムアウト
+org.springframework.web.client.ResourceAccessException: I/O error on GET request for "http://x": Connection refused => 連携先への接続失敗
+java.net.UnknownHostException: api.example.internal => 名前解決失敗
+javax.net.ssl.SSLHandshakeException: PKIX path building failed => SSL/TLSエラー
+java.io.IOException: Broken pipe => クライアント切断
+java.net.SocketException: Connection reset => 連携先への接続失敗
+software.amazon.awssdk.services.s3.model.S3Exception: Access Denied (Service: S3, Status Code: 403, Request ID: X) => AWS認証・権限エラー
+com.amazonaws.services.s3.model.AmazonS3Exception: Access Denied (Service: Amazon S3; Status Code: 403; Error Code: AccessDenied; Request ID: X) => AWS認証・権限エラー
+software.amazon.awssdk.services.sqs.model.SqsException: User: arn:aws:sts::1:assumed-role/x is not authorized to perform: sqs:SendMessage => AWS認証・権限エラー
+software.amazon.awssdk.core.exception.SdkClientException: Unable to execute HTTP request: Connect to s3 timed out => AWSサービス呼び出しエラー
+org.springframework.security.access.AccessDeniedException: Access is denied => 認可(権限)エラー
+java.nio.file.AccessDeniedException: /tmp/x => ファイルI/Oエラー
+java.io.FileNotFoundException: /tmp/a.csv (No such file or directory) => ファイルI/Oエラー
+java.nio.file.NoSuchFileException: /tmp/x.csv => ファイルI/Oエラー
+java.util.MissingResourceException: Can't find bundle for base name messages, locale ja => 設定不備
+Could not resolve placeholder 'x.y' in value "${x.y}" => 設定不備
+org.springframework.beans.factory.BeanCreationException: Error creating bean with name 'a' => 起動・デプロイ失敗
+org.hibernate.LazyInitializationException: could not initialize proxy - no Session => Hibernateセッション・遅延ロード
+HHH000104: firstResult/maxResults specified with collection fetch; applying in memory! => Hibernate性能警告
+WFLYEJB0034: EJB Invocation failed on component X for method|java.lang.NullPointerException => NullPointerException
+WFLYEJB0034: EJB Invocation failed on component X for method|jp.example.BizCheckException: 在庫がありません => EJB呼び出しエラー
+UT005023: Exception handling request to /api/x => リクエスト処理中の未捕捉例外
+ARJUNA012117: TransactionReaper::check timeout for TX 0:ffff => トランザクションタイムアウト
+org.springframework.transaction.UnexpectedRollbackException: Transaction silently rolled back => トランザクション異常
+javax.ejb.EJBTransactionRolledbackException: Transaction rolled back => トランザクション異常
+java.lang.OutOfMemoryError: Java heap space => メモリ不足
+java.lang.StackOverflowError => スタックオーバーフロー
+jp.example.BusinessException: 在庫が不足しています => 業務エラー
+対象データが存在しません id=1 => データ・リソース不存在
+slow query detected: took 5300 ms => 処理遅延
+java.lang.IllegalArgumentException: bad => 不正な引数・状態
+java.util.NoSuchElementException: No value present => アプリケーション不具合(想定外データ)
+org.springframework.web.bind.MethodArgumentNotValidException: Validation failed for argument [0] => 入力値検証エラー
+com.fasterxml.jackson.core.JsonParseException: Unexpected character ('<') => リクエスト・電文形式不正
+org.springframework.web.multipart.MaxUploadSizeExceededException: Maximum upload size exceeded => リクエストサイズ超過
+java.util.concurrent.RejectedExecutionException: Task x rejected from y => スレッド・同時実行数枯渇
+org.apache.http.conn.ConnectionPoolTimeoutException: Timeout waiting for connection from pool => HTTP接続プール枯渇
+org.apache.http.NoHttpResponseException: api.example:443 failed to respond => 連携先への接続失敗
+予期しないエラーが発生しました => リクエスト処理中の未捕捉例外
+javax.transaction.RollbackException: ARJUNA016053: Could not commit transaction. => トランザクション異常
+javax.transaction.RollbackException: ARJUNA016102: The transaction is not active! Uid is 0:ffff => トランザクション異常
+WFLYCTL0348: Timeout after [300] seconds waiting for service container stability. Operation will roll back. => 起動・デプロイ失敗
+input000001.csv の取込でエラー => 未分類の例外・エラー
+output000010.csv を出力しました error=0 => 未分類の例外・エラー
+jp.example.OrderNotFoundException => データ・リソース不存在
+jp.example.OrderNotFoundException: 注文が見つかりません id=1 => データ・リソース不存在
+java.sql.SQLIntegrityConstraintViolationException: Column 'x' cannot be null => DB制約違反
+java.sql.SQLIntegrityConstraintViolationException: Duplicate entry '1' for key 'PRIMARY' => 一意制約違反
+org.apache.ibatis.exceptions.TooManyResultsException: Expected one result (or null) to be returned by selectOne(), but found: 2 => アプリケーション不具合(想定外データ)
+RESTEASY004655: Unable to invoke request: org.apache.http.conn.ConnectionPoolTimeoutException: Timeout waiting for connection from pool => HTTP接続プール枯渇
+software.amazon.awssdk.core.exception.SdkClientException: Unable to execute HTTP request: Acquire operation took longer than the configured maximum time. => HTTP接続プール枯渇
+org.apache.tomcat.jdbc.pool.PoolExhaustedException: [main] Timeout: Pool empty. Unable to fetch a connection in 30 seconds => DB接続プール枯渇
+UT005013: An IOException occurred: java.io.IOException: UT000128: Remote peer closed connection before all data could be read => クライアント切断
+UT005071: Undertow request failed HttpServerExchange{ GET /x}: java.util.concurrent.RejectedExecutionException: XNIO007007: Thread is terminating => スレッド・同時実行数枯渇
+UT000020: Connection terminated as request was larger than 10485760 => リクエストサイズ超過
+WFLYCTL0013: Operation ("deploy") failed => 起動・デプロイ失敗
+MSC000001: Failed to start service jboss.deployment.unit.x => 起動・デプロイ失敗
+HHH000342: Could not obtain connection to query metadata : Connection refused => 連携先への接続失敗
+HHH000100: Fail-safe cleanup (collections) => 非推奨機能・設定
+org.springframework.web.client.HttpClientErrorException$BadRequest: 400 Bad Request: [{"message":"x"}] => 連携先API クライアントエラー(4xx)
+連携先 API 呼び出しエラー status=500 => 連携先API サーバーエラー(5xx)
+CSRF トークンが一致しません => セッション切れ・CSRF
+org.postgresql.util.PSQLException: FATAL: password authentication failed for user "app" => DB接続障害
+org.postgresql.util.PSQLException: 接続試行は失敗しました。 => DB接続障害
+db-master.example:5432 への接続が拒絶されました。ホスト名とポート番号が正しいことと、postmaster がTCP/IP接続を受け付けていることを確認してください。 => DB接続障害
+Please reduce your request rate. (Service: Amazon S3; Status Code: 503; Error Code: SlowDown) => APIスロットリング(流量制限)
+処理が slowdown しています 遅延 3 秒 => 処理遅延
+java.lang.UnsupportedOperationException: x => アプリケーション不具合(想定外データ)
+java.lang.NullPointerException: Cannot invoke "x" because "y" is null => NullPointerException
+jp.example.FileNotFoundException: x => ファイルI/Oエラー
+WFLYWELD0001 something => JBoss EAP ミドルウェア(その他)
+UT010094: x => JBoss EAP ミドルウェア(その他)
+例外が発生しました => 未分類の例外・エラー
+処理中にエラーが発生しました => 未分類の例外・エラー
+java.sql.SQLException: Closed Connection => DB接続障害
+Remote peer closed connection => クライアント切断
+開始しました => 未分類
+'@
+    $causeCases = @(foreach ($line in ($causeTable -split "`r?`n")) { $sep = $line.LastIndexOf(' => ', [StringComparison]::Ordinal); , @($line.Substring(0, $sep), $line.Substring($sep + 4)) })
+    $causeLog = [Text.StringBuilder]::new()
+    for ($i = 0; $i -lt $causeCases.Count; $i++) {
+        [void]$causeLog.AppendLine(('2026-12-03 10:{0:00}:{1:00},000 ERROR [app.Case{2:000}] (t) {3}' -f [int][Math]::Floor($i / 60), ($i % 60), $i, $causeCases[$i][0]))
+    }
+    # 全角数字の日付で始まる行 (.NET の \d は全角の数字にも一致する) があっても、時刻のない行として読み、解析を続ける
+    $wideLog = "2026-12-03 10:00:00,000 ERROR [app.Wide] (t) before`n２０２６-１２-０３ １０:００:０１,000 ERROR [app.Wide] (t) wide`n10:00:0２ wide`n2026-12-03 10:00:03,000 ERROR [app.Wide] (t) after`n"
+    $wideAccess = "10.0.0.1 - - [０３/Dec/2026:10:00:00 +0900] `"GET /a HTTP/1.1`" 200 10 5`n10.0.0.1 - - [03/Dec/2026:10:00:01 +0900] `"GET /a HTTP/1.1`" 200 10 5`n"
+
+    # GC: Mixed GC 後の増加の下限 (JVM ごとの値)・Full GC の原因の並び・GC 方式に合わせた対応・新しい JDK の行の形式
+    $gcBase = [datetime]'2026-12-03 10:00:00'
+    function Format-GcLine([datetime]$Time, [string]$Tag, [string]$Text) {
+        return ('[{0:yyyy-MM-ddTHH:mm:ss.fff}+0900][{1:0.000}s][info][{2}] {3}' -f $Time, ($Time - $gcBase).TotalSeconds, $Tag, $Text)
+    }
+    function New-MixedGcLog([int]$HeapMb, [int]$Base, [int]$Rise) {
+        # 20 分ごとに、並行サイクル → Mixed GC の連続 → Young GC。Mixed GC の終わりのヒープを期間中に Rise MB 増やす
+        $lines = [Collections.Generic.List[string]]::new()
+        $lines.Add((Format-GcLine $gcBase 'gc' 'Using G1'))
+        $lines.Add((Format-GcLine $gcBase 'gc,init' ('Heap Max Capacity: {0}M' -f $HeapMb)))
+        $id = 0
+        for ($k = 0; $k -lt 9; $k++) {
+            $after = [int][Math]::Round($Base + $Rise * $k / 8)
+            foreach ($kind in 'Concurrent Start', 'Prepare Mixed', 'Mixed', 'Normal') {
+                $v = if ($kind -eq 'Mixed') { $after } else { $Base + 20 }
+                $lines.Add((Format-GcLine $gcBase.AddSeconds(300 + 1200 * $k + 20 * ($id % 4)) 'gc' ('GC({0}) Pause Young ({1}) (G1 Evacuation Pause) {2}M->{3}M({4}M) 20.000ms' -f $id, $kind, ($Base + 60), $v, $HeapMb)))
+                $id++
+            }
+        }
+        return ($lines -join "`n") + "`n"
+    }
+    $gcParallel = [Collections.Generic.List[string]]::new()
+    $gcParallel.Add((Format-GcLine $gcBase 'gc' 'Using Parallel'))
+    $gcParallel.Add((Format-GcLine $gcBase 'gc,init' 'Heap Max Capacity: 1G'))
+    $id = 0
+    foreach ($cause in 'Metadata GC Threshold', 'System.gc()', 'System.gc()', 'Ergonomics', 'Ergonomics', 'Ergonomics') {
+        $gcParallel.Add((Format-GcLine $gcBase.AddMinutes(1 + 5 * $id) 'gc' ('GC({0}) Pause Full ({1}) 700M->400M(1024M) 1200.000ms' -f $id, $cause)))
+        $id++
+    }
+    $gcNew = [Collections.Generic.List[string]]::new()
+    $gcNew.Add((Format-GcLine $gcBase 'gc' 'Using G1'))
+    $id = 0
+    foreach ($text in 'Reaching safepoint: 2000 ns, At safepoint: 300 ns, Total: 5000000 ns',                                                          # JDK 17
+        'Reaching safepoint: 2000 ns, Cleanup: 10 ns, At safepoint: 300 ns, Total: 6000000 ns',                                                        # JDK 21
+        'Reaching safepoint: 2000 ns, Cleanup: 10 ns, At safepoint: 300 ns, Leaving safepoint: 100 ns, Total: 7000000 ns',                              # JDK 21.0.8 以降
+        'Reaching safepoint: 2000 ns, At safepoint: 300 ns, Leaving safepoint: 100 ns, Total: 8000000 ns, Threads: 10 runnable, 100 total') {
+        $gcNew.Add((Format-GcLine $gcBase.AddMinutes(1 + $id) 'safepoint' ('Safepoint "G1CollectForAllocation", Time since last: 1000 ns, ' + $text)))
+        $id++
+    }
+    foreach ($phase in 'Pre Evacuate Collection Set: 1.0ms', 'Merge Heap Roots: 2.0ms', 'Evacuate Collection Set: 30.0ms', 'Merge Optional Heap Roots: 3.0ms',
+        'Evacuate Optional Collection Set: 20.0ms', 'Post Evacuate Collection Set: 4.0ms', 'Other: 5.0ms') {
+        $gcNew.Add((Format-GcLine $gcBase.AddMinutes(10) 'gc,phases' ('GC(0)   ' + $phase)))
+    }
+    $id = 0
+    foreach ($suffix in '', ' (Evacuation Failure: Pinned)', ' (Evacuation Failure: Allocation)', ' (Evacuation Failure: Allocation / Pinned)', ' (Evacuation Failure)') {
+        $gcNew.Add((Format-GcLine $gcBase.AddMinutes(10 + $id) 'gc' ('GC({0}) Pause Young (Mixed) (G1 Evacuation Pause){1} 90M->50M(200M) 65.000ms' -f $id, $suffix)))
+        $id++
+    }
+    $gcNew.Add((Format-GcLine $gcBase.AddMinutes(20) 'gc' 'GC(9) Pause Full (G1 Compaction Pause) 190M->150M(200M) 900.000ms'))
+    $gcCms = 'CommandLine flags: -XX:MaxHeapSize=1073741824 -XX:+UseConcMarkSweepGC' + "`n" +
+        '2026-12-03T10:01:00.000+0900: 60.000: [Full GC (Allocation Failure) 2026-12-03T10:01:00.000+0900: 60.000: [CMS: 600000K->500000K(700000K), 1.2000000 secs] 900000K->500000K(1000000K), [Metaspace: 50000K->50000K(1099776K)], 1.2000000 secs] [Times: user=1.20 sys=0.00, real=1.20 secs]' + "`n"
+    $fixZip = Join-Path $caseDir 'review-fixes.zip'
+    New-LogZip $fixZip ([ordered]@{
+        'front/logs/api/application.log'       = $causeLog.ToString()
+        'back/logs/api/wide.log'               = $wideLog
+        'back/logs/api/mid/wide/access_log.log' = $wideAccess
+        'front/logs/api/mid/mix08/gc.log'      = (New-MixedGcLog 2048 500 8)
+        'front/logs/api/mid/mix16/gc.log'      = (New-MixedGcLog 2048 500 16)
+        'front/logs/api/mid/mixsmall/gc.log'   = (New-MixedGcLog 200 100 6)
+        'front/logs/api/mid/parallel/gc.log'   = ($gcParallel -join "`n") + "`n"
+        'front/logs/api/mid/newjdk/gc.log'     = ($gcNew -join "`n") + "`n"
+        'front/logs/api/mid/cms/gc.log'        = $gcCms
+    })
+    $fixArgs = @{ Section = @('core', 'gc', 'mwaccess') }
+    Invoke-BothModes $fixZip '原因分類・全角数字・GC の修正' $fixArgs
+    $fixOut = Join-Path $caseDir 'review-fixes.xlsx'
+    [void](& $analyzer -ZipPath $fixZip -OutputPath $fixOut @fixArgs)
+    $fix = Read-Report $fixOut
+    $fixRows = @((Get-TableRows $fix['AP_エラー一覧']) | Where-Object { $_['ロガー'] -like 'app.Case*' } | Sort-Object { $_['ロガー'] })
+    Assert-Equal $causeCases.Count $fixRows.Count '原因分類: 全メッセージを一覧に出力'
+    $causeBad = @(for ($i = 0; $i -lt $causeCases.Count; $i++) {
+            if ($fixRows[$i]['原因分類'] -cne $causeCases[$i][1]) { '[{0}] 期待値 {1} / 実際 {2}' -f $causeCases[$i][0], $causeCases[$i][1], $fixRows[$i]['原因分類'] }
+        })
+    Assert-Equal '' ($causeBad -join "`n") '原因分類: 代表的なメッセージの分類'
+    $wideRows = @((Get-TableRows $fix['AP_エラー一覧']) | Where-Object { $_['ロガー'] -eq 'app.Wide' })
+    Assert-Equal 2 $wideRows.Count '全角数字の日付の行は時刻のある行として扱わない'
+    $fixIns = @{}
+    foreach ($rec in (Get-TableRows $fix['GC考察'])) { $fixIns[$rec['ECS タスクID'] + '|' + $rec['観点']] = $rec }
+    $mixView = 'Mixed GC 後のヒープの推移 (リークの指標)'
+    Assert-Equal '良好,注意,注意' (@('mix08', 'mix16', 'mixsmall' | ForEach-Object { $fixIns["$_|$mixView"]['判定'] }) -join ',') 'I1: Mixed GC 後の増加は JVM ごとの下限以上の場合だけ注意'
+    Assert-Equal $true ($fixIns["mix08|$mixView"]['判定のしきい値'].Contains('増加量 10.24 MB 以上') -and $fixIns["mix08|$mixView"]['考察'].Contains('10.24 MB 未満')) 'I1: 2,048 MB のヒープでは下限 10.24 MB を表示'
+    Assert-Equal $true $fixIns["mixsmall|$mixView"]['判定のしきい値'].Contains('増加量 5 MB 以上') 'I1: 小さいヒープの下限は 5 MB のまま'
+    $fullView = 'Full GC と Full GC 後のヒープ'
+    Assert-Equal $true $fixIns["parallel|$fullView"]['根拠 (GC ログの数値)'].Contains('原因: Ergonomics 3 回、System.gc() 2 回、Metadata GC Threshold 1 回') 'Full GC の原因は回数の多い順'
+    Assert-Equal 'False,False' (@('G1ReservePercent', 'CMSInitiating' | ForEach-Object { $fixIns["parallel|$fullView"]['確認・対応'].Contains($_) }) -join ',') 'Parallel GC に G1・CMS のオプションを案内しない'
+    Assert-Equal 'False,True' (@('G1ReservePercent', 'CMSInitiatingOccupancyFraction' | ForEach-Object { $fixIns["cms|$fullView"]['確認・対応'].Contains($_) }) -join ',') 'CMS には CMS のオプションを案内'
+    Assert-Equal $true $fixIns["newjdk|$fullView"]['確認・対応'].Contains('-XX:G1ReservePercent') 'G1 には G1 のオプションを案内'
+    Assert-Equal $true $fixIns['newjdk|安全点 (safepoint) の停止と到達時間 (TTSP)']['根拠 (GC ログの数値)'].StartsWith('安全点 4 回・') '安全点: JDK 17 / 21 / 21.0.8 以降 / 最新の形式をすべて読み取る'
+    $phaseText = $fixIns['newjdk|G1 のフェーズの内訳 (Young / Mixed GC)']['根拠 (GC ログの数値)']
+    Assert-Equal $true ($phaseText.Contains('前処理 6.00 ms') -and $phaseText.Contains('(Evacuate Collection Set) 50.00 ms')) "Mixed GC の Optional のフェーズを合計に含める ($phaseText)"
+    $evacView = '退避失敗 (to-space exhausted / Evacuation Failure)'
+    Assert-Equal $true $fixIns["newjdk|$evacView"]['根拠 (GC ログの数値)'].StartsWith('退避失敗 3 回・') '固定リージョン (Pinned) だけの Evacuation Failure は空き不足の退避失敗に数えない'
+
     # 配置スクリプトの構文・PowerShell 5.1 互換性・文字コード (UTF-8 BOM / bat の ASCII+CRLF) を検証する
     $ps7AstTypes = @('TernaryExpressionAst', 'PipelineChainAst')
     foreach ($rel in 'Invoke-LogAnalysis.ps1', 'Invoke-LogAnalysisGui.ps1', 'LogArchive.ps1', 'HeapLeakAnalysis.ps1', 'LogHeapArchive.ps1', 'tests/Test-LogAnalysis.ps1') {

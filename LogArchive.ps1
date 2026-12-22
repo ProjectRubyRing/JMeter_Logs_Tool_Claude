@@ -327,7 +327,7 @@ $ListDefaultCost = @{
     'access|Raw'    = @{ Parse = 0.31; Out = 0.05 }
 }
 # 行頭の日時 (Invoke-LogAnalysis.ps1 の $ReTs と同じ形式: 先頭のレベル表記・日付なしの時刻のみも含む)
-$ReListLineTime = [regex]::new('^[\s\[]{0,3}(?:[A-Za-z]{3,8}\s*\]?:?\s+\[?)?(?:\d{4}[-/]\d{1,2}[-/]\d{1,2}[T\s]\d{1,2}:\d{2}:\d{2}|\d{1,2}[-\s][A-Za-z]{3}[-\s]\d{4}\s\d{1,2}:\d{2}:\d{2}|\d{2}:\d{2}:\d{2}(?=[\s\].,]))', $archiveRegexOptions)
+$ReListLineTime = [regex]::new('^[\s\[]{0,3}(?:[A-Za-z]{3,8}\s*\]?:?\s+\[?)?(?:[0-9]{4}[-/][0-9]{1,2}[-/][0-9]{1,2}[T\s][0-9]{1,2}:[0-9]{2}:[0-9]{2}|[0-9]{1,2}[-\s][A-Za-z]{3}[-\s][0-9]{4}\s[0-9]{1,2}:[0-9]{2}:[0-9]{2}|[0-9]{2}:[0-9]{2}:[0-9]{2}(?=[\s\].,]))', $archiveRegexOptions)
 # XML の開始タグ (直前が英数字・. の < は List<String> などの型引数として数えない)
 $ReListXmlTag = [regex]::new('(?<![\w.$])<(?:[A-Za-z_][\w.:-]*[\s/>]|\?xml\s)', $archiveRegexOptions)
 

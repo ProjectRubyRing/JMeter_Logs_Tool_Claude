@@ -222,7 +222,7 @@ LogReport_<ECSサービス名>_<コンテナ名>_<実行日時 yyyyMMdd_HHmmss>.
   Ctrl+C や PC の再起動などで途中終了した場合は、**同じコマンドをもう一度実行**すると、解析済みのファイルを読み飛ばして続きから再開します
   (解析の途中だったファイルは、そのファイルの先頭からやり直します)。
 - 検索語と語の区切りを区別するため、検索条件の保存形式を変更しました。旧版で `-SearchText` を指定して中断した作業は ZIP から再解析します。
-- `access_log` の先頭にある時刻不明行を分別の未解析件数から切り離すため、保存形式を `LGCK21` に更新しました。`LGCK20` 以前の途中結果がある場合は、自動で ZIP から再解析します。
+- エラーの原因分類と GC ログの読み取り (安全点・Optional のフェーズ・固定リージョン) を見直したため、保存形式を `LGCK22` に更新しました。`LGCK21` 以前の途中結果がある場合は、自動で ZIP から再解析します。
 - 再開できるのは、zip ファイル (パス・サイズ・更新日時・中央ディレクトリ構造と各エントリの CRC-32/オフセットの SHA-256 指紋)・`-Container`・`-Service`・`-Section`・`-SearchText` (および検索オプション)・`-LogEncoding`・`-GcLog`・`-TraceXmlMode`・`-AccessXmlMode` (大文字・小文字は正準化して比較) が前回と同じ場合です。
   異なる場合は途中結果を破棄して最初から解析します。`-OutputPath`・`-BucketHours`・`-BucketMinutes`・`-PeriodDays`・`-GcBucketMinutes`・`-TaskBucketMinutes`・各 `-Max…Rows` は変更しても再開できます。
   スクリプトの更新で解析結果の保存形式が変わった場合 (更新前の途中結果が残っている場合) も、途中結果を破棄して最初から解析します。
@@ -437,7 +437,7 @@ tracelog の `<ErrorFlag>` と accesslog の `<CA_ERRORFLG>` は、前後の空�
 - **警告の全文**を AP・MW の警告分析 (同種ごとの代表メッセージ) と警告一覧 (発生ごとのメッセージ) に出力します。32,767 文字を超えるときは、同じ行の右端の「警告の内容 (続き 2)」「警告の内容 (続き 3)」…に順に格納します。
   テキストではスタックトレース開始前までの継続行、JSON では改行を含む `message` も本文に含めます (本文の前後の空白・空行は除きます)。詳細欄のスタックトレース抜粋、エラー本文の上限、`-MaxDetailRows` による一覧の件数制限は従来どおりです。
   警告分析の「同種のメッセージ」は本文の 1 行目 (数値・ID などの可変部分を除く) で判定するため、2 行目以降の内容が発生ごとに異なる警告も 1 種類にまとめ、代表メッセージには最初に発生した警告の全文を表示します。
-- **考えられる原因**: メッセージ・例外クラス・`Caused by` を定義済みパターン (DB 接続プール枯渇、タイムアウト、デッドロック、OutOfMemoryError、
+- **考えられる原因**: メッセージ・例外クラス・`Caused by` を定義済みパターン (DB 接続障害、DB 接続プール枯渇、HTTP 接続プール枯渇、タイムアウト、デッドロック、OutOfMemoryError、
   JBoss EAP のメッセージ ID、Salesforce API エラーなど) と照合して推定します。確定には前後のログとあわせた確認が必要です。
   パターンはスクリプト内の `$CauseRuleDefs` に追記できます (上から順に評価し、最初に一致したものを採用)。
 - **SQL**: Hibernate (`org.hibernate.SQL`、`Hibernate:`)、MyBatis (`==>  Preparing:`)、`jboss.jdbc.spy`、および一般的な
@@ -626,7 +626,7 @@ JBoss EAP は、アプリケーションが標準エラー出力に書いた内�
 | 項目 | 重要度 |
 |---|---|
 | Full GC | G1 / CMS で 1 回でも発生: 重大 (System.gc()・診断操作だけの場合は注意)。Parallel / Serial: 1 秒以上の停止、または 10 分に 1 回以上の頻度 (ログの期間 ÷ 回数 が 10 分以下。1 回だけの場合はログの期間が 10 分以下) で警告、それ以外は注意 |
-| 退避失敗・昇格失敗・concurrent mode failure・並行マーキングの中止 | 重大 (CMS の concurrent mode failure と、ParNew の昇格失敗に続いて Old 領域全体を回収したイベントは Full GC として数えます) |
+| 退避失敗・昇格失敗・concurrent mode failure・並行マーキングの中止 | 重大 (JDK 22 以降の `Evacuation Failure: Pinned` は、JNI で固定されたリージョンを移動しなかっただけのため数えません。CMS の concurrent mode failure と、ParNew の昇格失敗に続いて Old 領域全体を回収したイベントは Full GC として数えます) |
 | 停止時間 (Full GC 以外の最大) | 200 ms 以上: 注意 / 500 ms 以上: 警告 / 1,000 ms 以上: 重大 (所見に添える 95・99 パーセンタイルも Full GC 以外の停止で求めます) |
 | GC スループット | 全体で 95% 未満: 警告 / 90% 未満: 重大。10 分間の値が 90% 未満: 注意 / 80% 未満: 警告 |
 | 生存データ量 (最大ヒープに対する割合) | 70% 以上: 警告 / 85% 以上: 重大 |
@@ -653,7 +653,7 @@ GC考察シートは、観点ごとに根拠の数値と判定のしきい値を
 | `RemarkNoteMs` | 100 | Remark・Cleanup の最大 (ms) 以上: 注意 |
 | `PhasePreNotePct` / `PhasePostNotePct` | 20 / 30 | 前処理 / 後処理 + その他 が停止時間に占める割合 (%) 以上: 注意 |
 | `FullLiveWarnPct` / `FullLiveCritPct` | 70 / 85 | Full GC 後のヒープ (生存データの実測値) が最大ヒープに占める割合 (%): 警告 / 重大 |
-| `MixedLiveR2` / `MixedLiveHeapPct` / `MixedLiveMinPoints` | 0.6 / 5 / 4 | Mixed GC の連続が終わった時点のヒープの回帰直線: 決定係数・増加量 (最大ヒープの %)・最小点数。設定にかかわらず、回帰には異なる時刻の測定点が 2 点以上必要です。増加量がしきい値未満でも、このペースで 24 時間以内の記録でしきい値に達する場合、または最大ヒープが不明で増加している場合 (いずれも増加量 5 MB 以上) は注意 (判定に必要な情報が不足) |
+| `MixedLiveR2` / `MixedLiveHeapPct` / `MixedLiveMinPoints` | 0.6 / 5 / 4 | Mixed GC の連続が終わった時点のヒープの回帰直線: 決定係数・増加量 (最大ヒープの %)・最小点数。設定にかかわらず、回帰には異なる時刻の測定点が 2 点以上必要です。増加量がしきい値未満でも、このペースで 24 時間以内の記録でしきい値に達する場合、または最大ヒープが不明で増加している場合 (いずれも増加量が 5 MB と、メモリリークの増加量しきい値の 10% の大きいほう以上) は注意 (判定に必要な情報が不足) |
 | `ConcCycleNoteSec` | 30 | 並行サイクルの最大 (秒) 以上: 注意 |
 | `IhopNotePct` | 80 | 並行マーキング開始時のヒープ使用率 (平均, %) 以上: 注意 |
 | `HeapResizeNoteCount` | 10 | 初期ヒープ < 最大ヒープ で、ヒープ容量の変化がこの回数以上: 注意 |
@@ -741,7 +741,7 @@ access_log は 1 行ずつ時刻と HTTP ステータスを読み取ります (�
 
 ## 注意事項
 
-- PowerShell スクリプトファイル (`Invoke-LogAnalysis.ps1`・`Invoke-LogAnalysisGui.ps1`・`LogArchive.ps1`・`LogHeapArchive.ps1`・`HeapLeakAnalysis.ps1`) は UTF-8 (BOM 付き・CRLF) です。編集する場合は BOM 付きのまま保存してください (BOM がないと Windows PowerShell 5.1 で日本語が文字化けします)。`HeapLeakAnalyzer.cs` は UTF-8 (BOM なし・CRLF) です。
+- PowerShell スクリプトファイル (`Invoke-LogAnalysis.ps1`・`Invoke-LogAnalysisGui.ps1`・`LogArchive.ps1`・`LogHeapArchive.ps1`・`HeapLeakAnalysis.ps1`) は UTF-8 (BOM 付き) です。編集する場合は BOM 付きのまま保存してください (BOM がないと Windows PowerShell 5.1 で日本語が文字化けします)。`HeapLeakAnalyzer.cs` は UTF-8 (BOM なし) です。改行は LF・CRLF のどちらでも動作します。
 - `Invoke-LogAnalysis.bat` は ASCII 文字だけで書いています。cmd.exe は bat をコンソールのコードページで読むため、日本語を書くと動作しなくなることがあります。
 - `Invoke-LogAnalysis.ps1` と `Invoke-LogAnalysisGui.ps1` は同じフォルダーの `LogArchive.ps1` を読み込みます。メモリリーク調査には `LogHeapArchive.ps1`、`HeapLeakAnalysis.ps1`、`HeapLeakAnalyzer.cs` も必要です。ツールを移す際はこれらを同じフォルダーにコピーしてください。
 - ECS サービス名のフォルダーが大文字・小文字だけ違う場合 (`front/logs/API/…` と `front/logs/api/…`) は、同じサービスとして集計します (表記は zip 内で最初に現れたもの)。
@@ -754,8 +754,10 @@ access_log は 1 行ずつ時刻と HTTP ステータスを読み取ります (�
 | 処理 | 内容 |
 |---|---|
 | 一覧シートの行の書き出し | エラー一覧・SQL一覧・tracelog抽出・tracelog_XML一覧・accesslog一覧・GC一覧などの行の XML の生成 |
+| ログの行の走査 | 1 行ごとの時刻・レベルの読み取り、エラー・警告のエントリ (スタックトレースなどの継続行を含む) の記録、検索語・tracelog の対象行の抽出。SQL の取り出しと JSON 形式のエントリは PowerShell の処理 |
 | XML の取り出し・展開 | tracelog / accesslog の 1 行ごとの XML の 1 件の区切り (タイムスタンプ行から XML の終わりまで)、XML の取り出し・項目への展開・HTTP ステータスの判定と、再開用ファイルへの記録・読み戻し |
 | 一覧の行の集計 | ErrorFlag / CA_ERRORFLG の判定・時間帯別の件数・列の登録・列への展開 |
+| 途中結果の読み戻し | エラー・警告、tracelog、GC、access_log の記録の、対象期間での絞り込み・集計と、MW エラーの 1 行マージ。原因分類の判定は PowerShell の処理 |
 | access_log の集計 | ミドルウェアの access_log の 1 行ごとの時刻・送信元 IP・HTTP ステータス・ヘルスチェック / JMeter の判定と集計 (タスク負荷分散・MW アクセス集計) |
 | GC ログ (統合ログ) の解析 | JDK 9 以降の `-Xlog:gc*` の 1 行ごとのデコレーター (時刻・稼働時間) の解釈、同じ `GC(n)` の行の 1 件へのまとめ (停止の種別・原因・ヒープ・リージョン・フェーズ・CPU 時間・並行サイクル・安全点・JVM の設定) と、再開用ファイルへの記録。JDK 8 以前の形式の行は PowerShell の処理 |
 | 検索語の判定 | `-SearchText` に、正規表現にできない複数の検索語 (大文字・小文字を区別せず、全角英字など大文字・小文字のある ASCII 以外の文字を含む語) を指定した場合の、どの語も含まない行の判定 (一致した行の記録は PowerShell の処理と同じ) |

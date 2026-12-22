@@ -428,7 +428,7 @@ $MaxCellChars = 32000        # トレース行・XML の生テキストなどを
 $ExcelMaxCellChars = 32767   # 警告メッセージはこれを超えた分を続き列に出力する
 $MaxSheetRows = 1048576       # Excel ワークシートの行数 (タイトル・ヘッダーも含む)
 $FormatSampleLines = 300     # ログ形式の判定に使う先頭行数
-$CkptMagic = 'LGCK21'        # 再開用ファイルの形式識別子 (保存内容を変更した場合は値を変えること)
+$CkptMagic = 'LGCK22'        # 再開用ファイルの形式識別子 (保存内容を変更した場合は値を変えること)
 
 # SQL のパラメーター (?) の置換の状態 (0: ? なし / 1: 実値に置換済 / 2: 実値を特定できないため未置換) の表示名
 $SqlBindLabels = @('-', '置換済', '未置換')
@@ -598,17 +598,18 @@ $roM  = [System.Text.RegularExpressions.RegexOptions]'Multiline, Compiled'
 $levelTokens = 'FATAL|SEVERE|ERROR|CRITICAL|WARNING|WARN|INFO|DEBUG|TRACE|FINEST|FINER|FINE|CONFIG|NOTICE'
 
 # 行頭タイムスタンプ (先頭にレベルが来る形式にも対応)
+#   数値に変換する部分は \d ではなく [0-9] で照合する (.NET の \d は全角数字にも一致し、数値への変換で例外になるため。以下のほかの正規表現も同じ)
 #   2026-11-11 10:00:00,123 / 2026/11/11 10:00:00.123 / 2026-11-11T10:00:00.123+09:00
 #   11-Nov-2026 10:00:00.123 / 10:00:00,123 (時刻のみ)
 $fixedTimeFormats = [string[]]@('yyyy-MM-dd HH:mm:ss,fff', 'yyyy-MM-dd HH:mm:ss.fff', 'yyyy-MM-ddTHH:mm:ss.fff', 'yyyy-MM-ddTHH:mm:ss,fff')
 $fixedTimeFormats19 = [string[]]@('yyyy-MM-dd HH:mm:ss', 'yyyy-MM-ddTHH:mm:ss')
 $DtStyleNone = [System.Globalization.DateTimeStyles]::None
-$tsFrac = '(?:[.,](?<f>\d{1,9}))?'
+$tsFrac = '(?:[.,](?<f>[0-9]{1,9}))?'
 $ReTs = New-Object regex((
         '^[\s\[]{0,3}(?:(?<plv>' + $levelTokens + ')\s*\]?:?\s+\[?)?(?:' +
-        '(?<y>\d{4})[-/](?<mo>\d{1,2})[-/](?<d>\d{1,2})[T\s](?<h>\d{1,2}):(?<mi>\d{2}):(?<s>\d{2})' + $tsFrac +
-        '|(?<d>\d{1,2})[-\s](?<mon>[A-Za-z]{3})[-\s](?<y>\d{4})\s(?<h>\d{1,2}):(?<mi>\d{2}):(?<s>\d{2})' + $tsFrac +
-        '|(?<h>\d{2}):(?<mi>\d{2}):(?<s>\d{2})' + $tsFrac + '(?=[\s\]])' +
+        '(?<y>[0-9]{4})[-/](?<mo>[0-9]{1,2})[-/](?<d>[0-9]{1,2})[T\s](?<h>[0-9]{1,2}):(?<mi>[0-9]{2}):(?<s>[0-9]{2})' + $tsFrac +
+        '|(?<d>[0-9]{1,2})[-\s](?<mon>[A-Za-z]{3})[-\s](?<y>[0-9]{4})\s(?<h>[0-9]{1,2}):(?<mi>[0-9]{2}):(?<s>[0-9]{2})' + $tsFrac +
+        '|(?<h>[0-9]{2}):(?<mi>[0-9]{2}):(?<s>[0-9]{2})' + $tsFrac + '(?=[\s\]])' +
         ')'), $roC)
 
 $ReLevel = New-Object regex(('(?<![A-Za-z])(?:' + $levelTokens + ')(?![A-Za-z])'), $roC)
@@ -625,19 +626,19 @@ $ReJsonThread = New-Object regex('"(?:thread_name|thread|threadname)"\s*:\s*"(?<
 
 # ヘッダー行のレベル以降から ロガー / メッセージ を取り出す
 $ReHdrJboss   = New-Object regex('^\s*\[(?<lg>[^\]]*)\]\s+\((?<th>[^)]*)\)\s?(?<msg>.*)$', $roC)
-$ReHdrSpring  = New-Object regex('^\s*\d+\s+---\s+\[(?<th>[^\]]*)\]\s+(?<lg>\S+)\s*:\s?(?<msg>.*)$', $roC)
+$ReHdrSpring  = New-Object regex('^\s*[0-9]+\s+---\s+\[(?<th>[^\]]*)\]\s+(?<lg>\S+)\s*:\s?(?<msg>.*)$', $roC)
 $ReHdrLogback = New-Object regex('^[\s\]:|-]*(?:\[(?<th>[^\]]*)\]\s+)?(?<lg>[A-Za-z_][\w$]*(?:\.[\w$]+)+)\s*(?:-|:)\s+(?<msg>.*)$', $roC)
 $ReHdrBracket = New-Object regex('^[\s\]:|-]*\[(?<lg>[^\]]*)\]\s*(?:-|:)?\s*(?<msg>.*)$', $roC)
 
 # 例外クラス
 $ReException = New-Object regex('(?:[a-z_][\w$]*\.)+[A-Z][\w$]*(?:Exception|Error|Throwable|Failure|Fault)\b', $roC)
 $ReCausedBy  = New-Object regex('^\s*Caused by:\s*(?<ex>[\w.$]+)(?::[ \t]*(?<m>.*))?$', $roM)
-$ReStackLine = New-Object regex('^\s*(?:at\s|\.\.\.\s*\d+\s)', $roC)
+$ReStackLine = New-Object regex('^\s*(?:at\s|\.\.\.\s*[0-9]+\s)', $roC)
 # Java のスタックトレースの出力形式 (Throwable.printStackTrace): 1 行マージの判定に使う
 #   継続行: at パッケージ.クラス.メソッド(…) / ... N more / Caused by: / Suppressed: (logback の Wrapped by: / ... N common frames omitted を含む)
 #   (Java 9 以降のモジュール名 java.base/、クラスローダー名 app//、ラムダ lambda$0、<init> にも対応する)
-$ReStackCont = New-Object regex('^\s*(?:at\s+[\w$.<>/@:-]+\(|\.\.\.\s*\d+\s+(?:more|common frames omitted)\b|Caused by:|Suppressed:|Wrapped by:)', $roC)
-$ReStackFrame = New-Object regex('^\s*(?:at\s+[\w$.<>/@:-]+\(|\.\.\.\s*\d+\s+(?:more|common frames omitted)\b)', $roC)
+$ReStackCont = New-Object regex('^\s*(?:at\s+[\w$.<>/@:-]+\(|\.\.\.\s*[0-9]+\s+(?:more|common frames omitted)\b|Caused by:|Suppressed:|Wrapped by:)', $roC)
+$ReStackFrame = New-Object regex('^\s*(?:at\s+[\w$.<>/@:-]+\(|\.\.\.\s*[0-9]+\s+(?:more|common frames omitted)\b)', $roC)
 #   例外の先頭行: 例外クラス名 (: メッセージ)。キャッチされなかった例外の Exception in thread "スレッド名" にも対応する
 $ReExHeader = New-Object regex('^(?:Exception in thread "[^"]*"\s+)?(?:[a-z_$][\w$]*\.)+(?:[A-Z_$][\w$]*)?(?:Exception|Error|Throwable)\b(?::|\s*$)', $roC)
 
@@ -666,7 +667,7 @@ $ReSqlGeneric = New-Object regex((
 # 汎用検出した SELECT 文の妥当性確認 (英文中の "select ... from ..." を除外する)
 $ReSqlSelectList = New-Object regex('\Gselect\s+(?:distinct\s+|all\s+)?(?<list>.+?)\sfrom\s', $roIS)
 $ReSqlListOk = New-Object regex('[*,.()?:"`'']|\bas\s', $roIC)
-$ReSqlEnd = New-Object regex('\n\s*(?:at\s+[\w.$]+|Caused by:|\.\.\.\s*\d+\s+more)|\n\s*\n|;\s|;$|\n\s*(?:==>|<==|###)|\s\{executed in', $roIC)
+$ReSqlEnd = New-Object regex('\n\s*(?:at\s+[\w.$]+|Caused by:|\.\.\.\s*[0-9]+\s+more)|\n\s*\n|;\s|;$|\n\s*(?:==>|<==|###)|\s\{executed in', $roIC)
 $ReSqlType = New-Object regex('^(?:/\*.*?\*/\s*)?\{?\s*(?:\?\s*=\s*)?(?<t>[A-Za-z]+)', $roIS)
 $ReSqlNormLex = New-Object regex((
         "'(?:[^']|'')*(?:'|\z)" +
@@ -723,7 +724,7 @@ $ReSqlOrderGroup = New-Object regex('\b(?:order|group)\s+by\b', $roIC)
 $SqlBracketChars = [char[]]'[]'
 
 $ReXmlInvalid = New-Object regex('[\x00-\x08\x0B\x0C\x0E-\x1F\uFFFE\uFFFF]', $roC)
-$ReFileDate   = New-Object regex('(?<!\d)(?<y>20\d{2})[-_.]?(?<m>0[1-9]|1[0-2])[-_.]?(?<d>0[1-9]|[12]\d|3[01])(?!\d)', $roC)
+$ReFileDate   = New-Object regex('(?<![0-9])(?<y>20[0-9]{2})[-_.]?(?<m>0[1-9]|1[0-2])[-_.]?(?<d>0[1-9]|[12][0-9]|3[01])(?![0-9])', $roC)
 $ReFileNameInvalid = New-Object regex('[\\/:*?"<>|+\s\x00-\x1F]', $roC)
 
 # accesslog の XML 解析
@@ -747,40 +748,40 @@ $ReFlagZero = New-Object regex('^[+-]?0+(?:\.0+)?\z', $roC)
 
 # タスク負荷分散・MW アクセスログ集計
 #   access_log の時刻 (Undertow / Tomcat の %t: [20/Aug/2026:10:00:00 +0900]) と、リクエスト行 ("GET /path HTTP/1.1") に続く HTTP ステータス
-$ReTaskTs = New-Object regex('\[(?<d>\d{1,2})/(?<mon>[A-Za-z]{3})/(?<y>\d{4}):(?<h>\d{2}):(?<mi>\d{2}):(?<s>\d{2})(?:[.,](?<f>\d{1,9}))?(?:\s*(?<z>[+-]\d{2}:?\d{2}|Z))?\]', $roC)
-$ReTaskStatus = New-Object regex('"[A-Z][A-Z_-]{1,15} [^"]*"\s+(?<st>[1-5]\d\d)(?!\d)', $roC)
-$ReTaskStatusFallback = New-Object regex('\G\s+(?<st>[1-5]\d\d)(?!\d)', $roC)
+$ReTaskTs = New-Object regex('\[(?<d>[0-9]{1,2})/(?<mon>[A-Za-z]{3})/(?<y>[0-9]{4}):(?<h>[0-9]{2}):(?<mi>[0-9]{2}):(?<s>[0-9]{2})(?:[.,](?<f>[0-9]{1,9}))?(?:\s*(?<z>[+-][0-9]{2}:?[0-9]{2}|Z))?\]', $roC)
+$ReTaskStatus = New-Object regex('"[A-Z][A-Z_-]{1,15} [^"]*"\s+(?<st>[1-5][0-9][0-9])(?![0-9])', $roC)
+$ReTaskStatusFallback = New-Object regex('\G\s+(?<st>[1-5][0-9][0-9])(?![0-9])', $roC)
 $ReHealthPath = New-Object regex('/healthcheck(?:[/?\s"]|$)', $roIC)
 #   IPv4 アドレス (tracelog のファイル名・access_log の行)。ホスト名の形式 ip-10-3-193-122 も認識する
-$ReIpv4 = New-Object regex('(?<![\d.])(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}(?!\d)', $roC)
-$ReIpHost = New-Object regex('(?<![\d])ip-(?<a>\d{1,3})-(?<b>\d{1,3})-(?<c>\d{1,3})-(?<d>\d{1,3})(?!\d)', $roIC)
+$ReIpv4 = New-Object regex('(?<![0-9.])(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])(?:\.(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])){3}(?![0-9])', $roC)
+$ReIpHost = New-Object regex('(?<![0-9])ip-(?<a>[0-9]{1,3})-(?<b>[0-9]{1,3})-(?<c>[0-9]{1,3})-(?<d>[0-9]{1,3})(?![0-9])', $roIC)
 
 # ファイル名からサフィックス (圧縮拡張子・日付・タスクID・連番) を除くための正規表現
 $ReNameCompress = New-Object regex('\.(?:gz|bz2|z)$', $roIC)
-$ReNameDate     = New-Object regex('[-_.]?(?<!\d)20\d{2}[-_.]?(?:0[1-9]|1[0-2])[-_.]?(?:0[1-9]|[12]\d|3[01])(?:[-_.T]?\d{2}(?:[-_.:]?\d{2}){0,2})?(?!\d)', $roC)
+$ReNameDate     = New-Object regex('[-_.]?(?<![0-9])20[0-9]{2}[-_.]?(?:0[1-9]|1[0-2])[-_.]?(?:0[1-9]|[12][0-9]|3[01])(?:[-_.T]?[0-9]{2}(?:[-_.:]?[0-9]{2}){0,2})?(?![0-9])', $roC)
 $ReNameHexId    = New-Object regex('[-_.]?(?<![0-9a-f])[0-9a-f]{32}(?![0-9a-f])', $roIC)
-$ReNameSeq      = New-Object regex('[-_.]\d{1,6}(?=$|[-_.])', $roC)
+$ReNameSeq      = New-Object regex('[-_.][0-9]{1,6}(?=$|[-_.])', $roC)
 
 # GC ログ
-$gcNum = '\d+(?:\.\d+)?'
-$gcIso = '\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:[.,]\d{1,9})?'
+$gcNum = '[0-9]+(?:\.[0-9]+)?'
+$gcIso = '[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:[.,][0-9]{1,9})?'
 #   JDK 9 以降の統合ログ (-Xlog:gc*): 行頭のデコレーター [時刻][稼働時間][レベル][タグ] など (time / utctime / uptime / uptimemillis / timemillis …)
 #   (デコレーターに続く GC(n) もあわせて取り出す。1 行ごとの照合の回数を減らすため)
-$ReGcDeco = New-Object regex(('^(?:\[(?:(?<t>' + $gcIso + ')(?:Z|[+-]\d{2}:?\d{2})?|(?<ums>\d+)ms|(?<uns>\d+)ns|(?<up>\d+(?:[.,]\d+)?)s' +
-        '|(?:trace|debug|info|warning|error)|[a-z][a-z0-9_]*(?:,[a-z][a-z0-9_]*)*|\d+)\s*\])+\s*(?:GC\((?<id>\d+)\)\s*)?'), $roC)
+$ReGcDeco = New-Object regex(('^(?:\[(?:(?<t>' + $gcIso + ')(?:Z|[+-][0-9]{2}:?[0-9]{2})?|(?<ums>[0-9]+)ms|(?<uns>[0-9]+)ns|(?<up>[0-9]+(?:[.,][0-9]+)?)s' +
+        '|(?:trace|debug|info|warning|error)|[a-z][a-z0-9_]*(?:,[a-z][a-z0-9_]*)*|[0-9]+)\s*\])+\s*(?:GC\((?<id>[0-9]{1,9})\)\s*)?'), $roC)
 $ReGcPauseSum = New-Object regex(('^Pause (?<body>.+?)(?:\s+(?<b>' + $gcNum + ')(?<bu>[BKMGT])->(?<a>' + $gcNum + ')(?<au>[BKMGT])\((?<c>' + $gcNum + ')(?<cu>[BKMGT])\))?\s+(?<ms>' + $gcNum + ')ms$'), $roC)
 $ReGcKind     = New-Object regex('^(?<k>[A-Za-z][A-Za-z\- ]*?)\s*(?<p>(?:\((?:[^()]|\([^()]*\))*\)\s*)*)$', $roC)
 $ReGcParen    = New-Object regex('\((?<v>(?:[^()]|\([^()]*\))*)\)', $roC)
 $ReGcSubKind  = New-Object regex('^(?:Normal|Concurrent Start|Prepare Mixed|Mixed|Initial Mark)$', $roC)
 $ReGcConcPauseKind = New-Object regex('^(?:Remark|Cleanup|Init Mark|Final Mark|Init Update Refs|Final Update Refs|Final Roots|Init Evac|Final Evac|Mark Start|Mark End|Relocate Start)$', $roC)
-$ReGcRegion   = New-Object regex('^(?<r>Eden|Survivor|Old|Humongous|Archive) regions: (?<b>\d+)->(?<a>\d+)(?:\((?<c>\d+)\))?', $roC)
-$ReGcGen      = New-Object regex('^(?<g>PSYoungGen|ParOldGen|PSOldGen|DefNew|Tenured|ParNew|CMS): (?<b>\d+)K(?:\(\d+K\))?->(?<a>\d+)K\((?<c>\d+)K\)(?:\s+Eden: (?<eb>\d+)K\(\d+K\)->(?<ea>\d+)K\((?<ec>\d+)K\)\s+From: (?<sb>\d+)K\(\d+K\)->(?<sa>\d+)K\((?<sc>\d+)K\))?', $roC)
-$ReGcMeta     = New-Object regex('^Metaspace: (?<b>\d+)K(?:\((?<bc>\d+)K\))?->(?<a>\d+)K\((?<c>\d+)K\)', $roC)
+$ReGcRegion   = New-Object regex('^(?<r>Eden|Survivor|Old|Humongous|Archive) regions: (?<b>[0-9]+)->(?<a>[0-9]+)(?:\((?<c>[0-9]+)\))?', $roC)
+$ReGcGen      = New-Object regex('^(?<g>PSYoungGen|ParOldGen|PSOldGen|DefNew|Tenured|ParNew|CMS): (?<b>[0-9]+)K(?:\([0-9]+K\))?->(?<a>[0-9]+)K\((?<c>[0-9]+)K\)(?:\s+Eden: (?<eb>[0-9]+)K\([0-9]+K\)->(?<ea>[0-9]+)K\((?<ec>[0-9]+)K\)\s+From: (?<sb>[0-9]+)K\([0-9]+K\)->(?<sa>[0-9]+)K\((?<sc>[0-9]+)K\))?', $roC)
+$ReGcMeta     = New-Object regex('^Metaspace: (?<b>[0-9]+)K(?:\((?<bc>[0-9]+)K\))?->(?<a>[0-9]+)K\((?<c>[0-9]+)K\)', $roC)
 $ReGcCpu      = New-Object regex(('^User=(?<u>' + $gcNum + ')s Sys=(?<s>' + $gcNum + ')s Real=(?<r>' + $gcNum + ')s'), $roC)
-$ReGcPhase    = New-Object regex(('^(?<ph>Pre Evacuate Collection Set|Merge Heap Roots|Evacuate Collection Set|Post Evacuate Collection Set|Other): (?<v>' + $gcNum + ')ms'), $roC)
+$ReGcPhase    = New-Object regex(('^(?<ph>Pre Evacuate Collection Set|Merge (?:Optional )?Heap Roots|Evacuate (?:Optional )?Collection Set|Post Evacuate Collection Set|Other): (?<v>' + $gcNum + ')ms'), $roC)
 #   停止の並列ワーカー数 (Using N workers of M for evacuation / full compaction)。並行マーキングの Using N workers of M for marking は、
 #   並行サイクルの GC ID (同じ GC ID の Remark・Cleanup の停止と共通) に出力される並行処理のワーカー数のため、停止のワーカー数として使わない
-$ReGcWorkers  = New-Object regex('^Using (?<n>\d+) workers of (?<m>\d+) for (?!marking\b)', $roC)
+$ReGcWorkers  = New-Object regex('^Using (?<n>[0-9]+) workers of (?<m>[0-9]+) for (?!marking\b)', $roC)
 $ReGcConc     = New-Object regex(('^(?<name>Concurrent (?:Mark |Undo )?Cycle|Concurrent marking)\b.*?(?<ms>' + $gcNum + ')ms$'), $roC)
 $ReGcConcStart = New-Object regex('^Concurrent (?:Mark |Undo )?Cycle$', $roC)
 # G1 の並行サイクル内のフェーズの終了行: Concurrent Mark 55.123ms (JDK 11 以前は Concurrent Mark (1.234s, 1.456s) 222.000ms)・
@@ -788,16 +789,17 @@ $ReGcConcStart = New-Object regex('^Concurrent (?:Mark |Undo )?Cycle$', $roC)
 $ReGcConcPhase = New-Object regex(('^Concurrent (?<ph>Mark|Rebuild Remembered Sets(?: and Scrub Regions)?)(?: \([^()]*\))? (?<ms>' + $gcNum + ')ms$'), $roC)
 # Full GC のフェーズ (G1 / Serial): Phase 1: Mark live objects 100.000ms / Phase 2: Prepare compaction / Phase 3: Adjust pointers / Phase 4: Compact heap
 $ReGcFullPhase = New-Object regex(('^Phase (?<n>[1-4]): .*?(?<ms>' + $gcNum + ')ms$'), $roC)
-$ReGcZgc      = New-Object regex('^Garbage Collection \((?<cause>[^)]*)\) (?<b>\d+)M\(\d+%\)->(?<a>\d+)M\(\d+%\)', $roC)
+$ReGcZgc      = New-Object regex('^Garbage Collection \((?<cause>[^)]*)\) (?<b>[0-9]+)M\([0-9]+%\)->(?<a>[0-9]+)M\([0-9]+%\)', $roC)
 $ReGcUsing    = New-Object regex('^Using (?<gc>G1|Parallel|Serial|Concurrent Mark Sweep|The Z Garbage Collector|Shenandoah|Epsilon)\b', $roC)
 $ReGcInfo     = New-Object regex(('^(?<k>Version|CPUs|Memory|Large Page Support|NUMA Support|Compressed Oops|Heap Region Size|Heap region size|Heap Min Capacity|' +
         'Heap Initial Capacity|Heap Max Capacity|Pre-touch|Parallel Workers|Concurrent Workers|Concurrent Refinement Workers|Periodic GC|CardTable entry size|' +
         'Alignments|Min Capacity|Initial Capacity|Max Capacity|Soft Max Capacity|GC Workers|Mode|Heuristics|Heap address)\s*:\s*(?<v>.+)$'), $roC)
-$ReGcSafepoint = New-Object regex('^Safepoint "(?<op>[^"]*)", Time since last: \d+ ns, Reaching safepoint: (?<r>\d+) ns,(?: Cleanup: \d+ ns,)? At safepoint: \d+ ns, Total: (?<t>\d+) ns', $roC)
+# 安全点の行。到達時間と合計の間の項目は JDK の版で異なる (Cleanup は JDK 21 など、Leaving safepoint は JDK 21.0.8 以降など) ため、項目名を限定しない
+$ReGcSafepoint = New-Object regex('^Safepoint "(?<op>[^"]*)", Time since last: [0-9]+ ns, Reaching safepoint: (?<r>[0-9]+) ns,(?: [A-Z][A-Za-z ]*: [0-9]+ ns,)* Total: (?<t>[0-9]+) ns', $roC)
 $ReGcStopped  = New-Object regex(('Total time for which application threads were stopped: (?<s>' + $gcNum + ') seconds, Stopping threads took: (?<r>' + $gcNum + ') seconds'), $roC)
 $ReGcSize     = New-Object regex(('^\s*(?<v>' + $gcNum + ')\s*(?<u>[BKMGT])'), $roC)
 #   JDK 8 以前の形式 (-XX:+PrintGCDetails -XX:+PrintGCDateStamps -Xloggc): 行頭の 日時: 稼働時間(秒):
-$ReGcLegacyTs = New-Object regex(('^(?:(?<t>' + $gcIso + ')(?:Z|[+-]\d{2}:?\d{2})?:\s+(?:(?<up>\d+[.,]\d+):\s+)?|(?<up>\d+[.,]\d+):\s+)'), $roC)
+$ReGcLegacyTs = New-Object regex(('^(?:(?<t>' + $gcIso + ')(?:Z|[+-][0-9]{2}:?[0-9]{2})?:\s+(?:(?<up>[0-9]+[.,][0-9]+):\s+)?|(?<up>[0-9]+[.,][0-9]+):\s+)'), $roC)
 $ReGcLegHead  = New-Object regex('^\[(?<k>Full GC|GC)(?<dash>--)?(?<w> pause| remark| cleanup)?(?<p>(?:\s*\((?:[^()]|\([^()]*\))*\))*)', $roC)
 $ReGcLegConc  = New-Object regex(('^\[GC concurrent-(?<ph>[\w-]+?)-(?<se>start|end|abort)(?:,\s*(?<s>' + $gcNum + ') secs)?\]'), $roC)
 $ReGcCmsConc  = New-Object regex(('^\[CMS-concurrent-(?<ph>[\w-]+?)(?:-start\]|: (?<cpu>' + $gcNum + ')/(?<s>' + $gcNum + ') secs\])'), $roC)
@@ -807,10 +809,10 @@ $ReGcLegTrans = New-Object regex(('(?:(?<name>[A-Za-z][\w-]*(?: \([^()]*\))?):\s
 $ReGcLegG1Heap = New-Object regex(('\[Eden: (?<eb>' + $gcNum + ')(?<ebu>[BKMG])\(' + $gcNum + '[BKMG]\)->(?<ea>' + $gcNum + ')(?<eau>[BKMG])\((?<ec>' + $gcNum + ')(?<ecu>[BKMG])\) ' +
         'Survivors: (?<sb>' + $gcNum + ')(?<sbu>[BKMG])->(?<sa>' + $gcNum + ')(?<sau>[BKMG]) ' +
         'Heap: (?<hb>' + $gcNum + ')(?<hbu>[BKMG])\(' + $gcNum + '[BKMG]\)->(?<ha>' + $gcNum + ')(?<hau>[BKMG])\((?<hc>' + $gcNum + ')(?<hcu>[BKMG])\)\]'), $roC)
-$ReGcCmsMark  = New-Object regex('\[1 CMS-(?:initial-mark|remark): (?<o>\d+)K\((?<oc>\d+)K\)\] (?<h>\d+)K\((?<hc>\d+)K\)', $roC)
-$ReGcGcWorkers = New-Object regex('GC Workers: (?<n>\d+)', $roC)
+$ReGcCmsMark  = New-Object regex('\[1 CMS-(?:initial-mark|remark): (?<o>[0-9]+)K\((?<oc>[0-9]+)K\)\] (?<h>[0-9]+)K\((?<hc>[0-9]+)K\)', $roC)
+$ReGcGcWorkers = New-Object regex('GC Workers: (?<n>[0-9]{1,9})(?![0-9])', $roC)
 $ReGcLegVm    = New-Object regex('^(?<v>(?:Java HotSpot\(TM\)|OpenJDK|Eclipse OpenJ9|IBM J9) .*\bVM\b.*)$', $roC)
-$ReGcLegMem   = New-Object regex('^Memory: (?<v>\d+k page, physical .*)$', $roC)
+$ReGcLegMem   = New-Object regex('^Memory: (?<v>[0-9]+k page, physical .*)$', $roC)
 $ReGcLegFlags = New-Object regex('^CommandLine flags: (?<v>.*)$', $roC)
 $ReGcYoungName = New-Object regex('^(?:PSYoungGen|ParNew|DefNew|ASParNew)\b', $roC)
 $ReGcOldName  = New-Object regex('^(?:ParOldGen|PSOldGen|Tenured|CMS|ASCMS)(?: \(concurrent mode failure\))?$', $roC)
@@ -819,18 +821,18 @@ $ReGcLegCmf   = New-Object regex(('\(concurrent mode failure\):\s*(?<b>' + $gcNu
 $ReGcMetaName = New-Object regex('^(?:Metaspace|PSPermGen|Perm|CMS Perm)$', $roC)
 #   JVM の設定 (CommandLine flags / Heap address の行) から取り出す値
 # HotSpot は 2g / 2gb / 2GB を受け付ける。単位なしと b だけはバイト。
-$gcFlagSize = '(?<v>\d+)(?:(?<u>[kKmMgGtT])[bB]?|(?<u>[bB]))?(?=\s|$)'
+$gcFlagSize = '(?<v>[0-9]+)(?:(?<u>[kKmMgGtT])[bB]?|(?<u>[bB]))?(?=\s|$)'
 $ReGcFlagMax  = New-Object regex(('-XX:MaxHeapSize=' + $gcFlagSize), $roC)
 $ReGcFlagInit = New-Object regex(('-XX:InitialHeapSize=' + $gcFlagSize), $roC)
 $ReGcFlagXmx  = New-Object regex(('-Xmx' + $gcFlagSize), $roC)
 $ReGcFlagXms  = New-Object regex(('-Xms' + $gcFlagSize), $roC)
 $ReGcFlagGc   = New-Object regex('-XX:\+(?<g>UseG1GC|UseParallelGC|UseParallelOldGC|UseConcMarkSweepGC|UseSerialGC|UseZGC|UseShenandoahGC)\b', $roC)
 $ReGcFlagRegion = New-Object regex(('-XX:G1HeapRegionSize=' + $gcFlagSize), $roC)
-$ReGcFlagMeta = New-Object regex('-XX:MaxMetaspaceSize=(?<v>\d+)', $roC)
-$ReGcFlagPauseTarget = New-Object regex('-XX:MaxGCPauseMillis=(?<v>\d+)', $roC)
+$ReGcFlagMeta = New-Object regex('-XX:MaxMetaspaceSize=(?<v>[0-9]+)', $roC)
+$ReGcFlagPauseTarget = New-Object regex('-XX:MaxGCPauseMillis=(?<v>[0-9]+)', $roC)
 # GC による安全点の操作名 (それ以外は GC 以外の安全点: Cleanup・ICBufferFull・ThreadDump・FindDeadlocks・RedefineClasses など)
 $ReGcSafepointGcOp = New-Object regex('^(?:G1|Collect|GenCollect|ParallelGC|CMS_|Z(?:Mark|Relocate|Verify)|Shenandoah)|GC', $roC)
-$ReGcHeapAddrSize = New-Object regex('size: (?<v>\d+) MB', $roC)
+$ReGcHeapAddrSize = New-Object regex('size: (?<v>[0-9]+) MB', $roC)
 $ReGcVmVersion = New-Object regex('JRE \((?<v>[^)]+)\)', $roC)
 $ReGcDiagCause = New-Object regex('Heap Dump|Heap Inspection|Diagnostic Command|jcmd', $roIC)
 #   GC ログの行に、エラー・警告のレベルの文字列が含まれるか (含まない行はエラー・警告の解析を省く。大文字・小文字を区別する)
@@ -843,8 +845,8 @@ $ReGcLevelWord = New-Object regex('\[error|\[warning|ERROR|WARN|FATAL|SEVERE|CRI
 # 同じ名前のファイルには以降その形式を適用する。
 # @(ID, 表示名, ヘッダー行の正規表現) を上から順に評価する (個別性の高いものを上に置く)。
 # 正規表現のグループ: y/mo/d/h/mi/s/f = 日時、lv = レベル、lg = ロガー、th = スレッド、msg = メッセージ
-$tsFullPat = '(?<y>\d{4})[-/](?<mo>\d{1,2})[-/](?<d>\d{1,2})[T\s](?<h>\d{1,2}):(?<mi>\d{2}):(?<s>\d{2})' + $tsFrac + '(?:Z|[+-]\d{2}:?\d{2})?'
-$tsTimePat = '(?<h>\d{2}):(?<mi>\d{2}):(?<s>\d{2})' + $tsFrac
+$tsFullPat = '(?<y>[0-9]{4})[-/](?<mo>[0-9]{1,2})[-/](?<d>[0-9]{1,2})[T\s](?<h>[0-9]{1,2}):(?<mi>[0-9]{2}):(?<s>[0-9]{2})' + $tsFrac + '(?:Z|[+-][0-9]{2}:?[0-9]{2})?'
+$tsTimePat = '(?<h>[0-9]{2}):(?<mi>[0-9]{2}):(?<s>[0-9]{2})' + $tsFrac
 $lvPat = '(?<lv>' + $levelTokens + ')'
 $jbossTail = '\s+' + $lvPat + '\s+\[(?<lg>[^\]]*)\]\s+\((?<th>(?:[^()]|\([^()]*\))*)\)\s?(?<msg>.*)$'
 $LogFormatDefs = @(
@@ -853,7 +855,7 @@ $LogFormatDefs = @(
     @('jboss-time', 'JBoss EAP コンソール (時刻 レベル [ロガー] (スレッド) メッセージ)',
         ('^' + $tsTimePat + $jbossTail)),
     @('spring', 'Spring Boot 標準 (日時 レベル PID --- [スレッド] ロガー : メッセージ)',
-        ('^' + $tsFullPat + '\s+' + $lvPat + '\s+\d+\s+---\s+(?:\[[^\]]*\]\s+)?\[(?<th>[^\]]*)\]\s+(?<lg>\S+)\s*:\s?(?<msg>.*)$')),
+        ('^' + $tsFullPat + '\s+' + $lvPat + '\s+[0-9]+\s+---\s+(?:\[[^\]]*\]\s+)?\[(?<th>[^\]]*)\]\s+(?<lg>\S+)\s*:\s?(?<msg>.*)$')),
     @('logback-thread', 'Logback / Log4j (日時 [スレッド] レベル ロガー - メッセージ)',
         ('^' + $tsFullPat + '\s+\[(?<th>[^\]]*)\]\s+' + $lvPat + '\s+(?<lg>[^\s:]+)\s*(?:-|:)\s?(?<msg>.*)$')),
     @('logback-level', 'Logback / Log4j (日時 レベル [スレッド] ロガー - メッセージ)',
@@ -889,6 +891,16 @@ $FormatByLabel = @{
 #region ---------- 原因推定ルール ----------
 # 上から順に評価し、最初に一致したルールを採用する (個別性の高いものを上に置く)
 # @(正規表現, 原因分類, 考えられる原因, 推奨対応)
+# (同じ原因分類を 2 か所で使うルールの文面)
+$causeDbDown = 'DB との接続確立に失敗、または接続が切断されました。DB の停止／フェイルオーバー、ネットワーク断、DB 側の最大接続数超過、認証情報の誤り、アイドル接続の切断が考えられます。'
+$actionDbDown = 'DB(RDS)のイベント・接続数と、データソースの接続先・認証情報・接続検証設定(validation)を確認してください。'
+$causeNoData = '参照しようとしたデータまたはリソースが存在しません。'
+$actionNoData = '対象のキー値と、データの登録状況(試験データの準備状況)を確認してください。'
+$causeBadData = '想定外の値・形式・件数のデータを処理した際に例外が発生しました。入力チェック漏れやデータ不整合が考えられます。'
+$actionBadData = 'スタックトレース先頭の自アプリケーションのクラス・行番号と、処理対象データを確認してください。'
+$causeSf = 'Salesforce API がエラーを返却しました。項目定義・入力規則・アクセス権限・SOQL の不整合が考えられます。'
+$actionSf = 'Salesforce のエラーコードと対象オブジェクト／項目の定義、連携ユーザーの権限を確認してください。'
+$OtherCauseCategory = '未分類の例外・エラー'      # エラーを表す語だけに一致した場合の原因分類 (最後のルール)
 $CauseRuleDefs = @(
     @('OutOfMemoryError|GC overhead limit exceeded|Java heap space|Metaspace|unable to create (?:new )?native thread',
         'メモリ不足',
@@ -906,7 +918,15 @@ $CauseRuleDefs = @(
         'ディスク容量不足',
         'コンテナのエフェメラルストレージまたはマウント先ボリュームの空き容量が不足しています。',
         'ログ・一時ファイルの肥大化を確認し、ストレージサイズまたはローテーション設定を見直してください。'),
-    @('IJ000453|IJ000655|Unable to get managed connection|No managed connections available|Connection is not available, request timed out|Timeout waiting for (?:idle object|connection)|Unable to acquire JDBC Connection|CannotGetJdbcConnectionException|Could not get JDBC Connection|PoolExhaustedException|connection pool (?:is )?(?:exhausted|full)',
+    # DB の停止・接続拒否は、接続プールからの取得の失敗 (IJ000453 / Unable to acquire JDBC Connection / Hikari の request timed out) の原因として
+    # 出力されることが多いため、接続プール枯渇より先に判定する
+    @('ORA-125\d\d|ORA-12170|ORA-03113|ORA-03114|ORA-03135|ORA-170(?:02|08)|ORA-17410|ORA-0103[34]|Communications link failure|The connection attempt failed|接続試行は失敗|accepting TCP/IP connections|postmaster がTCP/IP|SQLNonTransientConnectionException|Timed-out waiting to acquire database connection|too many connections|remaining connection slots|too many clients|password authentication failed|Access denied for user|\bIJ031084|(?:DB|データベース)(?:への|との|の)?接続.{0,10}(?:失敗|できません|拒否|切断|エラー)',
+        'DB接続障害', $causeDbDown, $actionDbDown),
+    @('ConnectionPoolTimeoutException|ConnectionRequestTimeoutException|Timeout waiting for connection from pool|Timeout deadline: \d+ MILLISECONDS|PoolAcquire(?:Timeout|PendingLimit)Exception|Acquire operation took longer than the configured maximum time|Maximum pending connection acquisitions exceeded',
+        'HTTP接続プール枯渇',
+        '外部 API・他の ECS サービス・AWS の呼び出しに使用する HTTP クライアントの接続プールが上限に達し、接続を取得できませんでした。同時実行数に対する接続数の不足、呼び出し先の応答遅延による接続の長時間占有、レスポンスのクローズ漏れが考えられます。',
+        'HTTP クライアントの最大接続数(全体・接続先ごと)と接続取得のタイムアウト値、同時刻の呼び出し先のレスポンスタイムを確認してください。'),
+    @('\bIJ000453|\bIJ000655|Unable to get managed connection|No managed connections available|Connection is not available, request timed out|Timeout waiting for (?:idle object|connection)|Unable to acquire JDBC Connection|CannotGetJdbcConnectionException|Could not get JDBC Connection|PoolExhaustedException|connection pool (?:is )?(?:exhausted|full)',
         'DB接続プール枯渇',
         'データソースの接続プールが上限に達し、接続を取得できませんでした。同時リクエスト数に対するプールサイズ不足、スロークエリによる接続の長時間占有、接続のクローズ漏れが考えられます。',
         'データソースの max-pool-size と blocking-timeout、同時刻の SQL 実行時間、接続リークの有無を確認してください。'),
@@ -914,7 +934,7 @@ $CauseRuleDefs = @(
         'DBデッドロック',
         '複数トランザクションが互いのロック解放を待ち合うデッドロックが発生しました。更新順序の不統一や同一データへの同時更新が考えられます。',
         'DB のデッドロックトレースで競合した SQL を特定し、テーブル／行の更新順序を統一してください。'),
-    @('ORA-00054|ORA-30006|Lock wait timeout|could not obtain lock|CannotAcquireLockException|PessimisticLock|LockTimeoutException|LockAcquisitionException',
+    @('ORA-00054|ORA-30006|Lock wait timeout|could not obtain lock|CannotAcquireLockException|PessimisticLock|LockTimeoutException|LockAcquisitionException|canceling statement due to lock timeout',
         'DBロック待ちタイムアウト',
         '他トランザクションが保持しているロックの解放待ちでタイムアウトしました。長時間トランザクションや同一行への更新集中が考えられます。',
         '同時刻に実行されていた更新処理とトランザクション時間を確認してください。'),
@@ -926,7 +946,7 @@ $CauseRuleDefs = @(
         '一意制約違反',
         '既に存在するキー値でデータを登録／更新しようとしました。二重送信、採番の重複、試験データの重複が考えられます。',
         '対象テーブルの既存データとリクエスト内容、採番処理を確認してください。'),
-    @('ORA-01400|ORA-02291|ORA-02292|ORA-01438|ORA-12899|ORA-01401|value too long|violates (?:not-null|foreign key|check) constraint|DataIntegrityViolationException|hibernate\.exception\.ConstraintViolationException|integrity constraint|Data truncat',
+    @('ORA-01400|ORA-02291|ORA-02292|ORA-01438|ORA-12899|ORA-01401|value too long|violates (?:not-null|foreign key|check) constraint|DataIntegrityViolationException|hibernate\.exception\.ConstraintViolationException|integrity constraint|Data truncat|SQLIntegrityConstraintViolationException',
         'DB制約違反',
         'NOT NULL／外部キー／桁数などのテーブル制約に違反するデータを登録／更新しようとしました。',
         'エラーとなった SQL のバインド値とテーブル定義(桁数・必須・外部キー)を確認してください。'),
@@ -938,23 +958,25 @@ $CauseRuleDefs = @(
         'SQL実行タイムアウト',
         'SQL の実行がタイムアウトしました。スロークエリ、インデックス不足、ロック待ち、DB の高負荷が考えられます。',
         '対象 SQL の実行計画と、同時刻の DB 負荷(CPU・待機イベント)を確認してください。'),
-    @('ORA-125\d\d|ORA-12170|ORA-03113|ORA-03114|ORA-03135|ORA-170\d\d|ORA-0103[34]|Communications link failure|The connection attempt failed|SQLRecoverableException|SQLNonTransientConnectionException|SQLTransientConnectionException|JDBCConnectionException|This connection has been closed|Closed Connection|No operations allowed after connection closed|too many connections|remaining connection slots|too many clients|IJ031084|IJ031041|WFLYJCA0091',
-        'DB接続障害',
-        'DB との接続確立に失敗、または接続が切断されました。DB の停止／フェイルオーバー、ネットワーク断、DB 側の最大接続数超過、アイドル接続の切断が考えられます。',
-        'DB(RDS)のイベント・接続数と、データソースの接続検証設定(validation)を確認してください。'),
-    @('IJ000100|IJ000311|IJ000612|IJ000615|IJ000316|IJ03002\d|IJ03004\d|Closing a connection for you|Destroying connection that (?:is not valid|could not be)|connection leak|leak detection',
+    @('SQLRecoverableException|SQLTransientConnectionException|JDBCConnectionException|This connection has been closed|(?-i:Closed Connection)|No operations allowed after connection closed|\bIJ031041|WFLYJCA0091',
+        'DB接続障害', $causeDbDown, $actionDbDown),
+    @('\bIJ000100|\bIJ000311|\bIJ000612|\bIJ000615|\bIJ000316|\bIJ03002\d|\bIJ03004\d|Closing a connection for you|Destroying connection that (?:is not valid|could not be)|connection leak|leak detection',
         'DB接続リーク・接続検証',
         'アプリケーションがクローズしなかった DB 接続を JBoss が強制クローズした、または接続の検証に失敗しました。',
         'スタックトレースの接続取得箇所で close 漏れ(try-with-resources 未使用など)がないか確認してください。'),
-    @('ARJUNA012117|ARJUNA012095|ARJUNA012108|ARJUNA012121|ARJUNA012381|ARJUNA016\d+|TransactionReaper|transaction (?:has )?timed out|Transaction timeout|トランザクション.{0,10}タイムアウト',
+    @('ARJUNA012117|ARJUNA012095|ARJUNA012108|ARJUNA012121|ARJUNA012381|TransactionReaper|transaction (?:has )?timed out|Transaction timeout|トランザクション.{0,10}タイムアウト',
         'トランザクションタイムアウト',
         'トランザクションが設定時間内に完了せず、トランザクションマネージャーにより中断(ロールバック)されました。スロークエリや外部連携の応答遅延が考えられます。',
         'トランザクションタイムアウト設定値と、該当処理内の SQL／外部呼び出しの所要時間を確認してください。'),
-    @('ORA-\d{5}|SQLException|PSQLException|SQLSTATE|SQL Error:|HHH000400|HHH000247|DataAccessException|JDBCException|PersistenceException|SqlExceptionHelper|SQL Warning',
+    @('EntityNotFoundException|ObjectNotFoundException|ObjectRetrievalFailureException|NoResultException|EmptyResultDataAccessException|(?:Data|Record|Resource)NotFoundException',
+        'データ・リソース不存在', $causeNoData, $actionNoData),
+    @('NonUniqueResultException|IncorrectResultSizeDataAccessException|TooManyResultsException',
+        'アプリケーション不具合(想定外データ)', $causeBadData, $actionBadData),
+    @('ORA-\d{5}|SQLException|PSQLException|SQLSTATE|SQL Error:|\bHHH000400|\bHHH000247|DataAccessException|JDBCException|PersistenceException|SqlExceptionHelper|SQL Warning|SQLFeatureNotSupportedException|SQLDataException',
         'DB・SQLエラー(その他)',
         'SQL 実行時に DB からエラー／警告が返却されました。',
         'エラーコード(ORA-xxxxx / SQLSTATE)と対象 SQL、バインド値を確認してください。'),
-    @('RollbackException|TransactionRolledback|UnexpectedRollbackException|HeuristicMixedException|TransactionSystemException|setRollbackOnly|ARJUNA\d+|WFLYTX\d+',
+    @('RollbackException|TransactionRolledback|UnexpectedRollbackException|HeuristicMixedException|TransactionSystemException|setRollbackOnly|ARJUNA\d+|WFLYTX\d+|(?:javax|jakarta)\.transaction\.\w+Exception',
         'トランザクション異常',
         'トランザクションがロールバックされた、またはコミットに失敗しました。処理中の例外や、先行するエラーによる rollback-only 指定が考えられます。',
         '同一スレッド／同時刻の直前のエラーログ(根本原因)を確認してください。'),
@@ -970,15 +992,13 @@ $CauseRuleDefs = @(
         'Salesforceレコードロック競合',
         'Salesforce 上の同一レコード(または親レコード)に対する更新が競合し、行ロックを取得できませんでした。',
         '同一レコード／同一親レコードへの並列更新を避ける、またはリトライ処理を確認してください。'),
-    @('INVALID_FIELD|MALFORMED_QUERY|MALFORMED_ID|INVALID_TYPE|FIELD_CUSTOM_VALIDATION_EXCEPTION|REQUIRED_FIELD_MISSING|INSUFFICIENT_ACCESS|INVALID_CROSS_REFERENCE_KEY|DUPLICATE_VALUE|STRING_TOO_LONG|ENTITY_IS_DELETED|FIELD_INTEGRITY_EXCEPTION|CANNOT_INSERT_UPDATE_ACTIVATE_ENTITY|salesforce|sforce|SOQL',
-        'Salesforce連携エラー',
-        'Salesforce API がエラーを返却しました。項目定義・入力規則・アクセス権限・SOQL の不整合が考えられます。',
-        'Salesforce のエラーコードと対象オブジェクト／項目の定義、連携ユーザーの権限を確認してください。'),
-    @('ThrottlingException|ProvisionedThroughputExceeded|TooManyRequestsException|Rate exceeded|SlowDown|RequestLimitExceeded|Too Many Requests|status(?: code)?[=: ]+429',
+    @('INVALID_FIELD|MALFORMED_QUERY|MALFORMED_ID|INVALID_TYPE|FIELD_CUSTOM_VALIDATION_EXCEPTION|REQUIRED_FIELD_MISSING|INSUFFICIENT_ACCESS|INVALID_CROSS_REFERENCE_KEY|DUPLICATE_VALUE|STRING_TOO_LONG|ENTITY_IS_DELETED|FIELD_INTEGRITY_EXCEPTION|CANNOT_INSERT_UPDATE_ACTIVATE_ENTITY',
+        'Salesforce連携エラー', $causeSf, $actionSf),
+    @('ThrottlingException|ProvisionedThroughputExceeded|TooManyRequestsException|Rate exceeded|(?-i:SlowDown)|reduce your request rate|RequestLimitExceeded|Too Many Requests|status(?: code)?[=: ]+429',
         'APIスロットリング(流量制限)',
         '呼び出し先(AWS サービスまたは外部 API)の流量制限に達しました。',
         '呼び出し頻度、リトライ(バックオフ)設定、サービスクォータを確認してください。'),
-    @('is not authorized to perform|ExpiredToken|InvalidClientTokenId|UnrecognizedClientException|SignatureDoesNotMatch|Unable to load (?:AWS )?credentials|CredentialsProviderException|(?:amazon|aws)\S*AccessDenied',
+    @('is not authorized to perform|ExpiredToken|InvalidClientTokenId|UnrecognizedClientException|SignatureDoesNotMatch|Unable to load (?:AWS )?credentials|CredentialsProviderException|(?:amazon|aws)\S*AccessDenied|(?:amazonaws|awssdk)\S*:\s*Access Denied|Error Code: AccessDenied',
         'AWS認証・権限エラー',
         'AWS API の呼び出しに必要な認証情報または IAM 権限が不足しています。',
         'ECS タスクロールの IAM ポリシーと対象リソースのポリシーを確認してください。'),
@@ -986,7 +1006,7 @@ $CauseRuleDefs = @(
         'AWSサービス呼び出しエラー',
         'AWS サービス(S3 / SQS / DynamoDB / Secrets Manager 等)の呼び出しでエラーが発生しました。',
         'エラーコードと対象リソース名、ネットワーク経路(VPC エンドポイント等)を確認してください。'),
-    @('Broken pipe|Connection reset by peer|ClientAbortException|UT010029|UT000128|UT005013|EofException|ClosedChannelException|An established connection was aborted|AsyncRequestNotUsableException|Remote peer closed|クライアント.{0,10}切断',
+    @('Broken pipe|Connection reset by peer|ClientAbortException|\bUT010029|\bUT000128|\bUT005013|EofException|ClosedChannelException|An established connection was aborted|AsyncRequestNotUsableException|Remote peer closed|クライアント.{0,10}切断',
         'クライアント切断',
         'レスポンス送信前にクライアント(ブラウザ／負荷試験ツール／ALB／呼び出し元 API)が接続を切断しました。クライアント側タイムアウト、ALB のアイドルタイムアウト、試験の強制停止が考えられます。',
         '同時刻のレスポンスタイムと、クライアント・ALB 側のタイムアウト設定を確認してください。'),
@@ -998,15 +1018,19 @@ $CauseRuleDefs = @(
         'SSL/TLSエラー',
         'TLS ハンドシェイクに失敗しました。証明書の期限切れ、信頼されていない証明書、TLS バージョン／暗号スイートの不一致が考えられます。',
         '接続先の証明書と、トラストストアの内容を確認してください。'),
-    @('RejectedExecutionException|UT005071|UT005035|Task \S+ rejected|thread pool (?:is )?(?:exhausted|full)|WFLYEJB0378|WFLYEJB0241|Could not obtain (?:a )?(?:permit|instance)|Thread starvation|no (?:more )?threads? available|stuck thread',
+    @('RejectedExecutionException|\bUT005071|\bUT005035|Task \S+ rejected|thread pool (?:is )?(?:exhausted|full)|WFLYEJB0378|WFLYEJB0241|Could not obtain (?:a )?(?:permit|instance)|Thread starvation|no (?:more )?threads? available|stuck thread',
         'スレッド・同時実行数枯渇',
         'ワーカースレッドまたはインスタンスプールが上限に達し、処理を受け付けられませんでした。高負荷や、後続処理(DB・外部 API)の遅延によるスレッド滞留が考えられます。',
         'スレッドプール設定(task-max-threads 等)と、同時刻のスレッドダンプ／後続処理の応答時間を確認してください。'),
-    @('SocketTimeoutException|Read timed out|connect timed out|ConnectTimeoutException|HttpTimeoutException|TimeoutException|timed out|timeout exceeded|Gateway Time-?out|status(?: code)?[=: ]+504|WFLYCTL0348|タイムアウト',
+    @('Session(?:Timeout|Expired)\w*Exception|session (?:has |is |was )?(?:expired|timed out|invalid)|\bUT000010|InvalidCsrfToken|MissingCsrfToken|CSRF|ViewExpiredException|セッション.{0,10}(?:タイムアウト|切れ|無効)',
+        'セッション切れ・CSRF',
+        'セッションのタイムアウト／無効化、または CSRF トークンの不一致が発生しました。',
+        'セッションタイムアウト値と、タスク間のセッション共有(スティッキーセッション／レプリケーション)設定を確認してください。'),
+    @('SocketTimeoutException|Read timed out|connect timed out|ConnectTimeoutException|HttpTimeoutException|TimeoutException|timed out|timeout exceeded|Gateway Time-?out|status(?: code)?[=: ]+504|タイムアウト',
         'タイムアウト',
         '連携先(他の ECS サービス／外部 API／DB など)からの応答が時間内に返らず、タイムアウトしました。連携先の高負荷・処理遅延やネットワーク遅延が考えられます。',
         '連携先サービスの同時刻のログ・レスポンスタイムと、タイムアウト設定値を確認してください。'),
-    @('Connection refused|ConnectException|NoRouteToHostException|No route to host|Network is unreachable|Failed to connect to|HttpHostConnectException|Connection reset|Bad Gateway|Service Unavailable|status(?: code)?[=: ]+50[23]|ResourceAccessException|I/O error on \w+ request|接続.{0,10}(?:失敗|できません|拒否)',
+    @('Connection refused|ConnectException|NoRouteToHostException|No route to host|Network is unreachable|Failed to connect to|HttpHostConnectException|Connection reset|Bad Gateway|Service Unavailable|status(?: code)?[=: ]+50[23]|ResourceAccessException|I/O error on \w+ request|接続.{0,10}(?:失敗|できません|拒否)|NoHttpResponseException|failed to respond|Connection to \S+ refused',
         '連携先への接続失敗',
         '連携先(他の ECS サービス／外部 API)に接続できませんでした。連携先タスクの停止・再起動、ポート／セキュリティグループの設定誤り、接続先の過負荷が考えられます。',
         '連携先サービスの稼働状況(ECS タスクの起動・停止イベント、ヘルスチェック)と接続先設定を確認してください。'),
@@ -1014,7 +1038,7 @@ $CauseRuleDefs = @(
         'ファイルI/Oエラー',
         'ファイルが存在しない、またはアクセス権限がありません。パス設定の誤りやボリュームのマウント漏れが考えられます。',
         '対象パスの設定値と、コンテナ内のファイル配置・権限を確認してください。'),
-    @('Unauthorized|AuthenticationException|BadCredentials|InvalidTokenException|JwtException|ExpiredJwtException|token (?:has |is )?expired|invalid[_ ]token|Full authentication is required|LoginException|status(?: code)?[=: ]+401|ELY\d+|WFLYSEC\d+|PBOX\d+|認証.{0,10}(?:失敗|エラー)',
+    @('Unauthorized|AuthenticationException|BadCredentials|InvalidTokenException|JwtException|ExpiredJwtException|token (?:has |is )?expired|invalid[_ ]token|Full authentication is required|LoginException|status(?: code)?[=: ]+401|\bELY\d+|WFLYSEC\d+|\bPBOX\d+|認証.{0,10}(?:失敗|エラー)',
         '認証エラー',
         '認証に失敗しました。トークンの期限切れ・不正、資格情報の誤り、未ログイン状態でのアクセスが考えられます。',
         'リクエストの認証情報(トークン有効期限など)と、認証基盤側のログを確認してください。'),
@@ -1022,7 +1046,7 @@ $CauseRuleDefs = @(
         '認可(権限)エラー',
         'アクセス権限のないリソースへのアクセスが拒否されました。ロール設定の不足や不正な URL へのアクセスが考えられます。',
         '対象ユーザーのロール／権限設定とアクセス先 URL を確認してください。'),
-    @('MaxUploadSizeExceededException|SizeLimitExceededException|UT000020|RequestTooBigException|Payload Too Large|status(?: code)?[=: ]+413',
+    @('MaxUploadSizeExceededException|SizeLimitExceededException|\bUT000020|RequestTooBigException|Payload Too Large|status(?: code)?[=: ]+413',
         'リクエストサイズ超過',
         'リクエストボディまたはアップロードファイルのサイズが上限を超えています。',
         'max-post-size 等の上限設定と、送信データのサイズを確認してください。'),
@@ -1030,19 +1054,15 @@ $CauseRuleDefs = @(
         'リクエスト・電文形式不正',
         'リクエストまたは連携先レスポンスの JSON／XML を解析できませんでした。項目の型不一致、想定外の項目、文字コード不正、電文仕様の不整合が考えられます。',
         '該当リクエスト／レスポンスの電文内容とインターフェース仕様を確認してください。'),
-    @('MethodArgumentNotValidException|ConstraintViolationException|web\.bind|validation\.BindException|ValidationException|HV\d{6}|MissingServletRequestParameterException|MethodArgumentTypeMismatchException|MissingRequestHeaderException|TypeMismatchException|validation (?:failed|error)|入力チェック|バリデーション|必須項目',
+    @('MethodArgumentNotValidException|ConstraintViolationException|web\.bind|validation\.BindException|ValidationException|\bHV\d{6}|MissingServletRequestParameterException|MethodArgumentTypeMismatchException|MissingRequestHeaderException|TypeMismatchException|validation (?:failed|error)|入力チェック|バリデーション|必須項目',
         '入力値検証エラー',
         'リクエストパラメーターが入力チェック(必須・桁数・形式)に違反しています。',
         'エラーとなった項目名と送信値(負荷試験シナリオのテストデータ等)を確認してください。'),
-    @('HttpRequestMethodNotSupportedException|HttpMediaTypeNot(?:Supported|Acceptable)Exception|NoHandlerFoundException|NoResourceFoundException|NotAllowedException|NotSupportedException|NotAcceptableException|RESTEASY003210|RESTEASY003650|Request method \S+ (?:is )?not supported|UT005032|status(?: code)?[=: ]+40[456]',
+    @('HttpRequestMethodNotSupportedException|HttpMediaTypeNot(?:Supported|Acceptable)Exception|NoHandlerFoundException|NoResourceFoundException|\b(?:NotAllowed|NotSupported|NotAcceptable)Exception|RESTEASY003210|RESTEASY003650|Request method \S+ (?:is )?not supported|\bUT005032|status(?: code)?[=: ]+40[456]',
         '不正なリクエスト(URL・メソッド)',
         '存在しない URL、または許可されていない HTTP メソッド／Content-Type でリクエストされました。',
         '呼び出し元(クライアント／負荷試験シナリオ)のリクエスト URL・メソッド・ヘッダーを確認してください。'),
-    @('session (?:has |is |was )?(?:expired|timed out|invalid)|UT000010|InvalidCsrfToken|MissingCsrfToken|CSRF|ViewExpiredException|セッション.{0,10}(?:タイムアウト|切れ|無効)',
-        'セッション切れ・CSRF',
-        'セッションのタイムアウト／無効化、または CSRF トークンの不一致が発生しました。',
-        'セッションタイムアウト値と、タスク間のセッション共有(スティッキーセッション／レプリケーション)設定を確認してください。'),
-    @('HttpClientErrorException|WebClientResponseException|RestClientResponseException|NotFoundException|BadRequestException|ClientErrorException|status(?: code)?[=: ]+4\d\d|\b4\d\d (?:Bad Request|Not Found|Conflict|Unprocessable)',
+    @('HttpClientErrorException|WebClientResponseException|RestClientResponseException|\b(?:NotFound|BadRequest|ClientError)Exception|status(?: code)?[=: ]+4\d\d|\b4\d\d (?:Bad Request|Not Found|Conflict|Unprocessable)',
         '連携先API クライアントエラー(4xx)',
         '連携先 API が 4xx 応答を返しました。リクエスト内容の不備や、対象データが連携先に存在しないことが考えられます。',
         '連携先へ送信したリクエスト内容と、連携先サービス側のログを確認してください。'),
@@ -1058,7 +1078,7 @@ $CauseRuleDefs = @(
         'ポート競合',
         '使用しようとしたポートが既に他のプロセスで使用されています。',
         'ポート設定と、同一コンテナ内のプロセス起動状況を確認してください。'),
-    @('WFLYCTL0013|WFLYCTL0186|WFLYCTL0180|WFLYCTL0190|WFLYCTL0412|WFLYSRV0026|WFLYSRV0153|WFLYSRV0021|WFLYUT0022|MSC000001|DeploymentUnitProcessingException|StartException|DeploymentException|WELD-\d+|UnsatisfiedResolutionException|BeanCreationException|UnsatisfiedDependencyException|NoSuchBeanDefinitionException|ApplicationContextException|APPLICATION FAILED TO START|Failed to start service',
+    @('WFLYCTL0013|WFLYCTL0186|WFLYCTL0180|WFLYCTL0190|WFLYCTL0412|WFLYCTL0348|WFLYSRV0026|WFLYSRV0153|WFLYSRV0021|WFLYUT0022|\bMSC000001|DeploymentUnitProcessingException|StartException|DeploymentException|WELD-\d+|UnsatisfiedResolutionException|BeanCreationException|UnsatisfiedDependencyException|NoSuchBeanDefinitionException|ApplicationContextException|APPLICATION FAILED TO START|Failed to start service',
         '起動・デプロイ失敗',
         'JBoss EAP のサービス起動またはアプリケーションのデプロイに失敗しました。設定不備、依存リソース(データソース等)の未起動、DI 定義の不整合が考えられます。',
         '直後に出力されている「Caused by」と WFLYCTL0186 のサービス依存関係レポートを確認してください。'),
@@ -1066,15 +1086,15 @@ $CauseRuleDefs = @(
         '設定不備',
         '必要な設定値(プロパティ／環境変数／メッセージ定義)が見つかりません。',
         'タスク定義の環境変数・Secrets と、設定ファイルの内容を確認してください。'),
-    @('LazyInitializationException|could not initialize proxy|HHH000315|HHH000346|HHH000010',
+    @('LazyInitializationException|could not initialize proxy|\bHHH000315|\bHHH000346|\bHHH000010',
         'Hibernateセッション・遅延ロード',
         'セッション(トランザクション)終了後に遅延ロード対象へアクセスした、またはバッチ／フラッシュ処理で失敗しました。',
         'エンティティの取得タイミング(フェッチ戦略)とトランザクション境界を確認してください。'),
-    @('HHH000104|HHH000444|HHH90003004|applying in memory',
+    @('\bHHH000104|\bHHH000444|\bHHH90003004|applying in memory',
         'Hibernate性能警告',
         'コレクションフェッチとページングの併用等により、DB ではなくメモリ上で絞り込みが行われています。データ量増加時に性能劣化・メモリ逼迫の原因になります。',
         '該当クエリのフェッチ方法(JOIN FETCH とページング)を見直してください。'),
-    @('HHH000100|HHH000179|HHH015007|HHH9000\d+|deprecat|非推奨',
+    @('\bHHH000100|\bHHH000179|\bHHH015007|\bHHH9000\d+|deprecat|非推奨',
         '非推奨機能・設定',
         '非推奨の機能／設定が使用されています。現時点で動作に支障はありませんが、将来のバージョンで削除される可能性があります。',
         'メッセージに示されている代替の機能／設定への移行を検討してください。'),
@@ -1083,13 +1103,14 @@ $CauseRuleDefs = @(
         'null のオブジェクトに対してメソッド呼び出し／フィールド参照を行いました。想定外のデータ(DB 値・連携先レスポンスの欠落)や初期化漏れが考えられます。',
         'スタックトレース先頭の自アプリケーションのクラス・行番号と、その時点の入力データを確認してください。'),
     @('ClassCastException|NumberFormatException|ArrayIndexOutOfBounds|IndexOutOfBounds|ArithmeticException|DateTimeParseException|ParseException|NoSuchElementException|ConcurrentModificationException|UnsupportedOperationException|NegativeArraySizeException',
-        'アプリケーション不具合(想定外データ)',
-        '想定外の値・形式・件数のデータを処理した際に例外が発生しました。入力チェック漏れやデータ不整合が考えられます。',
-        'スタックトレース先頭の自アプリケーションのクラス・行番号と、処理対象データを確認してください。'),
+        'アプリケーション不具合(想定外データ)', $causeBadData, $actionBadData),
     @('IllegalArgumentException|IllegalStateException',
         '不正な引数・状態',
         'メソッドに不正な引数が渡された、またはオブジェクトが処理可能な状態ではありませんでした。',
         'メッセージとスタックトレースから呼び出し元の処理と入力値を確認してください。'),
+    # Salesforce という語だけでは、タイムアウト・接続失敗・アプリケーションの例外と区別できないため、上のルールに一致しない場合に使う
+    @('salesforce|sforce|SOQL',
+        'Salesforce連携エラー', $causeSf, $actionSf),
     @('slow query|SlowQuery|long[- ]running|took \d+ ?ms|execution time|処理時間.{0,10}超過|遅延',
         '処理遅延',
         '処理時間が閾値を超過しています。スロークエリ、連携先の応答遅延、リソース(CPU・メモリ)逼迫が考えられます。',
@@ -1098,11 +1119,11 @@ $CauseRuleDefs = @(
         'GC負荷',
         'Full GC やメモリ割当失敗が発生しており、ヒープが逼迫しています。応答遅延の原因になります。',
         'GC ログからヒープ使用量の推移を確認し、ヒープサイズまたはメモリ使用量を見直してください。'),
-    @('ISPN\d+|JGRP\d+|jgroups|infinispan|SuspectException|WFLYCLWEB\d+|WFLYCLINF\d+|WFLYCLSV\d+',
+    @('\bISPN\d+|\bJGRP\d+|jgroups|infinispan|SuspectException|WFLYCLWEB\d+|WFLYCLINF\d+|WFLYCLSV\d+',
         'クラスタ・キャッシュ',
         'クラスタ通信(JGroups)／分散キャッシュ(Infinispan)で異常が発生しました。タスクの増減やネットワーク断によるメンバー離脱が考えられます。',
         'ECS タスクの起動・停止イベントと、クラスタメンバー間の通信可否を確認してください。'),
-    @('AMQ\d+|ActiveMQ|JMSException|WFLYMSG\d+',
+    @('\bAMQ\d+|ActiveMQ|JMSException|WFLYMSG\d+',
         'メッセージング',
         'メッセージング(JMS／ActiveMQ)の処理で異常が発生しました。',
         'ブローカーの稼働状況と、キューの滞留・接続設定を確認してください。'),
@@ -1118,7 +1139,7 @@ $CauseRuleDefs = @(
         'EJB呼び出しエラー',
         'EJB メソッドの実行中に例外が発生しました。',
         '続けて出力されているスタックトレースの「Caused by」(根本原因)を確認してください。'),
-    @('UT005023|Exception handling request|Servlet\.service\(\) for servlet|Unhandled exception|Unexpected error|予期(?:しない|せぬ)',
+    @('\bUT005023|Exception handling request|Servlet\.service\(\) for servlet|Unhandled exception|Unexpected error|予期(?:しない|せぬ)',
         'リクエスト処理中の未捕捉例外',
         'リクエスト処理中にアプリケーションで捕捉されなかった例外が発生しました(クライアントには HTTP 500 が返却されます)。',
         '続けて出力されているスタックトレースの「Caused by」(根本原因)と対象 URL を確認してください。'),
@@ -1126,7 +1147,7 @@ $CauseRuleDefs = @(
         'ログ設定',
         'ロギングライブラリの設定／バインディングに関する警告です。通常は業務処理への影響はありません。',
         'ログ設定ファイルとロギングライブラリの重複を確認してください。'),
-    @('WFLY[A-Z]+\d+|UT\d{6}|JBWEB\d+|JBAS\d+|RESTEASY\d+|MSC\d+|XNIO\d+|IJ\d{6}|HHH\d+',
+    @('WFLY[A-Z]+\d+|\bUT\d{6}|\bJBWEB\d+|\bJBAS\d+|RESTEASY\d+|\bMSC\d+|\bXNIO\d+|\bIJ\d{6}|\bHHH\d+',
         'JBoss EAP ミドルウェア(その他)',
         'JBoss EAP／同梱コンポーネントが出力したメッセージです。',
         'メッセージ ID(WFLYxxx / UTxxx 等)で Red Hat ナレッジベースを検索し、発生条件を確認してください。'),
@@ -1134,12 +1155,10 @@ $CauseRuleDefs = @(
         '業務エラー',
         'アプリケーションが業務ルール上のエラーとして検知した事象です。入力内容やデータ状態が業務条件を満たしていません。',
         'メッセージ内容と対象データの状態を確認してください。'),
-    @('存在しません|見つかりません|not found|does not exist|該当(?:データ|なし)',
-        'データ・リソース不存在',
-        '参照しようとしたデータまたはリソースが存在しません。',
-        '対象のキー値と、データの登録状況(試験データの準備状況)を確認してください。'),
-    @('Exception|Error|失敗|異常',
-        '未分類の例外・エラー',
+    @('存在しません|見つかりません|not found|does not exist|該当(?:データ|なし)|NotFoundException',
+        'データ・リソース不存在', $causeNoData, $actionNoData),
+    @('Exception|Error|失敗|異常|エラー|例外',
+        $OtherCauseCategory,
         '定義済みパターンに一致しないエラーです。',
         'メッセージとスタックトレース(詳細列)、同時刻の前後のログを個別に確認してください。')
 )
@@ -1866,10 +1885,14 @@ function Add-SqlRecord {
 }
 
 function Get-EventCause {
-    # エラー／警告の原因を推定し、@(原因分類, 考えられる原因, 推奨対応) を返す (本文で判定できない場合はロガー名で判定する)
+    # エラー／警告の原因を推定し、@(原因分類, 考えられる原因, 推奨対応) を返す
+    # (本文で判定できない場合や、「失敗」「エラー」などの語にしか一致しない場合は、ロガー名で判定する)
     param([string]$Text, [string]$Logger)
     $rule = Find-CauseRule $Text
-    if ($null -eq $rule -and $Logger.Length -gt 0) { $rule = Find-CauseRule $Logger }
+    if ($Logger.Length -gt 0 -and ($null -eq $rule -or $rule.Category -ceq $script:OtherCauseCategory)) {
+        $byLogger = Find-CauseRule $Logger
+        if ($null -ne $byLogger -and ($null -eq $rule -or $byLogger.Category -cne $script:OtherCauseCategory)) { $rule = $byLogger }
+    }
     if ($null -eq $rule) { return $script:DefaultCause }
     $action = $rule.Action
     if ($rule.Category -in 'DB接続障害', 'DB接続プール枯渇', 'DB接続リーク・接続検証', 'SQL実行タイムアウト') {
@@ -4404,6 +4427,7 @@ function Set-GcPauseKind {
         foreach ($pm in $parens) {
             $v = $pm.Groups['v'].Value.Trim()
             if ($sub.Length -eq 0 -and $script:ReGcSubKind.IsMatch($v)) { $sub = $v }
+            elseif ($v.StartsWith('Evacuation Failure: Pinned', [System.StringComparison]::OrdinalIgnoreCase)) { }     # JDK 22 以降: JNI で固定されたリージョンを移動しなかっただけで、空き不足ではない
             elseif ($v.IndexOf('Evacuation Failure', [System.StringComparison]::OrdinalIgnoreCase) -ge 0 -or $v.StartsWith('To-space', [System.StringComparison]::OrdinalIgnoreCase)) {
                 $E.Flags = $E.Flags -bor $script:GF_EVACFAIL
             }
@@ -4634,7 +4658,7 @@ function Read-GcLine {
                         }
                         return
                     }
-                    if ($m.StartsWith('Evacuate Collection Set:', $ord)) {
+                    if ($m.StartsWith('Evacuate Collection Set:', $ord) -or $m.StartsWith('Evacuate Optional Collection Set:', $ord)) {
                         $x = $script:ReGcPhase.Match($m)
                         if ($x.Success) {
                             if (-not $pend.TryGetValue($id, [ref]$p)) { $p = Get-GcPending $id $ticks $up $LineNo }
@@ -4684,7 +4708,7 @@ function Read-GcLine {
                         }
                         return
                     }
-                    if ($m.StartsWith('Merge Heap Roots:', $ord)) {
+                    if ($m.StartsWith('Merge Heap Roots:', $ord) -or $m.StartsWith('Merge Optional Heap Roots:', $ord)) {
                         $x = $script:ReGcPhase.Match($m)
                         if ($x.Success) {
                             if (-not $pend.TryGetValue($id, [ref]$p)) { $p = Get-GcPending $id $ticks $up $LineNo }
@@ -6055,10 +6079,10 @@ function Complete-GcDeep {
     $D.Workers = 0
     $w = ''
     if ($info.Contains('Parallel Workers')) { $w = [string]$info['Parallel Workers'] } elseif ($info.Contains('GC Workers')) { $w = [string]$info['GC Workers'] }
-    $m = [regex]::Match($w, '\d+')
+    $m = [regex]::Match($w, '[0-9]{1,9}')
     if ($m.Success) { $D.Workers = [int]$m.Value }
     $D.CpuAvail = 0
-    $m = [regex]::Match([string]$Jvm.Cpus, '(?<t>\d+) total, (?<a>\d+) available')
+    $m = [regex]::Match([string]$Jvm.Cpus, '(?<t>[0-9]{1,9}) total, (?<a>[0-9]{1,9}) available')
     if ($m.Success) { $D.CpuAvail = [int]$m.Groups['a'].Value }
 }
 
@@ -6620,6 +6644,16 @@ function Get-GcFullGcSummary {
         if ($fc -notmatch 'System\.gc|Heap Dump|Heap Inspection|Diagnostic Command|jcmd') { $explicitOnly = $false }
         $fha = [double]$f[4]
         if (-not [double]::IsNaN($fha) -and ([double]::IsNaN($liveAfter) -or $fha -gt $liveAfter)) { $liveAfter = $fha }
+    }
+    if ($byCause.Count -gt 1) {
+        # 回数の多い順 (同じ回数は先に発生した順) に並べる。グラフの「主な要因」では先頭の 2 件だけを示すため
+        $names = [string[]]@($byCause.Keys)
+        $order = [long[]]::new($names.Length)
+        for ($i = 0; $i -lt $names.Length; $i++) { $order[$i] = $i - 1000000 * [long]$byCause[$names[$i]] }
+        [Array]::Sort($order, $names)
+        $sorted = [ordered]@{}
+        foreach ($name in $names) { $sorted[$name] = $byCause[$name] }
+        $byCause = $sorted
     }
     $sev = $script:SevNote
     # Parallel / Serial: 1 秒以上の停止、または 10 分に 1 回以上の頻度 (ログの期間 ÷ 回数 が 10 分以下) で警告
@@ -7848,6 +7882,7 @@ function Get-GcChartSummaries {
         }
         $notable = New-Object System.Collections.Generic.List[string]
         if ($null -ne $fullInfo) {
+            # (回数の多い順の 2 件)
             $fcList = @($fullInfo.ByCause.Keys | Select-Object -First 2 | ForEach-Object { '{0} {1} 回' -f $_, $fullInfo.ByCause[$_] })
             $notable.Add(('Full 原因: {0}' -f ($fcList -join '・')))
         }
@@ -8403,7 +8438,11 @@ function Get-GcInsights {
             elseif ($Jvm.FullIsNormal) { $dis.Add(('{0} で Full GC が発生しています。停止時間・頻度および前後のヒープ使用量を GC一覧シートで確認してください。' -f $Jvm.Gc)) }
             else { $dis.Add('Full GC が発生しています。GC一覧・GC原因別シートで発生時刻・原因・前後のヒープ使用量を確認してください。') }
         }
-        $act = '原因・時刻は GC停止上位・GC一覧シートを参照してください。Full GC 後のヒープが高い・増加している場合はヒープダンプ (jcmd <pid> GC.heap_dump) で保持しているオブジェクトを確認し、そうでない場合は -XX:InitiatingHeapOccupancyPercent を下げる・-XX:G1ReservePercent を増やす・ヒープを増やすことを検討してください。'
+        # (起動オプションは GC 方式に合わせて示す)
+        $gcTune = ''
+        if ($isG1) { $gcTune = ' -XX:InitiatingHeapOccupancyPercent を下げる・-XX:G1ReservePercent を増やす・' }
+        elseif ($Jvm.Gc.StartsWith('CMS', [System.StringComparison]::Ordinal)) { $gcTune = ' -XX:CMSInitiatingOccupancyFraction を下げる・' }
+        $act = '原因・時刻は GC停止上位・GC一覧シートを参照してください。Full GC 後のヒープが高い・増加している場合はヒープダンプ (jcmd <pid> GC.heap_dump) で保持しているオブジェクトを確認し、そうでない場合は{0}ヒープを増やすことを検討してください。' -f $gcTune
         & $add 'full' 'Full GC と Full GC 後のヒープ' $lv ($ev -join ' ／ ') $thr ($dis -join ' ') $act
     }
 
@@ -8422,7 +8461,10 @@ function Get-GcInsights {
         $dis = '退避 (生存オブジェクトのコピー) 先の空きが不足し、コピーできなかったオブジェクトをその場に残す処理が発生しています。停止が長くなり、続けて Full GC になることがあります。'
         if ($st.HumGc -gt 0) { $dis += (' Humongous の割り当てによる GC が {0:N0} 回あり、巨大オブジェクトがヒープの空きを分断している可能性があります。' -f $st.HumGc) }
         if (-not [double]::IsNaN($d.IhopAvgPct) -and [Math]::Round($d.IhopAvgPct, 12) -ge $R.IhopNotePct) { $dis += (' 並行マーキングの開始時のヒープ使用率が平均 {0}% と高く、開始が遅い可能性があります。' -f (& $fmt $d.IhopAvgPct 1)) }
-        & $add 'evac' '退避失敗 (to-space exhausted / Evacuation Failure)' 3 $ev $thr $dis 'ヒープの拡大、-XX:G1ReservePercent の増加、-XX:InitiatingHeapOccupancyPercent を下げる (マーキングを早く開始する) ことを検討してください。'
+        if ($isG1) { $act = 'ヒープの拡大、-XX:G1ReservePercent の増加、-XX:InitiatingHeapOccupancyPercent を下げる (マーキングを早く開始する) ことを検討してください。' }
+        elseif ($Jvm.Gc.StartsWith('CMS', [System.StringComparison]::Ordinal)) { $act = 'ヒープの拡大、-XX:CMSInitiatingOccupancyFraction を下げる (並行サイクルを早く開始する) ことを検討してください。' }
+        else { $act = 'ヒープの拡大と、Old 領域に残るデータの量 (Full GC 後のヒープ使用量) の確認を検討してください。' }
+        & $add 'evac' '退避失敗 (to-space exhausted / Evacuation Failure)' 3 $ev $thr $dis $act
     }
 
     # ----- 6. Humongous (巨大オブジェクト) -----
@@ -8485,7 +8527,12 @@ function Get-GcInsights {
     # ----- 8. Mixed GC 後のヒープの推移 (メモリリークの指標) -----
     # ルールで最小点数を下げても、回帰には異なる時刻の 2 点以上が必要。
     $minPoints = [Math]::Max(2.0, [Math]::Ceiling([double]$R.MixedLiveMinPoints))
-    $thr = ('Mixed GC の連続が終わった時点のヒープ ({0} 点以上) の回帰直線: 決定係数 {1} 以上 かつ 増加量が最大ヒープの {2}% 以上: 警告 ／ 増加量がしきい値未満でも、このペースで 24 時間以内の記録でしきい値に達する (増加量 5 MB 以上): 注意 (判定に必要な期間が不足) ／ 最大ヒープが不明で増加している (増加量 5 MB 以上): 注意 (判定に必要な情報が不足)' -f $minPoints, (Format-GcPreciseNum $R.MixedLiveR2 2), (Format-GcPreciseNum $R.MixedLiveHeapPct 0))
+    # 増加の兆候とする増加量の下限は、メモリリーク (GC 後ヒープの増加傾向) の判定と同じ値にする (観点によって兆候の有無が食い違わないように)
+    $signFloor = 5.0
+    if ($null -ne $Jvm.Leak) { $signFloor = [double]$Jvm.Leak.SignFloor }
+    $signFloorCmp = [Math]::Round($signFloor, 9)
+    $signFloorText = Format-GcPreciseNum $signFloor 0
+    $thr = ('Mixed GC の連続が終わった時点のヒープ ({0} 点以上) の回帰直線: 決定係数 {1} 以上 かつ 増加量が最大ヒープの {2}% 以上: 警告 ／ 増加量がしきい値未満でも、このペースで 24 時間以内の記録でしきい値に達する (増加量 {3} MB 以上): 注意 (判定に必要な期間が不足) ／ 最大ヒープが不明で増加している (増加量 {3} MB 以上): 注意 (判定に必要な情報が不足)' -f $minPoints, (Format-GcPreciseNum $R.MixedLiveR2 2), (Format-GcPreciseNum $R.MixedLiveHeapPct 0), $signFloorText)
     $mt = $d.MixedTrend
     $mtAction = '増加傾向がある場合は、時間をおいて 2 回ヒープダンプ (jcmd <pid> GC.heap_dump) またはクラスヒストグラム (jcmd <pid> GC.class_histogram) を取得し、増えているオブジェクトを比較してください。'
     if (-not $isG1) {
@@ -8519,22 +8566,22 @@ function Get-GcInsights {
         }
         elseif ($mtRising -and -not $hasHeapMax) {
             # (最大ヒープが不明なため、増加量の割合 (しきい値) を判定できない)
-            if ($incCmp -ge 5) {
+            if ($incCmp -ge $signFloorCmp) {
                 $lv = 1
                 $dis = ('Mixed GC 後のヒープが期間中に {0} MB 増えています (傾き {1} MB/時・決定係数 {2}) が、最大ヒープが不明なため、増加量がしきい値 (最大ヒープの {3}%) 以上かどうかを判断できません (情報不足)。メモリリークの兆候の可能性があるため、起動オプション (-Xmx) を確認のうえ、長時間のログで検証してください。' -f (& $fmt $inc 1), (Format-GcRate $mt.Slope 1), (& $fmt $mt.R2 2), (Format-GcPreciseNum $R.MixedLiveHeapPct 0))
             }
-            else { $dis = ('Mixed GC 後のヒープはわずかに増加していますが (期間中 {0} MB)、増加量が小さく (5 MB 未満)、増加の兆候とはしていません (最大ヒープが不明なため、増加量の割合は判定していません)。' -f (& $fmt $inc 1)) }
+            else { $dis = ('Mixed GC 後のヒープはわずかに増加していますが (期間中 {0} MB)、増加量が小さく ({1} MB 未満)、増加の兆候とはしていません (最大ヒープが不明なため、増加量の割合は判定していません)。' -f (& $fmt $inc 1), $signFloorText) }
         }
         elseif ($mtRising) {
             # (増加量はしきい値未満。このペースでしきい値に達するまでの記録の時間で、兆候かどうかを見る)
             $thrMb = $heapMax * $R.MixedLiveHeapPct / 100
             $toThr = $thrMb / $mt.Slope
-            if ($incCmp -ge 5 -and [Math]::Round($toThr, 9) -le 24) {
+            if ($incCmp -ge $signFloorCmp -and [Math]::Round($toThr, 9) -le 24) {
                 $lv = 1
                 $dis = ('Mixed GC 後のヒープは緩やかに増加しています (傾き {0} MB/時・決定係数 {1})。期間中の増加量 {2} MB (最大ヒープの {3}%) はしきい値 ({4}%) 未満のため警告とはしていませんが、このペースでは約 {5} 時間の記録でしきい値に達するため、メモリリークの兆候の可能性があります (期間不足)。約 {6} 時間以上のログで確認してください。' -f
                     (Format-GcRate $mt.Slope 1), (& $fmt $mt.R2 2), (& $fmt $inc 1), (& $fmt $incPct 1), (Format-GcPreciseNum $R.MixedLiveHeapPct 0), (& $fmt $toThr 1), (& $fmt ([Math]::Ceiling($toThr * 10) / 10) 1))
             }
-            elseif ($incCmp -lt 5) { $dis = ('Mixed GC 後のヒープはわずかに増加していますが (期間中 {0} MB)、増加量が小さく (5 MB 未満)、増加の兆候とはしていません。' -f (& $fmt $inc 1)) }
+            elseif ($incCmp -lt $signFloorCmp) { $dis = ('Mixed GC 後のヒープはわずかに増加していますが (期間中 {0} MB)、増加量が小さく ({1} MB 未満)、増加の兆候とはしていません。' -f (& $fmt $inc 1), $signFloorText) }
             else { $dis = ('Mixed GC 後のヒープはわずかに増加していますが (期間中 {0} MB)、増加量はしきい値未満で、このペースでは 24 時間の記録でもしきい値 (最大ヒープの {1}%) に達しません。' -f (& $fmt $inc 1), (Format-GcPreciseNum $R.MixedLiveHeapPct 0)) }
         }
         elseif ($mt.Slope -gt 0) { $dis = ('Mixed GC 後のヒープは上下の変動が大きく (決定係数 {0})、一定の増加傾向とは判定していません。Full GC・再起動をはさむ場合は、その前後で水準が変わっていないかを GCグラフで確認してください。' -f (& $fmt $mt.R2 2)) }
@@ -8569,9 +8616,7 @@ function Get-GcInsights {
     # ----- 9-2. メモリリーク (GC 後ヒープの増加傾向)。判定は GC所見と同じ (Get-GcLeakAssessment)。判定できない場合は評価不可とし、理由と必要なログを示す -----
     $lk = $Jvm.Leak
     if ($null -ne $lk) {
-        $sfLabel = Format-GcPreciseNum $lk.SignFloor 0
-        $sfDetail = if ([Math]::Round($lk.SignFloor, 9) -gt 5.0) { ('この JVM では {0} MB' -f $sfLabel) } else { ('この JVM では {0} MB' -f $sfLabel) }
-        $thr = ('最後の JVM の起動以降の 10 分ごとの GC 後ヒープの最小値 (8 区間以上・2 時間以上) の回帰直線: 決定係数 R² 0.6 以上・増加量が最大ヒープの 5% (最低 20 MB) 以上: 警告、24 時間以内に最大ヒープの 90% に達するペース: 重大 ／ 区間・期間・増加量が足りないが、傾きが正・R² 0.6 以上・増加量が 5 MB と増加量しきい値の 10% の大きいほう ({0}) 以上で、このペースでは 24 時間以内の記録で増加量がしきい値に達する: 注意 (増加の兆候。判定に必要な情報が不足) ／ 区間・期間が足りず増加の兆候もない: 評価不可 (GC所見と同じ)' -f $sfDetail)
+        $thr = ('最後の JVM の起動以降の 10 分ごとの GC 後ヒープの最小値 (8 区間以上・2 時間以上) の回帰直線: 決定係数 R² 0.6 以上・増加量が最大ヒープの 5% (最低 20 MB) 以上: 警告、24 時間以内に最大ヒープの 90% に達するペース: 重大 ／ 区間・期間・増加量が足りないが、傾きが正・R² 0.6 以上・増加量が 5 MB と増加量しきい値の 10% の大きいほう (この JVM では {0} MB) 以上で、このペースでは 24 時間以内の記録で増加量がしきい値に達する: 注意 (増加の兆候。判定に必要な情報が不足) ／ 区間・期間が足りず増加の兆候もない: 評価不可 (GC所見と同じ)' -f (Format-GcPreciseNum $lk.SignFloor 0))
         $lkDis = $lk.Situation
         if ($lk.Status -ceq 'None') { $lkDis = $lk.Brief }
         $lkAction = $lk.Action
@@ -13279,9 +13324,7 @@ namespace LogAnalysisFast
             if (lines > 0) { sb.Append('\n'); }
             sb.Append(line);
             lines++;
-            // (accesslog の処理は文字列の '<'、tracelog の処理は文字の '<' で探している。PowerShell の処理と同じ比較にする)
-            bool hasLt = IsAccess ? (line.IndexOf("<") >= 0) : (line.IndexOf('<') >= 0);
-            if (hasLt)
+            if (line.IndexOf('<') >= 0)
             {
                 int xo = ReXmlOpen.Matches(line).Count;
                 int xc = ReXmlClose.Matches(line).Count;
@@ -15125,6 +15168,7 @@ namespace LogAnalysisFast
                 {
                     string v = pm.Groups["v"].Value.Trim();
                     if (sub.Length == 0 && ReSubKind.IsMatch(v)) sub = v;
+                    else if (v.StartsWith("Evacuation Failure: Pinned", StringComparison.OrdinalIgnoreCase)) { }
                     else if (v.IndexOf("Evacuation Failure", StringComparison.OrdinalIgnoreCase) >= 0 || v.StartsWith("To-space", StringComparison.OrdinalIgnoreCase)) e.Flags |= FEvacFail;
                     else if (v.Length > 0) causes.Add(v);
                 }
@@ -15470,7 +15514,7 @@ namespace LogAnalysisFast
                         }
                         return true;
                     }
-                    if (m.StartsWith("Evacuate Collection Set:", Ord))
+                    if (m.StartsWith("Evacuate Collection Set:", Ord) || m.StartsWith("Evacuate Optional Collection Set:", Ord))
                     {
                         x = RePhase.Match(m);
                         if (x.Success) { if (!pend.TryGetValue(id, out p)) p = GetPending(id, ticks, up, lineNo); AddPhase(p, PEVAC, x); }
@@ -15514,7 +15558,7 @@ namespace LogAnalysisFast
                         }
                         return true;
                     }
-                    if (m.StartsWith("Merge Heap Roots:", Ord))
+                    if (m.StartsWith("Merge Heap Roots:", Ord) || m.StartsWith("Merge Optional Heap Roots:", Ord))
                     {
                         x = RePhase.Match(m);
                         if (x.Success) { if (!pend.TryGetValue(id, out p)) p = GetPending(id, ticks, up, lineNo); AddPhase(p, PPRE, x); }
@@ -17965,7 +18009,7 @@ try {
                                 if ($aLines -gt 0) { [void]$aSb.Append("`n") }
                                 [void]$aSb.Append($line)
                                 $aLines++
-                                if ($line.IndexOf('<') -ge 0) {
+                                if ($line.IndexOf([char]'<') -ge 0) {
                                     # タグの対応から XML の終わりを判定する
                                     $xo = $ReXmlOpen.Matches($line).Count
                                     $xc = $ReXmlClose.Matches($line).Count
@@ -20288,7 +20332,7 @@ function Write-LogWorkbook {
             if (-not [double]::IsNaN($st.Slope) -and -not [double]::IsNaN($st.R2) -and $st.R2 -ge 0.6) { $trend = $st.Slope }
             # セルごとのスタイル (評価の高い値を強調する)
             $sFull = $S_INT; if ($c[$GcCatFull] -gt 0) { $sFull = $S_INT_ALERT_B }
-            $sTp = $S_DEC2; if (-not [double]::IsNaN($st.Throughput) -and $st.Throughput -lt 95) { $sTp = $S_DEC2_ALERT }
+            $sTp = $S_DEC2; if (-not [double]::IsNaN($st.Throughput) -and [Math]::Round($st.Throughput, 12) -lt 95) { $sTp = $S_DEC2_ALERT }
             $sMax = $S_DEC1; if (-not [double]::IsNaN($st.MaxP) -and $st.MaxP -ge 1000) { $sMax = $S_DEC1_ALERT }
             $sLive = $S_DEC1; if (-not [double]::IsNaN($liveRatio) -and $liveRatio -ge 70) { $sLive = $S_DEC1_ALERT }
             $sFail = $S_INT; if ($fail -gt 0) { $sFail = $S_INT_ALERT_B }
@@ -20601,7 +20645,7 @@ function Write-LogWorkbook {
             $infoV = ('GC 方式: {0}　最大ヒープ: {1}　ログ期間: {2}　総合評価: {3}　主な所見: {4}' -f $initJvm.Gc, (& $heapText $initJvm), (& $periodText $initJvm), (Get-GcAssessText $initJvm), (& $topText $initJvm))
             Write-XlsxRow $sheet 4 @(@{ F = $infoF; V = $infoV }) @($S_UNIT_LABEL) 20
 
-            # 全 JVM × 8 グラフの「読み取れること」「評価」を算出し、各グラフ直下へ INDEX 数式で配置する
+            # 全 JVM × 10 グラフの「読み取れること」「評価」を算出し、各グラフ直下へ INDEX 数式で配置する
             $nCharts = $gcChartDefs.Length
             $gcChartSummaries = New-Object object[] $nJ
             for ($q = 0; $q -lt $nJ; $q++) {
@@ -20893,7 +20937,7 @@ function Write-LogWorkbook {
         )
         $effTopPauses = if ([int]$GcTopPauses -le 0) { 20 } else { [int]$GcTopPauses }
         $note = ('{0} ／ JVM ごとに停止時間の長い上位 {1:N0} 件 (-GcTopPauses) ／ {2:N0} 行' -f $gcScopeNote, $effTopPauses, $tpRows.Count)
-        $note2 = '※ フェーズ (前処理 = Pre Evacuate + Merge Heap Roots / 退避 = Evacuate Collection Set / 後処理 = Post Evacuate / その他 = Other、Full GC の Phase 1～4) は、GC ログに gc+phases の行がある場合だけ表示します。同じ時刻のミドルウェアログ・access_log とあわせて確認してください。'
+        $note2 = '※ フェーズ (前処理 = Pre Evacuate + Merge Heap Roots / 退避 = Evacuate Collection Set (どちらも Optional の分を含む) / 後処理 = Post Evacuate / その他 = Other、Full GC の Phase 1～4) は、GC ログに gc+phases の行がある場合だけ表示します。同じ時刻のミドルウェアログ・access_log とあわせて確認してください。'
         Write-TableSheet -Zip $xlsx -Name $GcSheetTop -Title 'GC 停止上位 (停止時間の長い GC)' -Note $note -NoteIsAlert $false -Columns $cols -Rows $tpRows -Note2 $note2
 
         # --- GC一覧: GC 1 回ごとの詳細 (時刻順) ---
