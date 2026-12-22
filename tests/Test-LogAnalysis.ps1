@@ -296,10 +296,14 @@ continuation NEEDLE
     Assert-Equal '置換済' (Get-TableRow $sheets['SQL一覧'])['パラメーター(?) の置換'] 'SQL のバインド'
     Assert-Equal 'RequestHeaders' (Get-TableRow $sheets['tracelog抽出'])['抽出区分'] 'tracelog'
     Test-HttpSummary $sheets['サマリー']
-    $sqlTextHeader = 'SQL クエリ (パラメーター ? を実値に置き換えた、そのまま実行できる形式)'
+    $sqlTextHeader = 'SQL クエリ (置換済の行は実値を表示、未置換の行は ? が残ります)'
+    Assert-Equal "select id from items where id = '12'" (Get-TableRow $sheets['SQL一覧'])[$sqlTextHeader] '置換済の SQL は実値を表示'
     Assert-Equal 'select 1' (Get-TableRow $sheets['SQL一覧'] 6)[$sqlTextHeader] '短い SQL'
     Assert-Equal "select 'a;  b' from items /* explanation */ where enabled = 1" (Get-TableRow $sheets['SQL一覧'] 7)[$sqlTextHeader] 'リテラル内の区切り・空白と行コメント'
     Assert-Equal '未置換' (Get-TableRow $sheets['SQL一覧'] 8)['パラメーター(?) の置換'] 'ORDER BY の列名とバインド値を区別'
+    $unboundSql = 'select id from items where id = ? order by a, b'
+    Assert-Equal $unboundSql (Get-TableRow $sheets['SQL一覧'] 8)[$sqlTextHeader] '未置換の SQL は ? を保持'
+    Assert-Equal $unboundSql (Get-TableRow $sheets['SQL集計'] 8)['代表ログの SQL クエリ(未置換の行は ? が残ります)'] '未置換の代表 SQL も ? を保持'
     Assert-Equal 'create table audit_log (id integer)' (Get-TableRow $sheets['SQL一覧'] 9)[$sqlTextHeader] 'SQL と明記された DDL'
     $period = $sheets['サマリー'].row | Where-Object { $_.FirstChild.InnerText -eq 'ログの全期間 (参考)' }
     Assert-Equal '2026/11/11 09:30:12 ～ 2026/11/11 10:20:34' $period.c[1].InnerText '全ログの時刻範囲'
@@ -1266,6 +1270,9 @@ continuation NEEDLE
     # 出力カテゴリ選択 (-Section) および GUI 選択・説明表示の検証
     # ------------------------------------------------------------------
     Assert-Equal 8 $OutputSections.Length '出力カテゴリ定義は 8 種類 (メモリリーク調査を含む)'
+    Assert-Equal $true $SectionById['sql'].Description.Contains('未置換の行は ? が残るため、そのまま実行できません') 'GUI の SQL 説明で未置換を区別'
+    $guiHelp = (Get-Help (Join-Path $toolRoot 'Invoke-LogAnalysisGui.ps1')).Description.Text -join ' '
+    Assert-Equal $true ($guiHelp.Contains('ErrorFlag が正常値以外') -and $guiHelp.Contains('CA_ERRORFLG が正常値以外')) 'GUI ヘルプの XML 一覧条件'
     foreach ($sec in $OutputSections) {
         Assert-Equal $true ($sec.Label.Length -gt 0 -and $sec.Sheets.Length -gt 0 -and $sec.Description.Length -gt 0) "カテゴリ $($sec.Id) に名称・シート・説明がある"
     }
@@ -3760,6 +3767,7 @@ CommandLine flags: -XX:+UseParallelGC -XX:MaxHeapSize=2g -XX:InitialHeapSize=512
     # B3: Pre-window access_log (+0800, unparsed, noStatus, old IP) must NOT pollute in-window (+0900, new IP) in C#, PS, or Resume
     $b3Zip = Join-Path $caseDir 'b3-window.zip'
     $b3Acc = [Text.StringBuilder]::new()
+    [void]$b3Acc.AppendLine('broken-before-old-minute')
     for ($i = 0; $i -lt 50; $i++) {
         [void]$b3Acc.AppendLine(('10.9.9.9 - - [02/Dec/2026:10:00:{0:D2} +0800] "GET /old HTTP/1.1" 200 10 "-" "Mozilla/5.0"' -f ($i % 60)))
     }
@@ -3780,6 +3788,15 @@ CommandLine flags: -XX:+UseParallelGC -XX:MaxHeapSize=2g -XX:InitialHeapSize=512
     }
     New-LogZip $b3Zip ([ordered]@{
         'front/logs/intra-api/mid/b3task0001/access_log' = $b3Acc.ToString()
+        # 先頭の 3 行は最初の分に含めない。後から過去の行が来ても、最初に読めた時刻で別掲を判断する。
+        'front/logs/intra-api/mid/b3task0001/access_log.1' = @'
+broken-1
+
+broken-2
+broken-3
+10.3.3.3 - - [03/Dec/2026:10:00:40 +0900] "GET /api HTTP/1.1" 503 10
+10.9.9.9 - - [02/Dec/2026:10:00:00 +0800] "GET /old HTTP/1.1" 200 10
+'@
         'front/logs/intra-api/tracelog-10.3.3.3'         = $b3TrNew.ToString()
         'front/logs/intra-api/tracelog-10.9.9.9'         = $b3TrOld.ToString()
     })
@@ -3792,12 +3809,29 @@ CommandLine flags: -XX:+UseParallelGC -XX:MaxHeapSize=2g -XX:InitialHeapSize=512
     Assert-SameReport $b3Out1 $b3Out2 'B3: 再開後も同一結果'
     $b3Sheets = Read-Report $b3Out1
     Assert-Equal $true $b3Sheets['サマリー'].InnerText.Contains('時刻を認識できない行は 0 行で、リクエスト数に含めていません。HTTP ステータスを読み取れない行は 0 行です。') 'B3: 期間外の未解析・ステータスなし行が混入しない'
+    Assert-Equal $true $b3Sheets['サマリー'].InnerText.Contains('ファイル先頭で時刻がない 3 行は、対象期間の未解析件数に含めていません') '最初の時刻が期間内のファイルだけ先頭行数を別掲'
     Assert-Equal $true $b3Sheets['ECS突合せ'].InnerText.Contains('タイムゾーン +0900') 'B3: 期間外 +0800 に汚染されず +0900 を維持'
     Assert-Equal $true $b3Sheets['ECS突合せ'].InnerText.Contains('CpuReserved, MemoryUtilized, MemoryReserved') 'ECS突合せ: Logs Insights クエリに CpuReserved/MemoryReserved を含む'
     $b3TaskRows = @((Get-SheetRows $b3Sheets['ECS突合せ']).ToArray() | Where-Object { $_['E'] -eq 'b3task0001' -and $_['F'] -eq '10.3.3.3' })
     Assert-Equal $true ($b3TaskRows.Count -ge 1) 'B3: 期間内 IP (10.3.3.3) のみでタスク対応付け (期間外 10.9.9.9 に汚染されない)'
     # R10: Task finding text includes JMeter /healthcheck exception
     Assert-Equal $true $b3Sheets['タスク負荷分散'].InnerText.Contains('ただし JMeter の User-Agent の /healthcheck はリクエストに含め、この件数には含めていません') 'R10: タスク所見に JMeter の /healthcheck 例外を明記'
+
+    $b3Resume = (& $analyzer -ZipPath $b3Zip -OutputPath $b3Out2 -WorkPath $b3Work -KeepWork -Section core, task, mwaccess -AnalysisStart '2026-12-03 10:01' 6>&1 | Out-String)
+    Assert-Equal $true $b3Resume.Contains('解析済み (読み飛ばし)') '期間だけ変更した場合は再開可能'
+    $laterSummary = (Read-Report $b3Out2)['サマリー'].InnerText
+    Assert-Equal $true $laterSummary.Contains('時刻を認識できない行は 0 行') '期間外に移った先頭行は未解析数に含めない'
+    Assert-Equal $false $laterSummary.Contains('ファイル先頭で時刻がない') '期間外に移った先頭行は別掲もしない'
+
+    $untimedZip = Join-Path $caseDir 'access-untimed.zip'
+    New-LogZip $untimedZip ([ordered]@{
+        'front/logs/api/mid/one/access_log' = "broken-1`n`nbroken-2`n"
+        'front/logs/api/mid/one/access_log.1' = "10.3.3.3 - - [03/Dec/2026:14:18:40 +0900] `"GET /api HTTP/1.1`" 200 10`nbroken-3`n"
+    })
+    [void](& $analyzer -ZipPath $untimedZip -OutputPath $report -Section core, task -AnalysisStart '2026-12-03 14:18')
+    $untimedSummary = (Read-Report $report)['サマリー'].InnerText
+    Assert-Equal $true $untimedSummary.Contains('時刻を認識できない行は 3 行') '全行時刻なしの 2 行と直前の分に属する 1 行は報告する'
+    Assert-Equal $false $untimedSummary.Contains('ファイル先頭で時刻がない') '全行時刻なしのファイルは別掲しない'
 
     # P1: ZIP Central Directory fingerprint invalidation on same-length/same-mtime 1-byte content change
     $p1Zip = Join-Path $caseDir 'p1-same-meta.zip'
@@ -3841,6 +3875,15 @@ CommandLine flags: -XX:+UseParallelGC -XX:MaxHeapSize=2g -XX:InitialHeapSize=512
     Invoke-BothModes $p4Zip 'P4: Raw spill parity' @{ Section = @('trace', 'access'); TraceXmlMode = 'Raw'; AccessXmlMode = 'Raw' }
     [void](& $analyzer -ZipPath $p4Zip -OutputPath $p4Out -WorkPath $p4Work -KeepWork -Section trace, access)
     Assert-Equal 0 @(Get-ChildItem -LiteralPath $p4Work -Filter '*.spill' -Force -ErrorAction SilentlyContinue).Count 'P4: -KeepWork でも .spill 一時ファイルが残らない'
+    $existingSpills = @('.xml-access.spill', '.xml-trace.spill')
+    foreach ($name in $existingSpills) { [IO.File]::WriteAllText((Join-Path $p4Work $name), 'preserve') }
+    foreach ($sections in @('trace,access', 'core')) {
+        [void](& $analyzer -ZipPath $p4Zip -OutputPath $p4Out -WorkPath $p4Work -Section $sections)
+        foreach ($name in $existingSpills) {
+            Assert-Equal 'preserve' ([IO.File]::ReadAllText((Join-Path $p4Work $name))) "XML 出力の有無にかかわらず既存ファイルを保護 ($sections / $name)"
+        }
+        Assert-Equal 2 @(Get-ChildItem -LiteralPath $p4Work -Filter '*.spill' -Force).Count '今回作成した XML 一時ファイルだけ削除'
+    }
 
     # R1: JMeter 100x200 + Normal 7x200 + 3x500 -> HTTP 応答 alert highlight, 総合評価 distinguishes JMeter=0 vs Normal=3, 次に確認すること includes MW
     $r1MwZip = Join-Path $caseDir 'r1-mw.zip'

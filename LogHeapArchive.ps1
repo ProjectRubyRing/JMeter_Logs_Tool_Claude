@@ -62,7 +62,7 @@ function Invoke-LogHeapArchiveAnalysis {
     param(
         [AllowEmptyCollection()][object[]]$Entries,
         [AllowEmptyCollection()][object[]]$GcEntries = @(),
-        $PreReadGcByPath = $null,
+        $PreReadGcByEntry = $null,
         [switch]$DeferGcConsistency
     )
     if ($Entries.Length -eq 0) { return }
@@ -142,14 +142,14 @@ function Invoke-LogHeapArchiveAnalysis {
     if ($null -ne $buf) { [Array]::Clear($buf, 0, $buf.Length) }
     if ($DeferGcConsistency) { return }
     # Use the original archived GC lines (or pre-read evidence from Stage 2/3), independent of display filters.
-    $gcClock = Read-LogHeapGcWindows -GcEntries $GcEntries -PreReadGcByPath $PreReadGcByPath
+    $gcClock = Read-LogHeapGcWindows -GcEntries $GcEntries -PreReadGcByEntry $PreReadGcByEntry
     Add-LogHeapGcConsistencyRows -WindowsByTask $gcClock
 }
 
 function Read-LogHeapGcWindows {
     param(
         [AllowEmptyCollection()][object[]]$GcEntries,
-        $PreReadGcByPath = $null
+        $PreReadGcByEntry = $null
     )
     $map = [Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
     if (-not ('JMeterLogHeap.HeapGcClockEvidence' -as [type])) { return ,$map }
@@ -168,16 +168,10 @@ function Read-LogHeapGcWindows {
         $limit = [Math]::Min(64MB, [Math]::Min(128MB - $task.Chars, 512MB - $total))
         if ($task.Files -gt 32 -or $task.Windows.Count -ge 256 -or $limit -le 0) { $task.Incomplete = $true; continue }
         $evidence = $null
-        if ($null -ne $PreReadGcByPath -and $PreReadGcByPath.ContainsKey([string]$file.ZipPath)) {
-            $pre = $PreReadGcByPath[[string]$file.ZipPath]
-            if ($null -ne $pre) {
-                if ($pre.Chars -le $limit) {
-                    $evidence = $pre
-                } else {
-                    # 事前読込の文字数が残り上限を超える場合のみ、上限どおりに未読扱いで再読込する
-                    $evidence = $null
-                }
-            }
+        if ($null -ne $PreReadGcByEntry -and $PreReadGcByEntry.ContainsKey($file.Entry)) {
+            $pre = $PreReadGcByEntry[$file.Entry]
+            # 残り上限を超えた場合は下で上限まで読み直す。
+            if ($null -ne $pre -and $pre.Chars -le $limit) { $evidence = $pre }
         }
         if ($null -eq $evidence) {
             $raw = $null; $stream = $null

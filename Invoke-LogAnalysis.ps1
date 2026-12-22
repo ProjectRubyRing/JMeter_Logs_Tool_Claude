@@ -428,7 +428,7 @@ $MaxCellChars = 32000        # トレース行・XML の生テキストなどを
 $ExcelMaxCellChars = 32767   # 警告メッセージはこれを超えた分を続き列に出力する
 $MaxSheetRows = 1048576       # Excel ワークシートの行数 (タイトル・ヘッダーも含む)
 $FormatSampleLines = 300     # ログ形式の判定に使う先頭行数
-$CkptMagic = 'LGCK20'        # 再開用ファイルの形式識別子 (保存内容を変更した場合は値を変えること)
+$CkptMagic = 'LGCK21'        # 再開用ファイルの形式識別子 (保存内容を変更した場合は値を変えること)
 
 # SQL のパラメーター (?) の置換の状態 (0: ? なし / 1: 実値に置換済 / 2: 実値を特定できないため未置換) の表示名
 $SqlBindLabels = @('-', '置換済', '未置換')
@@ -2488,32 +2488,23 @@ function Add-FlagHourCount {
 function Get-XmlSpillWriter {
     # 異常 XML の生テキスト・展開値をメモリに溜め込まず、作業フォルダーの一時ファイルへ退避するライターを遅延生成する
     param([bool]$IsAccess)
-    if ($IsAccess) {
-        if ($null -eq $script:AccessSpillWriter) {
-            $fs = New-Object System.IO.FileStream($script:AccessSpillPath, [System.IO.FileMode]::Create, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None, 65536)
-            try {
-                $bs = New-Object System.IO.BufferedStream($fs, 65536)
-                $script:AccessSpillWriter = New-Object System.IO.BinaryWriter($bs, $script:Utf8NoBom)
-            }
-            catch {
-                $fs.Dispose()
-                throw
-            }
-        }
-        return $script:AccessSpillWriter
+    if ($IsAccess -and $null -ne $script:AccessSpillWriter) { return $script:AccessSpillWriter }
+    if (-not $IsAccess -and $null -ne $script:TraceXmlSpillWriter) { return $script:TraceXmlSpillWriter }
+
+    # -WorkPath の既存ファイルを上書き・削除しないよう、新規作成できたパスだけを後始末の対象にする。
+    $path = Join-Path $script:workDir ('.xml-' + [IO.Path]::GetRandomFileName() + '.spill')
+    $fs = [IO.FileStream]::new($path, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None, 65536)
+    if ($IsAccess) { $script:AccessSpillPath = $path } else { $script:TraceXmlSpillPath = $path }
+    try {
+        $bs = [IO.BufferedStream]::new($fs, 65536)
+        $writer = [IO.BinaryWriter]::new($bs, $script:Utf8NoBom)
     }
-    if ($null -eq $script:TraceXmlSpillWriter) {
-        $fs = New-Object System.IO.FileStream($script:TraceXmlSpillPath, [System.IO.FileMode]::Create, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None, 65536)
-        try {
-            $bs = New-Object System.IO.BufferedStream($fs, 65536)
-            $script:TraceXmlSpillWriter = New-Object System.IO.BinaryWriter($bs, $script:Utf8NoBom)
-        }
-        catch {
-            $fs.Dispose()
-            throw
-        }
+    catch {
+        $fs.Dispose()
+        throw
     }
-    return $script:TraceXmlSpillWriter
+    if ($IsAccess) { $script:AccessSpillWriter = $writer } else { $script:TraceXmlSpillWriter = $writer }
+    return $writer
 }
 
 function Close-XmlSpillWriters {
@@ -2811,9 +2802,10 @@ function Test-LogFormat {
 #             3 = 検索一致行, 4 = tracelog 抽出行, 5 = accesslog (XML を展開した 1 件),
 #             6 = GC イベント, 7 = JVM の設定 (GC ログ), 8 = 安全点の停止 (GC ログ), 10 = 稼働時間だけの GC ログの時刻の基準,
 #             11 = tracelog の分ごとのタイムスタンプ付きの行数 (タスク負荷分散),
-#             12 = access_log の分ごとのリクエスト数・4xx・5xx・ヘルスチェックと、行に出現する IP アドレス (タスク負荷分散),
+#             12 = access_log の先頭未解析行数・最初の時刻の分と、分ごとのリクエスト数・4xx・5xx・ヘルスチェック・時差・未解析行数・IP 標本,
 #             13 = tracelog の XML 1 件 (ErrorFlag + 展開した項目),
 #             14 = MW アクセスログ (access_log) の集約レコード (区分 × 時間帯 × 送信元IP × ステータス),
+#             15 = ヒープ診断の GC 照合に使う ZIP エントリごとの記録区間と集計値,
 #             9 = 終端 (行数, 開始時刻, 終了時刻, 備考)
 
 function Open-CheckpointWriter {
@@ -3418,10 +3410,10 @@ function Write-HitRecord {
 
 function Write-TaskLoadRecord {
     # タスク負荷分散: 1 ファイル分の分ごとの件数を記録する
-    #   access_log (IsAccess): タイムゾーン一覧, 最初の時刻より前の未解析行数,
+    #   access_log (IsAccess): タイムゾーン一覧, 最初の時刻より前の未解析行数, ファイルで最初に読めた時刻の分,
     #                          分ごとの (リクエスト, 4xx, 5xx, ヘルスチェック, 時差ビットマスク, 未解析行数, ステータス無し行数, IP 標本行数, 分別上位 16 IP)
     #   tracelog            : 分ごとのタイムスタンプ付きの行数
-    param([bool]$IsAccess, $Minutes, $MinIps, $Zones, [int]$UnbucketedUnparsed)
+    param([bool]$IsAccess, $Minutes, $MinIps, $Zones, [int]$UnbucketedUnparsed, [long]$FirstMinute)
     $w = $script:Ckpt
     if ($IsAccess) {
         $w.Write([byte]12)
@@ -3430,6 +3422,7 @@ function Write-TaskLoadRecord {
         $w.Write([int]$zArr.Length)
         foreach ($zv in $zArr) { $w.Write([string]$zv) }
         $w.Write([int]$UnbucketedUnparsed)
+        $w.Write($FirstMinute)
         $w.Write([int]$Minutes.Count)
         foreach ($p in $Minutes.GetEnumerator()) {
             $mk = [long]$p.Key
@@ -3751,6 +3744,7 @@ function Read-Checkpoint {
                 $fZones = [string[]]::new($zn)
                 for ($zi = 0; $zi -lt $zn; $zi++) { $fZones[$zi] = $br.ReadString() }
                 $fUnbucketed = $br.ReadInt32()
+                $firstMinute = $br.ReadInt64()
                 $nMin = $br.ReadInt32()
                 $tl = $null
                 $keptZoneMask = 0
@@ -3771,6 +3765,8 @@ function Read-Checkpoint {
                     $arr[0] += $c0; $arr[1] += $c1; $arr[2] += $c2; $arr[3] += $c3
                     $File.TaskCounts[0] += $c0; $File.TaskCounts[1] += $c1; $File.TaskCounts[2] += $c2; $File.TaskCounts[3] += $c3
                     $keptZoneMask = $keptZoneMask -bor $c4
+                    # 先頭の未解析行は時刻を推定できない。最初に読めた時刻が期間内なら別掲する。
+                    if ($mk -eq $firstMinute) { $tl.LeadingUnparsed += $fUnbucketed }
                     $tl.Unparsed += $c5
                     $tl.NoStatus += $c6
                     $tl.Sampled += $c7
@@ -3791,6 +3787,7 @@ function Read-Checkpoint {
                     }
                 }
                 if ($nMin -eq 0 -and $fUnbucketed -gt 0) {
+                    # ファイル全体に時刻がない場合は従来どおり未解析として報告する。
                     if ($null -eq $tl) { $tl = Get-TaskLoad $File }
                     $tl.Unparsed += $fUnbucketed
                 }
@@ -3923,7 +3920,7 @@ function Read-Checkpoint {
                         $evObj.Windows.Add($wo)
                     }
                 }
-                if ($storeEv) { $script:PreReadHeapGc[[string]$File.ZipPath] = $evObj }
+                if ($storeEv) { $script:PreReadHeapGc[$File.Entry] = $evObj }
             }
             elseif ($tag -eq 9) {
                 $File.Lines = $br.ReadInt32()
@@ -9419,8 +9416,12 @@ function Write-XmlListSheet {
         }
     }
     finally {
-        if ($SpillPath -and [IO.File]::Exists($SpillPath)) {
-            try { [IO.File]::Delete($SpillPath) } catch { }
+        if ($SpillPath) {
+            try {
+                [IO.File]::Delete($SpillPath)
+                if ($IsTraceXml) { $script:TraceXmlSpillPath = '' } else { $script:AccessSpillPath = '' }
+            }
+            catch { } # 最後に Remove-XmlSpillFiles で再試行する
         }
     }
     if ($r -eq $headerRow) {
@@ -9936,7 +9937,7 @@ function Get-TaskLoad {
             Files = (New-Object System.Collections.Generic.List[object])
             Min = (New-Object 'System.Collections.Generic.Dictionary[long,int[]]')
             Zones = (New-Object System.Collections.Generic.List[string])
-            Unparsed = 0; NoStatus = 0; Sampled = 0
+            Unparsed = 0; LeadingUnparsed = 0; NoStatus = 0; Sampled = 0
             IpCounts = (New-Object 'System.Collections.Generic.Dictionary[string,int]')
         }
         $script:TaskLoads.Add($key, $tl)
@@ -13647,6 +13648,7 @@ namespace LogAnalysisFast
         public Dictionary<string, long[]> MwAgg = new Dictionary<string, long[]>(StringComparer.Ordinal);
         public List<string> Zones = new List<string>();
         public int Unparsed, UnbucketedUnparsed, Req, MwReq;
+        public long FirstMinute = -1; // 出現順。時刻が前後するログでは FirstTicks (最小値) と異なる
         public long LastTicks = 0, FirstTicks = long.MaxValue, MaxTicks = 0;
 
         // 直前の時刻 (同じ秒の行が続くため、時刻の文字列が同じなら正規表現と変換を省く)
@@ -13928,12 +13930,12 @@ namespace LogAnalysisFast
                 if (minKey == prevMinKey) { cnt = prevMinArr; }
                 else
                 {
+                    if (prevMinArr == null) { FirstMinute = minKey; }
                     if (!TpMin.TryGetValue(minKey, out cnt)) { cnt = new int[8]; TpMin.Add(minKey, cnt); }
                     prevMinKey = minKey; prevMinArr = cnt;
                     prevMinIps = null;
                     TpMinIps.TryGetValue(minKey, out prevMinIps);
                 }
-                if (UnbucketedUnparsed > 0) { cnt[5] += UnbucketedUnparsed; UnbucketedUnparsed = 0; }
                 if (prevZoneMask != 0) { cnt[4] |= prevZoneMask; }
             }
             string ip = T.Unknown;
@@ -15765,7 +15767,8 @@ try {
         foreach ($he in $heapEntries) {
             [void]$heapTaskKeys.Add((Get-LogHeapGcKey $he.Service $he.Log.Container $he.Log.Task))
         }
-        $script:PreReadHeapGc = [System.Collections.Generic.Dictionary[string,object]]::new([System.StringComparer]::Ordinal)
+        # ZIP 内でパスが重複しても、各チェックポイントの GC 記録をそのエントリだけに対応付ける。
+        $script:PreReadHeapGc = [System.Collections.Generic.Dictionary[System.IO.Compression.ZipArchiveEntry,object]]::new()
     }
 
     foreach ($f in $allFiles) {
@@ -15835,6 +15838,7 @@ try {
         }
         $tpPrevTsLen = 0
         $tpPrevZoneMask = 0
+        $tpFirstMinute = [long]-1
         $tpPrevMinKey = [long]-1
         $tpPrevMinArr = $null
         $tpPrevMinIps = $null
@@ -16130,12 +16134,12 @@ try {
                                         $tpCnt = $tpPrevMinArr
                                     }
                                     else {
+                                        if ($null -eq $tpPrevMinArr) { $tpFirstMinute = $tpKey }
                                         if (-not $tpMin.TryGetValue($tpKey, [ref]$tpCnt)) { $tpCnt = New-Object int[] 8; $tpMin.Add($tpKey, $tpCnt) }
                                         $tpPrevMinKey = $tpKey; $tpPrevMinArr = $tpCnt
                                         $tpPrevMinIps = $null
                                         [void]$tpMinIps.TryGetValue($tpKey, [ref]$tpPrevMinIps)
                                     }
-                                    if ($tpUnbucketedUnparsed -gt 0) { $tpCnt[5] += $tpUnbucketedUnparsed; $tpUnbucketedUnparsed = 0 }
                                     if ($tpPrevZoneMask -ne 0) { $tpCnt[4] = $tpCnt[4] -bor $tpPrevZoneMask }
                                 }
                                 $mwIp = $MwUnknownText
@@ -16649,8 +16653,8 @@ try {
             # タスク負荷分散・MW アクセスログ集計
             if ($isTaskAccess -or $isTaskTrace) {
                 if ($null -eq $script:Ckpt) { $script:Ckpt = Open-CheckpointWriter $ckTmp $f '' '' }
-                if ($null -ne $accScan) { Write-TaskLoadRecord $isTaskAccess $accScan.TpMin $accScan.TpMinIps $tpZones $tpUnbucketedUnparsed }
-                else { Write-TaskLoadRecord $isTaskAccess $tpMin $tpMinIps $tpZones $tpUnbucketedUnparsed }
+                if ($null -ne $accScan) { Write-TaskLoadRecord $isTaskAccess $accScan.TpMin $accScan.TpMinIps $tpZones $tpUnbucketedUnparsed $accScan.FirstMinute }
+                else { Write-TaskLoadRecord $isTaskAccess $tpMin $tpMinIps $tpZones $tpUnbucketedUnparsed $tpFirstMinute }
             }
             if ($isMwAccess) {
                 if ($null -eq $script:Ckpt) { $script:Ckpt = Open-CheckpointWriter $ckTmp $f '' '' }
@@ -16666,7 +16670,7 @@ try {
                     try { $hAnchor = [long]$f.Entry.LastWriteTime.DateTime.Ticks } catch { $hAnchor = 0L }
                     $heapGcEv.Finish($hAnchor)
                 }
-                $script:PreReadHeapGc[[string]$f.ZipPath] = $heapGcEv
+                $script:PreReadHeapGc[$f.Entry] = $heapGcEv
                 if ($null -eq $script:Ckpt) { $script:Ckpt = Open-CheckpointWriter $ckTmp $f '' '' }
                 Write-HeapGcClockRecord $heapGcEv
             }
@@ -16732,7 +16736,7 @@ try {
             $script:HeapLeakRows = @(Invoke-LogHeapArchiveAnalysis -Entries $heapEntries.ToArray() -GcEntries $clockSources -DeferGcConsistency)
         }
         else {
-            $script:HeapLeakRows = @(Invoke-LogHeapArchiveAnalysis -Entries $heapEntries.ToArray() -GcEntries $clockSources -PreReadGcByPath $script:PreReadHeapGc)
+            $script:HeapLeakRows = @(Invoke-LogHeapArchiveAnalysis -Entries $heapEntries.ToArray() -GcEntries $clockSources -PreReadGcByEntry $script:PreReadHeapGc)
         }
     }
     if ($resumedCount -gt 0) {
@@ -16785,8 +16789,6 @@ $script:TraceCounts = New-Object int[] ($TraceKeywords.Length)
 $script:TraceTotal = 0
 $script:TraceXmlRowTicks = New-Object System.Collections.Generic.List[long]
 $script:TraceXmlRowOffsets = New-Object System.Collections.Generic.List[long]
-$script:TraceXmlSpillPath = Join-Path $workDir '.xml-trace.spill'
-$script:TraceXmlSpillWriter = $null
 $script:TraceXmlColIndex = New-Object 'System.Collections.Generic.Dictionary[string,int]' ([System.StringComparer]::Ordinal)
 $script:TraceXmlColNames = New-Object System.Collections.Generic.List[string]
 $script:TraceXmlColWidth = New-Object System.Collections.Generic.List[int]
@@ -16798,8 +16800,6 @@ $script:TraceXmlFlagHours = New-Object 'System.Collections.Generic.Dictionary[lo
 $script:TraceXmlFlagValues = New-Object 'System.Collections.Generic.Dictionary[string,long]' ([System.StringComparer]::Ordinal)
 $script:AccessRowTicks = New-Object System.Collections.Generic.List[long]
 $script:AccessRowOffsets = New-Object System.Collections.Generic.List[long]
-$script:AccessSpillPath = Join-Path $workDir '.xml-access.spill'
-$script:AccessSpillWriter = $null
 $script:AccessColIndex = New-Object 'System.Collections.Generic.Dictionary[string,int]' ([System.StringComparer]::Ordinal)
 $script:AccessColNames = New-Object System.Collections.Generic.List[string]     # XML の項目名 (シートの列。出現順)
 $script:AccessColWidth = New-Object System.Collections.Generic.List[int]        # 列幅の目安
@@ -16912,7 +16912,7 @@ foreach ($f in $allFiles) {
 if ($null -ne $script:GcCur -and -not $script:GcCur.Done) { Complete-GcJvm $script:GcCur }
 Close-XmlSpillWriters
 if ($deferHeapGc) {
-    $gcClock = Read-LogHeapGcWindows -GcEntries $clockSources -PreReadGcByPath $script:PreReadHeapGc
+    $gcClock = Read-LogHeapGcWindows -GcEntries $clockSources -PreReadGcByEntry $script:PreReadHeapGc
     $heapGcRows = @(Add-LogHeapGcConsistencyRows -WindowsByTask $gcClock)
     if ($heapGcRows.Length -gt 0) { $script:HeapLeakRows = @($script:HeapLeakRows) + $heapGcRows }
 }
@@ -17659,12 +17659,19 @@ function Get-LogReportNotes {
         $quality.Add(@('読み込み', $readNote, $false))
     }
     else { $quality.Add(@('読み込み', '読み込みエラーはありません。対象ファイルは最後まで読んでいます。', $false)) }
-    $unparsed = 0L; $noStatus = 0L
+    $unparsed = 0L; $leadingUnparsed = 0L; $noStatus = 0L
     foreach ($tl in $script:TaskLoads.Values) {
-        if ($tl.Src -eq 'ACCESS') { $unparsed += [long]$tl.Unparsed; $noStatus += [long]$tl.NoStatus }
+        if ($tl.Src -ne 'ACCESS') { continue }
+        $unparsed += [long]$tl.Unparsed
+        $leadingUnparsed += [long]$tl.LeadingUnparsed
+        $noStatus += [long]$tl.NoStatus
     }
     if ($script:optTask -and $taskAccessFiles.Length -gt 0) {
-        $quality.Add(@('access_log', ('時刻を認識できない行は {0:N0} 行で、リクエスト数に含めていません。HTTP ステータスを読み取れない行は {1:N0} 行です。ステータスがなくても、時刻がある行はリクエスト数に含めています。' -f $unparsed, $noStatus), ($unparsed -gt 0)))
+        $accessNote = ('時刻を認識できない行は {0:N0} 行で、リクエスト数に含めていません。HTTP ステータスを読み取れない行は {1:N0} 行です。ステータスがなくても、時刻がある行はリクエスト数に含めています。' -f $unparsed, $noStatus)
+        if ($leadingUnparsed -gt 0) {
+            $accessNote += (' このほか、ファイル先頭で時刻がない {0:N0} 行は、対象期間の未解析件数に含めていません。' -f $leadingUnparsed)
+        }
+        $quality.Add(@('access_log', $accessNote, ($unparsed -gt 0 -or $leadingUnparsed -gt 0)))
     }
     $cuts = New-Object System.Collections.Generic.List[string]
     foreach ($kc in $kindClasses) {
@@ -19540,7 +19547,7 @@ function Write-LogWorkbook {
         @{ H = '行番号'; W = 9; S = $S_INT; I = 6 },
         @{ H = 'SQL 種別'; W = 10; S = $S_CENTER; I = 7 },
         @{ H = ('パラメーター' + "`n" + '(?) の置換'); W = 13; S = $S_CENTER; I = 9 },
-        @{ H = 'SQL クエリ (パラメーター ? を実値に置き換えた、そのまま実行できる形式)'; W = 150; S = $S_WRAP; I = 8 }
+        @{ H = 'SQL クエリ (置換済の行は実値を表示、未置換の行は ? が残ります)'; W = 150; S = $S_WRAP; I = 8 }
     )
     $bindNote = (' ／ パラメーター (?) の置換: 置換済 {0:N0} 件 (実値を埋めた SQL)・未置換 {1:N0} 件 (? が残っておりそのまま実行不可)' -f $script:SqlBindCounts[1], $script:SqlBindCounts[2])
     $noteAlert = $false
@@ -19566,7 +19573,7 @@ function Write-LogWorkbook {
         @{ H = '最終出力時刻'; W = 23; S = $S_DT; I = 3 },
         @{ H = '出力元 (コンテナ/サービス)'; W = 22; S = $S_WRAP; I = 4 },
         @{ H = '代表ログ (ファイル・行)'; W = 44; S = $S_WRAP; I = 5 },
-        @{ H = ('SQL クエリ' + "`n" + '(代表ログの SQL を実際の値で表示)'); W = 130; S = $S_WRAP; I = 6 }
+        @{ H = ('代表ログの SQL クエリ' + "`n" + '(未置換の行は ? が残ります)'); W = 130; S = $S_WRAP; I = 6 }
     )
     $note = ('{0} ／ {1:N0} 種類 (延べ {2:N0} 件) ／ リテラル値の違いを除いて同一の SQL を集約し、出力回数の多い順に表示 (パラメーター ? を実値に置き換えた SQL は、置き換える前の SQL で集約)' -f $scopeNote, $script:SqlGroups.Count, $script:SqlTotal)
     Write-TableSheet -Zip $xlsx -Name 'SQL集計' -Title 'SQL クエリ集計' -Note $note -NoteIsAlert $false -Columns $cols -Rows $rows -Note2 $script:DatabaseNote

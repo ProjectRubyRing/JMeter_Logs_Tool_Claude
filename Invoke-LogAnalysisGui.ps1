@@ -18,8 +18,8 @@
       - tracelog_XML一覧 / accesslog一覧 の出力上限 (既定: 全件) をそれぞれ選べます (Invoke-LogAnalysis.ps1 の -MaxTraceXmlRows / -MaxAccessRows)。
         候補ごとに、推定行数と処理時間の目安を表示します (Excel の上限 1,048,572 行を超える分は出力しません)。
         行数は対象ファイルの先頭部分の行の密度とファイルサイズから、時間は前回までの実測値 (なければ既定値) から推定します。
-        一覧に出力するのは、tracelog_XML一覧は ErrorFlag が 0 以外、accesslog一覧は CA_ERRORFLG が 0 以外の行だけです
-        (出力上限と推定行数は、その行数についての値です)。
+        tracelog_XML一覧には ErrorFlag が正常値以外の行だけ、accesslog一覧には CA_ERRORFLG が正常値以外の行だけを出力します。
+        タグなし、空、0 を表す十進数、false / none / normal / ok / - は正常として扱います。出力上限と推定行数は異常行に対する値です。
         一覧の条件や出力上限にかかわらず、概要シート (ErrorFlag / CA_ERRORFLG の時間帯別件数分布) は正常な行を含む全件で集計します。
       - [実行] のあとに、サービスごとのタスク・コンテナ・ヒープの割り当てと、配置・Java・DB の前提を確認・変更できます。
         GC ログの設定値を優先し、不明な項目にこの設定を使用します (Invoke-LogAnalysis.ps1 の -ReportConfiguration)。
