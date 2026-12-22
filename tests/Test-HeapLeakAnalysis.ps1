@@ -335,6 +335,17 @@ try {
                 $w.WriteLine("[$day" + "T14:45:00.000+0900][1801.000s]$tail")
             } finally { $w.Dispose() }
         }
+        # 同一パスの ZIP エントリでも、別の GC 記録区間を失わないこと。
+        foreach ($f in $files[0..1]) {
+            [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($z, $f.Path, ('back/logs/intra-api/mid/dup-gc/perf/' + $f.Name))
+        }
+        foreach ($day in '2026-12-16','2026-12-15') {
+            $w = [IO.StreamWriter]::new($z.CreateEntry('back/logs/intra-api/mid/dup-gc/gc.log').Open())
+            try {
+                $w.WriteLine("[$day" + "T14:20:00.000+0900][1.000s]$tail")
+                $w.WriteLine("[$day" + "T14:40:00.000+0900][1201.000s]$tail")
+            } finally { $w.Dispose() }
+        }
         # Dated historic fixture renamed without a timestamp; only HPROF UTC is available.
         [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($z, $dumpFiles[0].Path, 'back/logs/intra-api/mid/header-utc/perf/heap_before.hprof.gz')
         [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($z, $dumpFiles[1].Path, 'back/logs/intra-api/mid/header-utc/perf/heap_after.hprof.gz')
@@ -380,8 +391,15 @@ try {
         if ($raw -notmatch 'GC照合:' -or $raw -notmatch '2026/12/16 14:15:00' -or $raw -notmatch '2026/12/16 05:15:00' -or $raw -notmatch '2026/12/16 05:45:00' -or $raw -match '2026/12/17 05:15:00') {
             throw ('GC evidence missing or incorrect ZIP scope (mode ' + $mode + ')')
         }
+        $wb = [xml]$rbook['xl/workbook.xml']
+        $heapSheet = $wb.workbook.sheets.sheet | Where-Object { $_.GetAttribute('name') -eq 'メモリリーク調査' }
+        $heapXml = [xml]$rbook[('xl/worksheets/sheet' + $heapSheet.GetAttribute('sheetId') + '.xml')]
+        $dupRows = @($heapXml.worksheet.sheetData.row | Where-Object {
+            $_.InnerText.Contains('dup-gc') -and $_.InnerText.Contains('GC照合: 要確認') -and
+            $_.InnerText.Contains('2026/12/15 14:20:00') -and $_.InnerText.Contains('2026/12/16 14:40:00')
+        })
+        if ($dupRows.Count -ne 1) { throw "同名の gc.log の記録区間が正しく照合されませんでした ($mode)" }
         if ($mode -eq 'heapleak') {
-            $wb = [xml]$rbook['xl/workbook.xml']
             if (@($wb.workbook.sheets.sheet).Count -ne 1) { throw 'Heap-only GC evidence must not enable GC worksheets' }
         }
     }

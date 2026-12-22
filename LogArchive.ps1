@@ -131,7 +131,7 @@ $OutputSections = @(
         Id          = 'sql'
         Label       = 'SQL クエリ'
         Sheets      = 'SQL一覧 / SQL集計'
-        Description = 'AP/MW ログから SQL を抽出し、パラメーター (?) を実値置換した実行可能形式の一覧と、同一 SQL ごとの回数集計を出力します。'
+        Description = 'AP/MW ログの SQL 一覧と同一 SQL ごとの回数を出力します。置換済の行は実値を表示します。未置換の行は ? が残るため、そのまま実行できません。'
         DefaultCli  = $true
         DefaultGui  = $true
     },
