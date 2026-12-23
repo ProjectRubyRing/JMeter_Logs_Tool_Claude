@@ -1,0 +1,30 @@
+name: Log analysis regressions
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        engine: [powershell, pwsh]
+    defaults:
+      run:
+        shell: ${{ matrix.engine }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Report, C# and PowerShell code paths, GUI selection
+        run: ./tests/Test-LogAnalysis.ps1
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Report, C# and PowerShell code paths
+        shell: pwsh
+        run: ./tests/Test-LogAnalysis.ps1

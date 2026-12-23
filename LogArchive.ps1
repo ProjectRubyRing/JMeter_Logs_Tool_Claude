@@ -99,7 +99,7 @@ $OutputSections = @(
         Id          = 'core'
         Label       = '基本レポート (エラー・警告)'
         Sheets      = 'サマリー / グラフ / AP・MW エラー・警告 (分析・一覧・マージ前) / 対象ファイル'
-        Description = '総合評価・データ品質、期間・集計単位切替グラフ、AP/MW エラー・警告の分析と一覧、対象ファイル一覧を出力します。'
+        Description = '総合評価・データ品質、発生件数のグラフ (集計単位を切り替え可)、AP/MW エラー・警告の分析と一覧、対象ファイル一覧を出力します。'
         DefaultCli  = $true
         DefaultGui  = $true
     },
@@ -107,7 +107,7 @@ $OutputSections = @(
         Id          = 'gc'
         Label       = 'GC 分析'
         Sheets      = 'GC分析 / GC所見 / GC考察 / GCグラフ / GC時系列 / GC停止分析 / GC停止上位 / GC一覧 / GC原因別 / GC解説'
-        Description = 'mid 配下の gc.log* から JVM 別の評価・所見、停止時間・ヒープ推移などの 10 グラフと詳細 (GC考察) を出力します (多ファイル時は所要時間増)。'
+        Description = 'mid 配下の gc.log* から JVM 別の評価・所見、停止時間・ヒープ推移などの 10 グラフと詳細 (GC考察) を出力します (ファイルが多いと時間がかかります)。'
         DefaultCli  = $false
         DefaultGui  = $true
     },
@@ -115,7 +115,7 @@ $OutputSections = @(
         Id          = 'task'
         Label       = 'タスク負荷分散'
         Sheets      = 'タスク負荷分散 / タスク負荷グラフ / タスク負荷時間帯 / ECS突合せ / タスク負荷データ'
-        Description = 'tracelog・MW access_log から ECS タスク別のリクエスト分散・偏り、1 タスク集中時比較グラフ、ECS 突合せ情報を出力します。'
+        Description = 'tracelog・MW access_log から、ECS タスク別のリクエストの分散・偏りと、1 タスクに集中した場合との比較グラフ、ECS メトリクスとの突合せ情報を出力します。'
         DefaultCli  = $true
         DefaultGui  = $true
     },
@@ -155,7 +155,7 @@ $OutputSections = @(
         Id          = 'heapleak'
         Label       = 'メモリリーク調査'
         Sheets      = 'メモリリーク調査'
-        Description = 'perf の jcmd ヒストグラム・HPROF を同じサービス／コンテナ／タスクごとに前後比較します (既定は実行しない)。採取条件は手動確認してください。'
+        Description = 'perf の jcmd ヒストグラム・HPROF を、同じサービス・コンテナ・タスクごとに前後で比較します (既定では実行しません)。前後の採取条件が同じかは、手動で確認してください。'
         DefaultCli  = $false
         DefaultGui  = $false
     }
@@ -327,7 +327,7 @@ $ListDefaultCost = @{
     'access|Raw'    = @{ Parse = 0.31; Out = 0.05 }
 }
 # 行頭の日時 (Invoke-LogAnalysis.ps1 の $ReTs と同じ形式: 先頭のレベル表記・日付なしの時刻のみも含む)
-$ReListLineTime = [regex]::new('^[\s\[]{0,3}(?:[A-Za-z]{3,8}\s*\]?:?\s+\[?)?(?:\d{4}[-/]\d{1,2}[-/]\d{1,2}[T\s]\d{1,2}:\d{2}:\d{2}|\d{1,2}[-\s][A-Za-z]{3}[-\s]\d{4}\s\d{1,2}:\d{2}:\d{2}|\d{2}:\d{2}:\d{2}(?=[\s\].,]))', $archiveRegexOptions)
+$ReListLineTime = [regex]::new('^[\s\[]{0,3}(?:[A-Za-z]{3,8}\s*\]?:?\s+\[?)?(?:[0-9]{4}[-/][0-9]{1,2}[-/][0-9]{1,2}[T\s][0-9]{1,2}:[0-9]{2}:[0-9]{2}|[0-9]{1,2}[-\s][A-Za-z]{3}[-\s][0-9]{4}\s[0-9]{1,2}:[0-9]{2}:[0-9]{2}|[0-9]{2}:[0-9]{2}:[0-9]{2}(?=[\s\].,]))', $archiveRegexOptions)
 # XML の開始タグ (直前が英数字・. の < は List<String> などの型引数として数えない)
 $ReListXmlTag = [regex]::new('(?<![\w.$])<(?:[A-Za-z_][\w.:-]*[\s/>]|\?xml\s)', $archiveRegexOptions)
 
@@ -542,27 +542,28 @@ function Measure-ListRows {
 }
 
 function Format-ListRowBasis {
-    # CLI (-EstimateListTime) と GUI で共用する、候補行数のラベルと根拠の説明
+    # CLI (-EstimateListTime) と GUI で共用する、候補行数のラベルと、数え方の説明 (文)
     # (末尾まで読んだ場合も簡易カウントの「候補行数」であり、本解析の最終出力行数「実数」とは区別する)
     param($Stats)
-    $scopeCaveat = '行頭に日時があり同じ行に XML 開始タグを含む候補行 (一覧に出力するのは、そのうち ErrorFlag / CA_ERRORFLG が正常値以外の行。同じ行にタグがない XML は正常値と同じ扱い)。時刻なし先頭行・継続行開始の XML・対象期間 (開始時刻 ～ 終了時刻) による絞り込みは反映していません'
+    $scope = '候補は、行頭に日時があり、同じ行に XML の開始タグがある行です。一覧に出力するのは、そのうち ErrorFlag / CA_ERRORFLG が異常な行です (同じ行にフラグのタグがない XML は、正常とみなします)。' +
+        '時刻のない行から始まる XML と、対象期間 (開始時刻 ～ 終了時刻) による絞り込みは、この件数に反映していません。'
     if ($Stats.Exact) {
         return [pscustomobject]@{
             Label  = '全ファイル走査済みの候補行数'
-            Detail = ('全ファイルを末尾まで走査して数えた件数 ({0})' -f $scopeCaveat)
+            Detail = '全ファイルを末尾まで読んで数えた件数です。' + $scope
         }
     }
     if ($Stats.HasDensity) {
         $gzNote = ''
-        if ($Stats.HasGzEstimate) { $gzNote = ('。.gz の未読・途中ファイルは圧縮後サイズ × {0:0.#} 倍を展開後サイズと仮定 (展開済みのバイト数を下限とする)' -f $ListGzRatio) }
+        if ($Stats.HasGzEstimate) { $gzNote = ('末尾まで読んでいない .gz ファイルは、圧縮後のサイズの {0:0.#} 倍を展開後のサイズとみなしています (展開済みのサイズがそれより大きい場合は、展開済みのサイズ)。' -f $ListGzRatio) }
         return [pscustomobject]@{
             Label  = '推定候補行数'
-            Detail = ('読めた範囲の展開後バイト密度 × ファイルサイズから推定{0} ({1})' -f $gzNote, $scopeCaveat)
+            Detail = '読んだ範囲の件数と、ファイルサイズから推定した件数です。' + $gzNote + $scope
         }
     }
     return [pscustomobject]@{
         Label  = '根拠不足 (未読あり)'
-        Detail = ('未読ファイル {0:N0} 件に対してサンプリングできたバイトがないため外挿できません ({1})' -f $Stats.UnreadFiles, $scopeCaveat)
+        Detail = ('読んでいないファイルが {0:N0} 件あり、推定に使えるデータがないため、件数を推定できません。' -f $Stats.UnreadFiles) + $scope
     }
 }
 

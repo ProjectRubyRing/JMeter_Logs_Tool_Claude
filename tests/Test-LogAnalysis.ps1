@@ -924,9 +924,9 @@ continuation NEEDLE
     # 一覧に出力するのは ErrorFlag が 0 以外の行だけ (XML は 3 件: ErrorFlag 0 (REQ-OK) は出力しない。List<String> と <init> は XML として数えない)
     Assert-Equal 2 @($rawSheets['tracelog_XML一覧'].row | Where-Object { [int]$_.r -gt 4 }).Count 'tracelog XML の一覧は ErrorFlag が 0 以外の 2 件'
     Assert-Equal $false $rawSheets['tracelog_XML一覧'].InnerText.Contains('REQ-OK') 'tracelog XML: ErrorFlag=0 の行は一覧に出力しない'
-    Assert-Equal $true (Get-CellText $rawSheets['tracelog_XML一覧'] 'A2').Contains('ErrorFlag が正常値以外 (異常) の 2 件のみ出力') 'tracelog XML の注記: 異常のみ出力'
-    Assert-Equal $true (Get-CellText $rawSheets['tracelog_XML一覧'] 'A2').Contains('XML 全 3 行 (異常でない 1 行は出力しません)') 'tracelog XML の注記: 全件数と出力しない件数'
-    Assert-Equal $true (Get-CellText $rawSheets['tracelog_XML一覧'] 'A3').Contains('正常値 (空 (値なし)') 'tracelog XML の注記: 正常値の定義'
+    Assert-Equal $true (Get-CellText $rawSheets['tracelog_XML一覧'] 'A2').Contains('ErrorFlag が異常な 2 件のみ出力') 'tracelog XML の注記: 異常のみ出力'
+    Assert-Equal $true (Get-CellText $rawSheets['tracelog_XML一覧'] 'A2').Contains('XML 全 3 行 (正常な 1 行は出力しません)') 'tracelog XML の注記: 全件数と出力しない件数'
+    Assert-Equal $true (Get-CellText $rawSheets['tracelog_XML一覧'] 'A3').Contains('正常とみなし、出力しません: 値なし、0 を表す数値 (0・00・0.0・-0 など)、false、none、normal、ok、「-」。') 'tracelog XML の注記: 正常とみなす値の定義'
     $txHdrRaw = Get-HeaderCellStyles $rawSheets['tracelog_XML一覧']
     Assert-Equal '38' $txHdrRaw['ErrorFlag(★重要)'] 'ErrorFlag 見出しの強調スタイル'
     Assert-Equal $false $txHdrRaw.ContainsKey('InfraHeader/ReqId') 'Raw モードでは tracelog XML を列展開しない'
@@ -946,8 +946,8 @@ continuation NEEDLE
     Assert-Equal $false $axHdrRaw.ContainsKey('IPADDRESS') 'Raw モードでは CA_ERRORFLG 以外を列展開しない'
     # accesslog は 3 件 (CA_ERRORFLG が 0 / 1 / 0)。一覧に出力するのは CA_ERRORFLG が 0 以外の 1 件だけ
     Assert-Equal 1 @($rawSheets['accesslog一覧'].row | Where-Object { [int]$_.r -gt 4 }).Count 'accesslog の一覧は CA_ERRORFLG が 0 以外の 1 件'
-    Assert-Equal $true (Get-CellText $rawSheets['accesslog一覧'] 'A2').Contains('CA_ERRORFLG が正常値以外 (異常) の 1 件のみ出力') 'accesslog の注記: 異常のみ出力'
-    Assert-Equal $true (Get-CellText $rawSheets['accesslog一覧'] 'A2').Contains('XML 全 3 行 (異常でない 2 行は出力しません)') 'accesslog の注記: 全件数と出力しない件数'
+    Assert-Equal $true (Get-CellText $rawSheets['accesslog一覧'] 'A2').Contains('CA_ERRORFLG が異常な 1 件のみ出力') 'accesslog の注記: 異常のみ出力'
+    Assert-Equal $true (Get-CellText $rawSheets['accesslog一覧'] 'A2').Contains('XML 全 3 行 (正常な 2 行は出力しません)') 'accesslog の注記: 全件数と出力しない件数'
     $axRow1Raw = Get-TableRow $rawSheets['accesslog一覧'] 5
     $axRow2Raw = $axRow1Raw
     $axSt2Raw = Get-TableCellStyles $rawSheets['accesslog一覧'] 5
@@ -1058,7 +1058,7 @@ continuation NEEDLE
 
     # 4) 一覧の出力上限 (-MaxTraceXmlRows / -MaxAccessRows、既定は全件) と概要シート (ErrorFlag / CA_ERRORFLG の時間帯別件数分布。常に全件で集計)
     Assert-Equal 2 @($expSheets['tracelog_XML一覧'].row | Where-Object { [int]$_.r -gt 4 }).Count '既定 (全件): tracelog_XML一覧 は ErrorFlag が 0 以外の全 2 行'
-    Assert-Equal $false (Get-CellText $expSheets['tracelog_XML一覧'] 'A2').Contains('行のみ出力') '既定 (全件): 打ち切りの注意なし'
+    Assert-Equal $false (Get-CellText $expSheets['tracelog_XML一覧'] 'A2').Contains('(上限 -MaxTraceXmlRows') '既定 (全件): 打ち切りの注意なし'
     [void](& $analyzer -ZipPath $featZip -OutputPath $report -WorkPath $featWork -MaxTraceXmlRows 1 -MaxAccessRows 1)
     Test-WorkbookStructure $report
     $limSheets = Read-Report $report
@@ -1072,10 +1072,10 @@ continuation NEEDLE
     Assert-Equal ([array]::IndexOf($limOrder, 'tracelog_XML一覧') + 1) ([array]::IndexOf($limOrder, 'tracelog_XML概要')) 'tracelog_XML概要 は一覧の直後'
     Assert-Equal ([array]::IndexOf($limOrder, 'accesslog一覧') + 1) ([array]::IndexOf($limOrder, 'accesslog概要')) 'accesslog概要 は一覧の直後'
     Assert-Equal 1 @($limSheets['tracelog_XML一覧'].row | Where-Object { [int]$_.r -gt 4 }).Count '-MaxTraceXmlRows 1: 一覧は 1 行'
-    Assert-Equal $true ((Get-CellText $limSheets['tracelog_XML一覧'] 'A2').Contains('ErrorFlag 異常 (正常値以外) の 2 件のうち 1 件のみ出力 (上限 -MaxTraceXmlRows') -and (Get-CellText $limSheets['tracelog_XML一覧'] 'A2').Contains('異常と判定した行のうち出現順の先着 1 件')) '-MaxTraceXmlRows 1: 一覧の注意 (出力対象は ErrorFlag 異常の行)'
+    Assert-Equal $true ((Get-CellText $limSheets['tracelog_XML一覧'] 'A2').Contains('ErrorFlag が異常 (正常値以外) の 2 件のうち 1 件のみ出力 (上限 -MaxTraceXmlRows') -and (Get-CellText $limSheets['tracelog_XML一覧'] 'A2').Contains('異常と判定した行のうち、zip 内の並び順で先に見つかった 1 件を時刻順に並べています')) '-MaxTraceXmlRows 1: 一覧の注意 (出力対象は ErrorFlag 異常の行)'
     Assert-Equal 1 @($limSheets['accesslog一覧'].row | Where-Object { [int]$_.r -gt 4 }).Count '-MaxAccessRows 1: 一覧は 1 行'
     $txOv = @((Get-SheetRows $limSheets['tracelog_XML概要']).ToArray())
-    Assert-Equal $true ((Get-CellText $limSheets['tracelog_XML概要'] 'A2').Contains('一覧シートへの出力は ErrorFlag が正常値以外 (異常) の 2 行のうち 1 行 (出力上限)') -and (Get-CellText $limSheets['tracelog_XML概要'] 'A2').Contains('正常な行を含む全 3 行を集計')) 'tracelog_XML概要: 一覧の条件・上限にかかわらず正常な行を含む全件を集計'
+    Assert-Equal $true ((Get-CellText $limSheets['tracelog_XML概要'] 'A2').Contains('一覧シートには ErrorFlag が異常な 2 行のうち 1 行 (出力上限) だけを出力していますが、') -and (Get-CellText $limSheets['tracelog_XML概要'] 'A2').Contains('正常な行を含む全 3 行を集計')) 'tracelog_XML概要: 一覧の条件・上限にかかわらず正常な行を含む全件を集計'
     $txVal = @{}
     foreach ($row in ($txOv | Where-Object { $_['D'] -eq '正常' -or $_['D'] -eq '異常' })) { $txVal[$row['A']] = $row['B'] + '/' + $row['D'] }
     Assert-Equal '1/正常' $txVal['0'] 'tracelog_XML概要: ErrorFlag=0 は 1 件・正常'
@@ -1499,7 +1499,7 @@ continuation NEEDLE
             if ($reqTrace.MaxTraceXmlRows -ne 0 -or $reqTrace.MaxAccessRows -ne 0) { throw "出力上限の既定が全件 (0) ではありません ($($reqTrace.MaxTraceXmlRows) / $($reqTrace.MaxAccessRows))" }
             $limText = [string]$script:Ui.TraceXmlLimit.SelectedItem
             if (-not $limText.StartsWith('全件 (異常 約 ')) { throw "tracelog_XML一覧 の出力上限の表示が想定外です ($limText)" }
-            if (-not $script:Ui.TraceXmlLimitNote.Text.Contains('対象 1 ファイル・XML 候補 約 1 行のうち、一覧に出力するフラグが正常値以外の行は約 ') -or -not $script:Ui.TraceXmlLimitNote.Text.Contains('全ファイル走査済みの候補行数')) { throw "推定の説明が想定外です ($($script:Ui.TraceXmlLimitNote.Text))" }
+            if (-not $script:Ui.TraceXmlLimitNote.Text.Contains('対象 1 ファイル・XML 候補 約 1 行のうち、フラグが異常で一覧に出力する行は約 ') -or -not $script:Ui.TraceXmlLimitNote.Text.Contains('全ファイル走査済みの候補行数')) { throw "推定の説明が想定外です ($($script:Ui.TraceXmlLimitNote.Text))" }
             Set-ListLimitItems $script:Ui.AccessXmlLimit @([pscustomobject]@{ Limit = [long]0; Text = '全件' }, [pscustomobject]@{ Limit = [long]10000; Text = '10,000 行まで' }) 10000
             $reqLim = Get-RunRequest
             if ($reqLim.MaxAccessRows -ne 10000) { throw "選んだ出力上限が Get-RunRequest に反映されていません ($($reqLim.MaxAccessRows))" }
@@ -1535,6 +1535,41 @@ continuation NEEDLE
         finally {
             $form.Dispose()
             if ($script:Ui.ContainsKey('OwnedFonts')) {
+                foreach ($f in $script:Ui.OwnedFonts) { if ($null -ne $f) { $f.Dispose() } }
+            }
+        }
+
+        # 画面の大きさ (タスクバーを除いた範囲) が違っても、下端のボタンまで収まり、文字が途中で切れないこと。解析がエラーで終わり、状態の表示が長くなった場合も収まること
+        function Get-ClippedText($Parent) {
+            foreach ($c in $Parent.Controls) {
+                if (($c -is [System.Windows.Forms.Label] -or $c -is [System.Windows.Forms.ButtonBase]) -and $c.Text.Length -gt 0) {
+                    $need = $c.GetPreferredSize([System.Drawing.Size]::new($c.Width, 0))
+                    if ($need.Width -gt $c.Width -or $need.Height -gt $c.Height -or $c.Right -gt $Parent.ClientSize.Width -or $c.Bottom -gt $Parent.ClientSize.Height) { $c.Text }
+                }
+                Get-ClippedText $c
+            }
+        }
+        foreach ($size in @('1024x720', '1280x672', '1366x720', '1920x1040')) {
+            $areaWidth, $areaHeight = $size.Split('x') | ForEach-Object { [int]$_ }
+            $form = New-MainForm $ZipFile ([System.Drawing.Rectangle]::new(0, 0, $areaWidth, $areaHeight))
+            try {
+                # テストする PC の画面より大きいフォームは、.NET が画面の大きさまで縮めるため、文字切れは確認しない
+                $need = $form.GetPreferredSize([System.Drawing.Size]::Empty)
+                if ($form.Width -ge $need.Width -and $form.Height -ge $need.Height) {
+                    $clipped = @(Get-ClippedText $form)
+                    if ($clipped.Count -gt 0) { throw "GUI の文字が途中で切れています (作業領域 $size): $($clipped -join ' / ')" }
+                }
+                foreach ($message in @('', ('エラーの内容 ' * 60))) {
+                    $script:State.LastResult = $null
+                    if ($message.Length -gt 0) { $script:State.LastResult = [pscustomobject]@{ Success = $false; Report = $null; Elapsed = [TimeSpan]::Zero; WarningCount = 0; Message = $message } }
+                    Update-StatusArea
+                    $need = $form.GetPreferredSize([System.Drawing.Size]::Empty)
+                    if ($need.Width -gt $areaWidth -or $need.Height -gt $areaHeight) { throw "GUI が作業領域に収まりません ($($need.Width)x$($need.Height) > $size。エラーの内容 $($message.Length) 文字)" }
+                }
+            }
+            finally {
+                $script:State.LastResult = $null
+                $form.Dispose()
                 foreach ($f in $script:Ui.OwnedFonts) { if ($null -ne $f) { $f.Dispose() } }
             }
         }
@@ -1847,9 +1882,9 @@ continuation NEEDLE
         Assert-Equal 2 @($fl['accesslog一覧'].row | Where-Object { [int]$_.r -gt 4 }).Count "フラグ ($mode): accesslog一覧は 1・true の 2 行だけ"
         $flAxStyles = @(5..6 | ForEach-Object { (Get-TableCellStyles $fl['accesslog一覧'] $_)['CA_ERRORFLG'] }) -join ','
         Assert-Equal '39,39' $flAxStyles "フラグ ($mode): 一覧の CA_ERRORFLG は 1・true (異常、赤強調 39)"
-        Assert-Equal $true ((Get-CellText $fl['tracelog_XML一覧'] 'A2').Contains('ErrorFlag が正常値以外 (異常) の 2 件のみ出力')) "フラグ ($mode): 一覧の注記の異常件数"
-        Assert-Equal $true ((Get-CellText $fl['tracelog_XML一覧'] 'A2').Contains('XML 全 8 行 (異常でない 6 行は出力しません)')) "フラグ ($mode): 一覧の注記の全件数"
-        Assert-Equal $true ((Get-CellText $fl['accesslog一覧'] 'A2').Contains('XML 全 4 行 (異常でない 2 行は出力しません)')) "フラグ ($mode): accesslog 一覧の注記の全件数"
+        Assert-Equal $true ((Get-CellText $fl['tracelog_XML一覧'] 'A2').Contains('ErrorFlag が異常な 2 件のみ出力')) "フラグ ($mode): 一覧の注記の異常件数"
+        Assert-Equal $true ((Get-CellText $fl['tracelog_XML一覧'] 'A2').Contains('XML 全 8 行 (正常な 6 行は出力しません)')) "フラグ ($mode): 一覧の注記の全件数"
+        Assert-Equal $true ((Get-CellText $fl['accesslog一覧'] 'A2').Contains('XML 全 4 行 (正常な 2 行は出力しません)')) "フラグ ($mode): accesslog 一覧の注記の全件数"
     }
     $flOv = @((Get-SheetRows $fl['tracelog_XML概要']).ToArray())
     $flVal = @{}
@@ -2675,7 +2710,7 @@ continuation NEEDLE
     Assert-Equal '2' ([string]@($j21Gc | Where-Object { $_['種別'] -eq 'Pause Young (Normal)' })[0]['並列ワーカー数']) 'J21: 退避のワーカー数 (Using 2 workers of 2 for evacuation) は停止のワーカー数'
     $j21LongFind = @((Get-TableRows $j21Rep['GC所見']) | Where-Object { $_['項目'] -eq '停止時間が長い (Young / Mixed GC など)' })
     Assert-Equal 1 $j21LongFind.Count 'J21: 停止時間が長い (Full GC 以外の最大 350 ms) の所見'
-    Assert-Equal $true $j21LongFind[0]['状況 (詳細な説明)'].Contains('G1 の停止時間の目標 (200 ms。ツールの既定値') "J21: 停止時間の目標 (既定 200 ms) を超えた説明 ($($j21LongFind[0]['状況 (詳細な説明)']))"
+    Assert-Equal $true $j21LongFind[0]['状況 (詳細な説明)'].Contains('G1 の停止時間の目標 200 ms (ツールの既定値') "J21: 停止時間の目標 (既定 200 ms) を超えた説明 ($($j21LongFind[0]['状況 (詳細な説明)']))"
     $j21Ins = @{}
     foreach ($r in (Get-TableRows $j21Rep['GC考察'])) { $j21Ins[$r['観点']] = $r }
     Assert-Equal 18 $j21Ins.Count 'J21: GC考察は 18 観点 (メモリリーク (GC 後ヒープの増加傾向) を含む)'
@@ -2700,7 +2735,7 @@ continuation NEEDLE
     Assert-Equal $true $j21Ins['GC の CPU 時間と並列度']['根拠 (GC ログの数値)'].Contains('記録あり 1/2 回') 'J21: 実ワーカー数のない Full GC を並列度の評価から除外'
     Assert-Equal $true $j21Ins['ヒープの構成とサイジング']['根拠 (GC ログの数値)'].Contains('初期 512 MB') 'J21: gc,init の Heap Initial Capacity'
     Assert-Equal '注意' $j21Ins['access_log との突合せ (同じ ECS タスク・同じ区間)']['判定'] 'J21: GC 高負荷区間に 5xx が集中 (注意)'
-    Assert-Equal $true $j21Ins['access_log との突合せ (同じ ECS タスク・同じ区間)']['根拠 (GC ログの数値)'].Contains('5xx 8 (40.00%)') 'J21: 突合せの 5xx 件数・割合'
+    Assert-Equal $true $j21Ins['access_log との突合せ (同じ ECS タスク・同じ区間)']['根拠 (GC ログの数値)'].Contains('5xx 8 件 (40.00%)') 'J21: 突合せの 5xx 件数・割合'
     foreach ($r in $j21Ins.Values) {
         foreach ($col in '根拠 (GC ログの数値)', '判定のしきい値', '考察') {
             Assert-Equal $false ([string]::IsNullOrEmpty($r[$col])) "J21: GC考察 [$($r['観点'])] の $col あり"
@@ -2741,7 +2776,7 @@ continuation NEEDLE
     $corrRep = Read-Report $corrOut
     $corrRow = (Get-TableRows $corrRep['GC考察']) | Where-Object { $_['観点'] -like 'access_log との突合せ*' }
     Assert-Equal '評価不可' $corrRow['判定'] '5xx の比較先にリクエストがない'
-    Assert-Equal $true $corrRow['根拠 (GC ログの数値)'].Contains('5xx 8 (40.00%)') '5xx の比較先がない場合も高負荷側の測定値を表示'
+    Assert-Equal $true $corrRow['根拠 (GC ログの数値)'].Contains('5xx 8 件 (40.00%)') '5xx の比較先がない場合も高負荷側の測定値を表示'
 
 
     # 並行サイクルの開始行あり・終了行のみ・Undo Cycle を混ぜて Full GC との重なりを確認。
@@ -2782,7 +2817,7 @@ continuation NEEDLE
     Assert-Equal $true $j21PsT['停止時間の目標の根拠'].Contains('-GcPauseTargetMs') 'J21: 目標の根拠に指定値と記載'
     # 目標 1,000 ms では Full GC 以外の最大 350 ms は目標以内のため、GC所見・GCグラフに「目標を超えています」(既定値 200 ms との比較) と書かない
     $j21LongFindT = @((Get-TableRows $j21RepT['GC所見']) | Where-Object { $_['項目'] -eq '停止時間が長い (Young / Mixed GC など)' })[0]
-    Assert-Equal $false ($j21LongFindT['状況 (詳細な説明)'].Contains('停止時間の目標 (') -or $j21LongFindT['状況 (詳細な説明)'].Contains('既定値 200 ms')) "J21: -GcPauseTargetMs 1000 では目標超過と書かない ($($j21LongFindT['状況 (詳細な説明)']))"
+    Assert-Equal $false ($j21LongFindT['状況 (詳細な説明)'].Contains('停止時間の目標') -or $j21LongFindT['状況 (詳細な説明)'].Contains('既定値 200 ms')) "J21: -GcPauseTargetMs 1000 では目標超過と書かない ($($j21LongFindT['状況 (詳細な説明)']))"
     # J21: -GcRuleFile でしきい値を変更 (TTSP の注意 100 → 200 ms で良好)・不明な項目は警告・負の値はエラー
     $j21Rule = Join-Path $caseDir 'gc-rules.json'
     [IO.File]::WriteAllText($j21Rule, '{ "TtspNoteMs": 200, "NoSuchRule": 1 }', [Text.UTF8Encoding]::new($true))
@@ -2988,12 +3023,12 @@ continuation NEEDLE
     }
     Assert-Equal '注意' $lkChart['lk-rise']['I'] 'LK: GCグラフ (ヒープ使用量) の評価は増加の兆候で注意'
     Assert-Equal $true ($lkChart['lk-rise']['R'].Contains('判定に必要な情報が不足しているため判定できません') -and $lkChart['lk-rise']['R'].Contains('メモリリークの兆候の可能性があります')) 'LK: GCグラフの評価に判定できない旨と兆候'
-    Assert-Equal $true $lkChart['lk-rise']['J'].Contains('増加傾向 (暫定の回帰。区間・期間が不足のため判定には使わない)') 'LK: GCグラフの読み取りに暫定の回帰直線'
+    Assert-Equal $true $lkChart['lk-rise']['J'].Contains('区間数または期間が足りないため、メモリリークの判定には使わない暫定値です') 'LK: GCグラフの読み取りに暫定の回帰直線'
     Assert-Equal '良好' $lkChart['lk-flat']['I'] 'LK: 判定不可でもヒープ使用量のグラフ (生存データ量) の評価は変えない'
     Assert-Equal $true $lkChart['lk-flat']['R'].Contains('メモリリークの判定: 判定不可 (') "LK: GCグラフの評価に判定不可を明記 ($($lkChart['lk-flat']['R']))"
     Assert-Equal $false (($lkChart.Values | ForEach-Object { $_['J'] + $_['R'] }) -join '').Contains('8 点未満のため算出対象外') 'LK: 「2 時間以上・8 点未満」の誤記を出さない'
     $lkGcOv = Get-OverviewText $lkRep['サマリー'] 'GC'
-    Assert-Equal $true $lkGcOv.Contains('メモリリーク (GC 後ヒープの増加傾向) の判定は、増加傾向あり 1 個、緩やかな増加の兆候があるが判定に必要な情報が不足 2 個、判定に必要な情報が不足して判定不可 3 個です') "LK: サマリーにメモリリークの判定の内訳 ($lkGcOv)"
+    Assert-Equal $true $lkGcOv.Contains('メモリリーク (GC 後ヒープの増加傾向) の判定は、増加傾向あり 1 個、判定不可 (緩やかな増加の兆候あり) 2 個、判定不可 3 個です') "LK: サマリーにメモリリークの判定の内訳 ($lkGcOv)"
     Invoke-BothModes $lkZip 'LK C#/PS 一致 (メモリリークの判定)' @{ Section = @('core', 'gc') }
     # 対象期間 (既定はログの終了日の 0:00 から) の外に同じ JVM の稼働中の GC がある場合は、開始時刻を前にすると判定できる旨を案内する
     $lkWinZip = Join-Path $caseDir 'lk-win.zip'
@@ -3411,7 +3446,7 @@ CommandLine flags: -XX:+UseParallelGC -XX:MaxHeapSize=2g -XX:InitialHeapSize=512
     Assert-Equal $true $cfgSheets['GC考察'].InnerText.Contains('1.25 vCPU') '変更したコンテナ vCPU'
     $cfgRow = (Get-TableRows $cfgSheets['GC一覧']) | Where-Object { $_['ECS タスクID'] -eq 'a' }
     Assert-Equal '50' $cfgRow['使用率(GC 前, %)'] '再開時にも変更後の MAX を分母として計算'
-    Assert-Equal $true $cfgSheets['GC所見'].InnerText.Contains('最大ヒープ (MAX) 1,024 MB') 'GC 所見の補完元'
+    Assert-Equal $true $cfgSheets['GC所見'].InnerText.Contains('最大ヒープ 1,024 MB (構成前提)') 'GC 所見の補完元'
     # 解析条件・総合評価の文に、書式の置換漏れ ({0:N0} など) が残らないこと (タスク負荷分散の解析条件で -f の優先順位により置換されていなかった)
     $cfgSummaryText = $cfgSheets['サマリー'].InnerText
     Assert-Equal '' ([regex]::Match($cfgSummaryText, '\{\d+(?::[^{}]*)?\}').Value) 'サマリーに書式の置換漏れがない'
@@ -3947,12 +3982,12 @@ broken-3
     # GC jvm fast-skip: "Merge Heap Roots" in gc.log must NOT be extracted as SQL
     Assert-Equal $false $r456['SQL一覧'].InnerText.Contains('Merge Heap Roots') 'GC fast-skip: gc.log の Merge Heap Roots を SQL 誤抽出しない'
     # R4: Truncation selection rule
-    Assert-Equal $true (Get-CellText $r456['AP_エラー一覧'] 'A2').Contains('zip 内の出現順で先に見つかった 1 件を表示時に時刻順へ並べたもので、上限到達後のファイル・行は一覧に含まれません') 'R4: AP_エラー一覧の上限注意に選び方を明記'
-    Assert-Equal $true (Get-CellText $r456['accesslog一覧'] 'A2').Contains('異常と判定した行のうち出現順の先着 1 件を表示時に時刻順へ並べたもので、上限到達後のファイル・行は一覧に含まれません') 'R4: accesslog一覧の上限注意に選び方を明記'
-    Assert-Equal $true $r456['サマリー'].InnerText.Contains('zip 内の出現順で先に見つかった先着分') 'R4: サマリーの一覧の上限に選び方を明記'
+    Assert-Equal $true (Get-CellText $r456['AP_エラー一覧'] 'A2').Contains('zip 内の並び順で先に見つかった 1 件を時刻順に並べています (上限に達した後に読み込んだファイル・行は含まれません)') 'R4: AP_エラー一覧の上限注意に選び方を明記'
+    Assert-Equal $true (Get-CellText $r456['accesslog一覧'] 'A2').Contains('異常と判定した行のうち、zip 内の並び順で先に見つかった 1 件を時刻順に並べています (上限に達した後に読み込んだファイル・行は含まれません)') 'R4: accesslog一覧の上限注意に選び方を明記'
+    Assert-Equal $true $r456['サマリー'].InnerText.Contains('zip 内の並び順で先に見つかった行 (XML の一覧では、異常と判定した行のうち先に見つかった行) を時刻順に並べています') 'R4: サマリーの一覧の上限に選び方を明記'
     # R5: No misleading "0 以外" in titles or Summary conditions
-    Assert-Equal 'tracelog XML 一覧 (ErrorFlag が正常値以外の行のみ)' (Get-CellText $r456['tracelog_XML一覧'] 'A1') 'R5: tracelog_XML一覧タイトルは正常値以外'
-    Assert-Equal 'accesslog 一覧 (CA_ERRORFLG が正常値以外の行のみ)' (Get-CellText $r456['accesslog一覧'] 'A1') 'R5: accesslog一覧タイトルは正常値以外'
+    Assert-Equal 'tracelog XML 一覧 (ErrorFlag が異常な行のみ)' (Get-CellText $r456['tracelog_XML一覧'] 'A1') 'R5: tracelog_XML一覧タイトルは異常な行のみ'
+    Assert-Equal 'accesslog 一覧 (CA_ERRORFLG が異常な行のみ)' (Get-CellText $r456['accesslog一覧'] 'A1') 'R5: accesslog一覧タイトルは異常な行のみ'
     Assert-Equal $false $r456['サマリー'].InnerText.Contains('0 以外') 'R5: サマリーに「0 以外」の表記が残らない'
     # R6: SQL condition separates replaced vs unreplaced
     Assert-Equal $true $r456['サマリー'].InnerText.Contains('未置換の行は ? が残っており、そのまま実行できる形ではありません') 'R6: サマリー SQL 条件で未置換は実行不可と明記'
@@ -4023,7 +4058,271 @@ broken-3
     Assert-Equal $true ((Get-TableRows $rGc['GC分析'])[0].Contains('最低スループット(10 分間, %)')) 'R8: GC分析の列見出しは維持'
     # R9: Region chart evaluation compares live data 80% against 70%/85%, not Old 55%
     $r9ChartText = $rGc['GCグラフ'].InnerText
-    Assert-Equal $true ($r9ChartText.Contains('生存データ量 (10 分ごとの GC 後最小値の最大) が最大ヒープの 80.0% で基準 (70% / 85%) を超えています') -and $r9ChartText.Contains('Old 領域は最大 275.0 MB (最大ヒープの 55.0%)')) 'R9: GCグラフ領域評価で生存データ量 80% と Old 最大 55% を区別して表記'
+    Assert-Equal $true ($r9ChartText.Contains('生存データ量 (10 分ごとの GC 後ヒープの最小値のうち、最大の値) が最大ヒープの 80.0% と多くなっています (基準: 70% 以上で警告、85% 以上で重大)') -and $r9ChartText.Contains('Old 領域は最大 275.0 MB (最大ヒープの 55.0%)')) 'R9: GCグラフ領域評価で生存データ量 80% と Old 最大 55% を区別して表記'
+
+    # 原因分類: 規則は上から順に調べて最初に一致したものを使うため、代表的なメッセージと分類の組で、順序や条件の崩れを検出する
+    # (DB に接続できない障害と接続プールの枯渇、HTTP クライアントの接続プールの枯渇、ファイル名などに含まれるメッセージ ID に似た文字列、総称の例外など)
+    $causeTable = @'
+java.lang.ClassNotFoundException: jp.example.Missing => ライブラリ・モジュール不整合
+java.lang.NoClassDefFoundError: jp/example/Foo => ライブラリ・モジュール不整合
+javax.persistence.EntityNotFoundException: Unable to find jp.example.Order with id 12 => データ・リソース不存在
+org.hibernate.ObjectNotFoundException: No row with the given identifier exists: [Order#1] => データ・リソース不存在
+org.springframework.orm.ObjectRetrievalFailureException: Object of class [Order] with identifier [1]: not found => データ・リソース不存在
+javax.persistence.NoResultException: No entity found for query => データ・リソース不存在
+org.springframework.dao.EmptyResultDataAccessException: Incorrect result size: expected 1, actual 0 => データ・リソース不存在
+org.springframework.dao.IncorrectResultSizeDataAccessException: Incorrect result size: expected 1, actual 2 => アプリケーション不具合(想定外データ)
+javax.persistence.NonUniqueResultException: query did not return a unique result: 2 => アプリケーション不具合(想定外データ)
+javax.ws.rs.NotFoundException: HTTP 404 Not Found => 連携先API クライアントエラー(4xx)
+javax.ws.rs.NotFoundException: RESTEASY003210: Could not find resource for full path: http://x/y => 不正なリクエスト(URL・メソッド)
+org.springframework.web.client.HttpClientErrorException$NotFound: 404 Not Found: [no body] => 連携先API クライアントエラー(4xx)
+java.sql.SQLFeatureNotSupportedException: getObject is not supported => DB・SQLエラー(その他)
+javax.transaction.NotSupportedException: BaseTransaction.checkTransactionState - ARJUNA016051 => トランザクション異常
+javax.transaction.NotSupportedException: nested transaction not supported => トランザクション異常
+javax.ws.rs.NotSupportedException: HTTP 415 Unsupported Media Type => 不正なリクエスト(URL・メソッド)
+javax.ws.rs.NotAllowedException: RESTEASY003650: No resource method found for POST => 不正なリクエスト(URL・メソッド)
+org.springframework.web.HttpRequestMethodNotSupportedException: Request method 'POST' not supported => 不正なリクエスト(URL・メソッド)
+session timed out => セッション切れ・CSRF
+jp.example.SessionTimeoutException: セッションがタイムアウトしました => セッション切れ・CSRF
+セッションタイムアウトのためログイン画面へ遷移します => セッション切れ・CSRF
+java.lang.IllegalStateException: UT000010: Session is invalid abc => セッション切れ・CSRF
+java.net.SocketTimeoutException: Read timed out => タイムアウト
+java.util.concurrent.TimeoutException => タイムアウト
+トランザクションがタイムアウトしました => トランザクションタイムアウト
+java.sql.SQLTransientConnectionException: HikariPool-1 - Connection is not available, request timed out after 30000ms. => DB接続プール枯渇
+javax.resource.ResourceException: IJ000453: Unable to get managed connection for java:/DS|Caused by: javax.resource.ResourceException: IJ000655: No managed connections available within configured blocking timeout (30000 [ms]) => DB接続プール枯渇
+javax.resource.ResourceException: IJ000453: Unable to get managed connection for java:/DS|Caused by: javax.resource.ResourceException: IJ031084: Unable to create connection|Caused by: org.postgresql.util.PSQLException: Connection to db.example:5432 refused. Check that the hostname and port are correct|Caused by: java.net.ConnectException: Connection refused => DB接続障害
+org.springframework.jdbc.CannotGetJdbcConnectionException: Failed to obtain JDBC Connection|Caused by: com.mysql.cj.jdbc.exceptions.CommunicationsException: Communications link failure => DB接続障害
+org.hibernate.exception.JDBCConnectionException: Unable to acquire JDBC Connection|Caused by: org.postgresql.util.PSQLException: The connection attempt failed.|Caused by: java.net.SocketTimeoutException: connect timed out => DB接続障害
+java.sql.SQLTransientConnectionException: HikariPool-1 - Connection is not available, request timed out after 30000ms.|Caused by: java.sql.SQLNonTransientConnectionException: Could not connect to address=(host=x) => DB接続障害
+org.postgresql.util.PSQLException: Connection to db.example:5432 refused. Check that the hostname and port are correct and that the postmaster is accepting TCP/IP connections. => DB接続障害
+org.postgresql.util.PSQLException: FATAL: Timed-out waiting to acquire database connection => DB接続障害
+org.postgresql.util.PSQLException: FATAL: sorry, too many clients already => DB接続障害
+org.hibernate.exception.GenericJDBCException: Unable to acquire JDBC Connection => DB接続プール枯渇
+データベース接続に失敗しました => DB接続障害
+DB接続エラー: 接続できません => DB接続障害
+org.postgresql.util.PSQLException: ERROR: canceling statement due to lock timeout => DBロック待ちタイムアウト
+org.postgresql.util.PSQLException: ERROR: canceling statement due to statement timeout => SQL実行タイムアウト
+org.postgresql.util.PSQLException: ERROR: canceling statement due to user request => SQL実行タイムアウト
+org.postgresql.util.PSQLException: ERROR: deadlock detected => DBデッドロック
+com.mysql.cj.jdbc.exceptions.MySQLTransactionRollbackException: Lock wait timeout exceeded; try restarting transaction => DBロック待ちタイムアウト
+com.mysql.cj.jdbc.exceptions.MySQLTransactionRollbackException: Deadlock found when trying to get lock; try restarting transaction => DBデッドロック
+ORA-17006: Invalid column name => DB・SQLエラー(その他)
+ORA-17002: I/O error: Connection reset => DB接続障害
+java.sql.SQLRecoverableException: Closed Connection => DB接続障害
+org.springframework.dao.DataIntegrityViolationException: could not execute statement; Duplicate entry '1' for key => 一意制約違反
+org.postgresql.util.PSQLException: ERROR: relation "orders" does not exist => SQL文法・DBオブジェクト不備
+Salesforce への接続がタイムアウトしました: java.net.SocketTimeoutException: Read timed out => タイムアウト
+jp.example.salesforce.SfClientException: 連携失敗|Caused by: java.net.ConnectException: Connection refused => 連携先への接続失敗
+jp.example.salesforce.SfClientException: x|Caused by: java.lang.NullPointerException => NullPointerException
+Salesforce API エラー: [{"message":"No such column","errorCode":"INVALID_FIELD"}] => Salesforce連携エラー
+Salesforce 連携でエラーが発生しました => Salesforce連携エラー
+[{"message":"Session expired or invalid","errorCode":"INVALID_SESSION_ID"}] => Salesforce認証エラー
+SOQL の実行に失敗しました => Salesforce連携エラー
+org.springframework.web.client.HttpClientErrorException$Unauthorized: 401 Unauthorized: [no body] => 認証エラー
+org.springframework.web.client.HttpClientErrorException$TooManyRequests: 429 Too Many Requests => APIスロットリング(流量制限)
+org.springframework.web.client.HttpServerErrorException$InternalServerError: 500 Internal Server Error => 連携先API サーバーエラー(5xx)
+org.springframework.web.client.HttpServerErrorException$ServiceUnavailable: 503 Service Unavailable => 連携先への接続失敗
+org.springframework.web.client.HttpServerErrorException$GatewayTimeout: 504 Gateway Timeout => タイムアウト
+org.springframework.web.client.ResourceAccessException: I/O error on GET request for "http://x": Connection refused => 連携先への接続失敗
+java.net.UnknownHostException: api.example.internal => 名前解決失敗
+javax.net.ssl.SSLHandshakeException: PKIX path building failed => SSL/TLSエラー
+java.io.IOException: Broken pipe => クライアント切断
+java.net.SocketException: Connection reset => 連携先への接続失敗
+software.amazon.awssdk.services.s3.model.S3Exception: Access Denied (Service: S3, Status Code: 403, Request ID: X) => AWS認証・権限エラー
+com.amazonaws.services.s3.model.AmazonS3Exception: Access Denied (Service: Amazon S3; Status Code: 403; Error Code: AccessDenied; Request ID: X) => AWS認証・権限エラー
+software.amazon.awssdk.services.sqs.model.SqsException: User: arn:aws:sts::1:assumed-role/x is not authorized to perform: sqs:SendMessage => AWS認証・権限エラー
+software.amazon.awssdk.core.exception.SdkClientException: Unable to execute HTTP request: Connect to s3 timed out => AWSサービス呼び出しエラー
+org.springframework.security.access.AccessDeniedException: Access is denied => 認可(権限)エラー
+java.nio.file.AccessDeniedException: /tmp/x => ファイルI/Oエラー
+java.io.FileNotFoundException: /tmp/a.csv (No such file or directory) => ファイルI/Oエラー
+java.nio.file.NoSuchFileException: /tmp/x.csv => ファイルI/Oエラー
+java.util.MissingResourceException: Can't find bundle for base name messages, locale ja => 設定不備
+Could not resolve placeholder 'x.y' in value "${x.y}" => 設定不備
+org.springframework.beans.factory.BeanCreationException: Error creating bean with name 'a' => 起動・デプロイ失敗
+org.hibernate.LazyInitializationException: could not initialize proxy - no Session => Hibernateセッション・遅延ロード
+HHH000104: firstResult/maxResults specified with collection fetch; applying in memory! => Hibernate性能警告
+WFLYEJB0034: EJB Invocation failed on component X for method|java.lang.NullPointerException => NullPointerException
+WFLYEJB0034: EJB Invocation failed on component X for method|jp.example.BizCheckException: 在庫がありません => EJB呼び出しエラー
+UT005023: Exception handling request to /api/x => リクエスト処理中の未捕捉例外
+ARJUNA012117: TransactionReaper::check timeout for TX 0:ffff => トランザクションタイムアウト
+org.springframework.transaction.UnexpectedRollbackException: Transaction silently rolled back => トランザクション異常
+javax.ejb.EJBTransactionRolledbackException: Transaction rolled back => トランザクション異常
+java.lang.OutOfMemoryError: Java heap space => メモリ不足
+java.lang.StackOverflowError => スタックオーバーフロー
+jp.example.BusinessException: 在庫が不足しています => 業務エラー
+対象データが存在しません id=1 => データ・リソース不存在
+slow query detected: took 5300 ms => 処理遅延
+java.lang.IllegalArgumentException: bad => 不正な引数・状態
+java.util.NoSuchElementException: No value present => アプリケーション不具合(想定外データ)
+org.springframework.web.bind.MethodArgumentNotValidException: Validation failed for argument [0] => 入力値検証エラー
+com.fasterxml.jackson.core.JsonParseException: Unexpected character ('<') => リクエスト・電文形式不正
+org.springframework.web.multipart.MaxUploadSizeExceededException: Maximum upload size exceeded => リクエストサイズ超過
+java.util.concurrent.RejectedExecutionException: Task x rejected from y => スレッド・同時実行数枯渇
+org.apache.http.conn.ConnectionPoolTimeoutException: Timeout waiting for connection from pool => HTTP接続プール枯渇
+org.apache.http.NoHttpResponseException: api.example:443 failed to respond => 連携先への接続失敗
+予期しないエラーが発生しました => リクエスト処理中の未捕捉例外
+javax.transaction.RollbackException: ARJUNA016053: Could not commit transaction. => トランザクション異常
+javax.transaction.RollbackException: ARJUNA016102: The transaction is not active! Uid is 0:ffff => トランザクション異常
+WFLYCTL0348: Timeout after [300] seconds waiting for service container stability. Operation will roll back. => 起動・デプロイ失敗
+input000001.csv の取込でエラー => 未分類の例外・エラー
+output000010.csv を出力しました error=0 => 未分類の例外・エラー
+jp.example.OrderNotFoundException => データ・リソース不存在
+jp.example.OrderNotFoundException: 注文が見つかりません id=1 => データ・リソース不存在
+java.sql.SQLIntegrityConstraintViolationException: Column 'x' cannot be null => DB制約違反
+java.sql.SQLIntegrityConstraintViolationException: Duplicate entry '1' for key 'PRIMARY' => 一意制約違反
+org.apache.ibatis.exceptions.TooManyResultsException: Expected one result (or null) to be returned by selectOne(), but found: 2 => アプリケーション不具合(想定外データ)
+RESTEASY004655: Unable to invoke request: org.apache.http.conn.ConnectionPoolTimeoutException: Timeout waiting for connection from pool => HTTP接続プール枯渇
+software.amazon.awssdk.core.exception.SdkClientException: Unable to execute HTTP request: Acquire operation took longer than the configured maximum time. => HTTP接続プール枯渇
+org.apache.tomcat.jdbc.pool.PoolExhaustedException: [main] Timeout: Pool empty. Unable to fetch a connection in 30 seconds => DB接続プール枯渇
+UT005013: An IOException occurred: java.io.IOException: UT000128: Remote peer closed connection before all data could be read => クライアント切断
+UT005071: Undertow request failed HttpServerExchange{ GET /x}: java.util.concurrent.RejectedExecutionException: XNIO007007: Thread is terminating => スレッド・同時実行数枯渇
+UT000020: Connection terminated as request was larger than 10485760 => リクエストサイズ超過
+WFLYCTL0013: Operation ("deploy") failed => 起動・デプロイ失敗
+MSC000001: Failed to start service jboss.deployment.unit.x => 起動・デプロイ失敗
+HHH000342: Could not obtain connection to query metadata : Connection refused => 連携先への接続失敗
+HHH000100: Fail-safe cleanup (collections) => 非推奨機能・設定
+org.springframework.web.client.HttpClientErrorException$BadRequest: 400 Bad Request: [{"message":"x"}] => 連携先API クライアントエラー(4xx)
+連携先 API 呼び出しエラー status=500 => 連携先API サーバーエラー(5xx)
+CSRF トークンが一致しません => セッション切れ・CSRF
+org.postgresql.util.PSQLException: FATAL: password authentication failed for user "app" => DB接続障害
+org.postgresql.util.PSQLException: 接続試行は失敗しました。 => DB接続障害
+db-master.example:5432 への接続が拒絶されました。ホスト名とポート番号が正しいことと、postmaster がTCP/IP接続を受け付けていることを確認してください。 => DB接続障害
+Please reduce your request rate. (Service: Amazon S3; Status Code: 503; Error Code: SlowDown) => APIスロットリング(流量制限)
+処理が slowdown しています 遅延 3 秒 => 処理遅延
+java.lang.UnsupportedOperationException: x => アプリケーション不具合(想定外データ)
+java.lang.NullPointerException: Cannot invoke "x" because "y" is null => NullPointerException
+jp.example.FileNotFoundException: x => ファイルI/Oエラー
+WFLYWELD0001 something => JBoss EAP ミドルウェア(その他)
+UT010094: x => JBoss EAP ミドルウェア(その他)
+例外が発生しました => 未分類の例外・エラー
+処理中にエラーが発生しました => 未分類の例外・エラー
+java.sql.SQLException: Closed Connection => DB接続障害
+Remote peer closed connection => クライアント切断
+開始しました => 未分類
+'@
+    $causeCases = @(foreach ($line in ($causeTable -split "`r?`n")) { $sep = $line.LastIndexOf(' => ', [StringComparison]::Ordinal); , @($line.Substring(0, $sep), $line.Substring($sep + 4)) })
+    $causeLog = [Text.StringBuilder]::new()
+    for ($i = 0; $i -lt $causeCases.Count; $i++) {
+        [void]$causeLog.AppendLine(('2026-12-03 10:{0:00}:{1:00},000 ERROR [app.Case{2:000}] (t) {3}' -f [int][Math]::Floor($i / 60), ($i % 60), $i, $causeCases[$i][0]))
+    }
+    # 全角数字の日付で始まる行 (.NET の \d は全角の数字にも一致する) があっても、時刻のない行として読み、解析を続ける
+    $wideLog = "2026-12-03 10:00:00,000 ERROR [app.Wide] (t) before`n２０２６-１２-０３ １０:００:０１,000 ERROR [app.Wide] (t) wide`n10:00:0２ wide`n2026-12-03 10:00:03,000 ERROR [app.Wide] (t) after`n"
+    $wideAccess = "10.0.0.1 - - [０３/Dec/2026:10:00:00 +0900] `"GET /a HTTP/1.1`" 200 10 5`n10.0.0.1 - - [03/Dec/2026:10:00:01 +0900] `"GET /a HTTP/1.1`" 200 10 5`n"
+
+    # GC: Mixed GC 後の増加の下限 (JVM ごとの値)・Full GC の原因の並び・GC 方式に合わせた対応・新しい JDK の行の形式
+    $gcBase = [datetime]'2026-12-03 10:00:00'
+    function Format-GcLine([datetime]$Time, [string]$Tag, [string]$Text) {
+        return ('[{0:yyyy-MM-ddTHH:mm:ss.fff}+0900][{1:0.000}s][info][{2}] {3}' -f $Time, ($Time - $gcBase).TotalSeconds, $Tag, $Text)
+    }
+    function New-MixedGcLog([int]$HeapMb, [int]$Base, [int]$Rise, [int]$StepSec = 1200) {
+        # StepSec 秒ごとに、並行サイクル → Mixed GC の連続 → Young GC。Mixed GC の終わりのヒープを期間中に Rise MB 増やす
+        $lines = [Collections.Generic.List[string]]::new()
+        $lines.Add((Format-GcLine $gcBase 'gc' 'Using G1'))
+        $lines.Add((Format-GcLine $gcBase 'gc,init' ('Heap Max Capacity: {0}M' -f $HeapMb)))
+        $id = 0
+        for ($k = 0; $k -lt 9; $k++) {
+            $after = [int][Math]::Round($Base + $Rise * $k / 8)
+            foreach ($kind in 'Concurrent Start', 'Prepare Mixed', 'Mixed', 'Normal') {
+                $v = if ($kind -eq 'Mixed') { $after } else { $Base + 20 }
+                $lines.Add((Format-GcLine $gcBase.AddSeconds(300 + $StepSec * $k + 20 * ($id % 4)) 'gc' ('GC({0}) Pause Young ({1}) (G1 Evacuation Pause) {2}M->{3}M({4}M) 20.000ms' -f $id, $kind, ($Base + 60), $v, $HeapMb)))
+                $id++
+            }
+        }
+        return ($lines -join "`n") + "`n"
+    }
+    $gcParallel = [Collections.Generic.List[string]]::new()
+    $gcParallel.Add((Format-GcLine $gcBase 'gc' 'Using Parallel'))
+    $gcParallel.Add((Format-GcLine $gcBase 'gc,init' 'Heap Max Capacity: 1G'))
+    $id = 0
+    foreach ($cause in 'Metadata GC Threshold', 'System.gc()', 'System.gc()', 'Ergonomics', 'Ergonomics', 'Ergonomics') {
+        $gcParallel.Add((Format-GcLine $gcBase.AddMinutes(1 + 5 * $id) 'gc' ('GC({0}) Pause Full ({1}) 700M->400M(1024M) 1200.000ms' -f $id, $cause)))
+        $id++
+    }
+    $gcNew = [Collections.Generic.List[string]]::new()
+    $gcNew.Add((Format-GcLine $gcBase 'gc' 'Using G1'))
+    $id = 0
+    foreach ($text in 'Reaching safepoint: 2000 ns, At safepoint: 300 ns, Total: 5000000 ns',                                                          # JDK 17
+        'Reaching safepoint: 2000 ns, Cleanup: 10 ns, At safepoint: 300 ns, Total: 6000000 ns',                                                        # JDK 21
+        'Reaching safepoint: 2000 ns, Cleanup: 10 ns, At safepoint: 300 ns, Leaving safepoint: 100 ns, Total: 7000000 ns',                              # JDK 21.0.8 以降
+        'Reaching safepoint: 2000 ns, At safepoint: 300 ns, Leaving safepoint: 100 ns, Total: 8000000 ns, Threads: 10 runnable, 100 total') {
+        $gcNew.Add((Format-GcLine $gcBase.AddMinutes(1 + $id) 'safepoint' ('Safepoint "G1CollectForAllocation", Time since last: 1000 ns, ' + $text)))
+        $id++
+    }
+    foreach ($phase in 'Pre Evacuate Collection Set: 1.0ms', 'Merge Heap Roots: 2.0ms', 'Evacuate Collection Set: 30.0ms', 'Merge Optional Heap Roots: 3.0ms',
+        'Evacuate Optional Collection Set: 20.0ms', 'Post Evacuate Collection Set: 4.0ms', 'Other: 5.0ms') {
+        $gcNew.Add((Format-GcLine $gcBase.AddMinutes(10) 'gc,phases' ('GC(0)   ' + $phase)))
+    }
+    $id = 0
+    foreach ($suffix in '', ' (Evacuation Failure: Pinned)', ' (Evacuation Failure: Allocation)', ' (Evacuation Failure: Allocation / Pinned)', ' (Evacuation Failure)') {
+        $gcNew.Add((Format-GcLine $gcBase.AddMinutes(10 + $id) 'gc' ('GC({0}) Pause Young (Mixed) (G1 Evacuation Pause){1} 90M->50M(200M) 65.000ms' -f $id, $suffix)))
+        $id++
+    }
+    $gcNew.Add((Format-GcLine $gcBase.AddMinutes(20) 'gc' 'GC(9) Pause Full (G1 Compaction Pause) 190M->150M(200M) 900.000ms'))
+    $gcCms = 'CommandLine flags: -XX:MaxHeapSize=1073741824 -XX:+UseConcMarkSweepGC' + "`n" +
+        '2026-12-03T10:01:00.000+0900: 60.000: [Full GC (Allocation Failure) 2026-12-03T10:01:00.000+0900: 60.000: [CMS: 600000K->500000K(700000K), 1.2000000 secs] 900000K->500000K(1000000K), [Metaspace: 50000K->50000K(1099776K)], 1.2000000 secs] [Times: user=1.20 sys=0.00, real=1.20 secs]' + "`n"
+    # 5xx の集中: リクエスト数の割合と比べて判定する (2 タスクで均等な場合も、どちらかの 5xx の割合は必ず 50% 以上になる)
+    function New-StatusAccessLog([string[]]$Status) {
+        $sb = [Text.StringBuilder]::new()
+        for ($i = 0; $i -lt $Status.Count; $i++) {
+            [void]$sb.Append(('10.0.0.1 - - [03/Dec/2026:10:{0:00}:{1:00} +0900] "GET /a HTTP/1.1" {2} 10 5' -f [int][Math]::Floor($i / 60), ($i % 60), $Status[$i])).Append("`n")
+        }
+        return $sb.ToString()
+    }
+    $fixZip = Join-Path $caseDir 'review-fixes.zip'
+    New-LogZip $fixZip ([ordered]@{
+        'front/logs/api/application.log'       = $causeLog.ToString()
+        'back/logs/api/wide.log'               = $wideLog
+        'back/logs/api/mid/wide/access_log.log' = $wideAccess
+        'front/logs/api/mid/mix08/gc.log'      = (New-MixedGcLog 2048 500 8 600)      # 24 時間以内に最大ヒープの 5% に達するペースでも、増加量が下限 (10.24 MB) 未満なら良好
+        'front/logs/api/mid/mix16/gc.log'      = (New-MixedGcLog 2048 500 16)
+        'front/logs/api/mid/mixsmall/gc.log'   = (New-MixedGcLog 200 100 6)
+        'front/logs/api/mid/parallel/gc.log'   = ($gcParallel -join "`n") + "`n"
+        'front/logs/api/mid/newjdk/gc.log'     = ($gcNew -join "`n") + "`n"
+        'front/logs/api/mid/cms/gc.log'        = $gcCms
+        'back/logs/even/mid/even1/access_log.log' = (New-StatusAccessLog (@('200') * 188 + @('500') * 52))
+        'back/logs/even/mid/even2/access_log.log' = (New-StatusAccessLog (@('200') * 192 + @('500') * 48))
+        'back/logs/skew/mid/skew1/access_log.log' = (New-StatusAccessLog (@('200') * 210 + @('500') * 30))
+        'back/logs/skew/mid/skew2/access_log.log' = (New-StatusAccessLog (@('200') * 230 + @('500') * 10))
+        'back/logs/codes/mid/code1/access_log.log' = (New-StatusAccessLog @(400..428))
+    })
+    $fixArgs = @{ Section = @('core', 'gc', 'mwaccess', 'task') }
+    Invoke-BothModes $fixZip '原因分類・全角数字・GC の修正' $fixArgs
+    $fixOut = Join-Path $caseDir 'review-fixes.xlsx'
+    [void](& $analyzer -ZipPath $fixZip -OutputPath $fixOut @fixArgs)
+    $fix = Read-Report $fixOut
+    $fixRows = @((Get-TableRows $fix['AP_エラー一覧']) | Where-Object { $_['ロガー'] -like 'app.Case*' } | Sort-Object { $_['ロガー'] })
+    Assert-Equal $causeCases.Count $fixRows.Count '原因分類: 全メッセージを一覧に出力'
+    $causeBad = @(for ($i = 0; $i -lt $causeCases.Count; $i++) {
+            if ($fixRows[$i]['原因分類'] -cne $causeCases[$i][1]) { '[{0}] 期待値 {1} / 実際 {2}' -f $causeCases[$i][0], $causeCases[$i][1], $fixRows[$i]['原因分類'] }
+        })
+    Assert-Equal '' ($causeBad -join "`n") '原因分類: 代表的なメッセージの分類'
+    $wideRows = @((Get-TableRows $fix['AP_エラー一覧']) | Where-Object { $_['ロガー'] -eq 'app.Wide' })
+    Assert-Equal 2 $wideRows.Count '全角数字の日付の行は時刻のある行として扱わない'
+    $fixIns = @{}
+    foreach ($rec in (Get-TableRows $fix['GC考察'])) { $fixIns[$rec['ECS タスクID'] + '|' + $rec['観点']] = $rec }
+    $mixView = 'Mixed GC 後のヒープの推移 (リークの指標)'
+    Assert-Equal '良好,注意,注意' (@('mix08', 'mix16', 'mixsmall' | ForEach-Object { $fixIns["$_|$mixView"]['判定'] }) -join ',') 'I1: Mixed GC 後の増加は JVM ごとの下限以上の場合だけ注意'
+    Assert-Equal $true ($fixIns["mix08|$mixView"]['判定のしきい値'].Contains('増加量 10.24 MB 以上') -and $fixIns["mix08|$mixView"]['考察'].Contains('10.24 MB 未満')) 'I1: 2,048 MB のヒープでは下限 10.24 MB を表示'
+    Assert-Equal $true $fixIns["mixsmall|$mixView"]['判定のしきい値'].Contains('増加量 5 MB 以上') 'I1: 小さいヒープの下限は 5 MB のまま'
+    $fullView = 'Full GC と Full GC 後のヒープ'
+    Assert-Equal $true $fixIns["parallel|$fullView"]['根拠 (GC ログの数値)'].Contains('原因: Ergonomics 3 回、System.gc() 2 回、Metadata GC Threshold 1 回') 'Full GC の原因は回数の多い順'
+    Assert-Equal 'False,False' (@('G1ReservePercent', 'CMSInitiating' | ForEach-Object { $fixIns["parallel|$fullView"]['確認・対応'].Contains($_) }) -join ',') 'Parallel GC に G1・CMS のオプションを案内しない'
+    Assert-Equal 'False,True' (@('G1ReservePercent', 'CMSInitiatingOccupancyFraction' | ForEach-Object { $fixIns["cms|$fullView"]['確認・対応'].Contains($_) }) -join ',') 'CMS には CMS のオプションを案内'
+    Assert-Equal $true $fixIns["newjdk|$fullView"]['確認・対応'].Contains('-XX:G1ReservePercent') 'G1 には G1 のオプションを案内'
+    Assert-Equal $true $fixIns['newjdk|安全点 (safepoint) の停止と到達時間 (TTSP)']['根拠 (GC ログの数値)'].StartsWith('安全点 4 回・') '安全点: JDK 17 / 21 / 21.0.8 以降 / 最新の形式をすべて読み取る'
+    $phaseText = $fixIns['newjdk|G1 のフェーズの内訳 (Young / Mixed GC)']['根拠 (GC ログの数値)']
+    Assert-Equal $true ($phaseText.Contains('前処理 6.00 ms') -and $phaseText.Contains('(Evacuate Collection Set) 50.00 ms')) "Mixed GC の Optional のフェーズを合計に含める ($phaseText)"
+    $evacView = '退避失敗 (to-space exhausted / Evacuation Failure)'
+    Assert-Equal $true $fixIns["newjdk|$evacView"]['根拠 (GC ログの数値)'].StartsWith('退避失敗 3 回・') '固定リージョン (Pinned) だけの Evacuation Failure は空き不足の退避失敗に数えない'
+    $err5Rows = @((Get-SheetRows $fix['ECS突合せ']).ToArray() | Where-Object { [string]$_['G'] -like '*5xx 応答*' })
+    Assert-Equal '高:skew1,中:even1' (($err5Rows | ForEach-Object { '{0}:{1}' -f $_['B'], $_['E'] }) -join ',') 'ECS突合せ: 5xx の集中 (優先度「高」) は、リクエスト数の割合より多いタスクだけ'
+    Assert-Equal $true ($err5Rows[0]['G'].Contains('(30 件、サービス全体の 5xx の 75.0%)。リクエスト数の割合 (50.0%) より多く、このタスクに集中しています') -and
+        $err5Rows[1]['G'].Contains('(52 件、サービス全体の 5xx の 52.0%)。リクエスト数の割合 (50.0%) と大きな差はなく')) 'ECS突合せ: 5xx の割合とリクエスト数の割合を併記'
+    $err5Text = $fix['タスク負荷分散'].InnerText
+    Assert-Equal $true ($err5Text.Contains('5xx 応答 40 件 (リクエストの 8.33%) のうち 75% がタスク skew1') -and $err5Text.Contains('5xx 応答は 100 件 (リクエストの 20.83%) です。')) 'タスク負荷分散の所見: 均等な 5xx を「集中」と書かない'
+    foreach ($mwSheet in 'MWアクセス_IP別', 'MWアクセス_時間帯別') {
+        Assert-Equal $true (Get-CellText $fix[$mwSheet] 'A2').Contains('ステータスコードの列は件数の多い 25 種類です (全 31 種類の件数は「ステータスコード別内訳」列に出力)') "${mwSheet}: ステータスコードの列を省いた場合は注記する"
+    }
 
     # 配置スクリプトの構文・PowerShell 5.1 互換性・文字コード (UTF-8 BOM / bat の ASCII+CRLF) を検証する
     $ps7AstTypes = @('TernaryExpressionAst', 'PipelineChainAst')

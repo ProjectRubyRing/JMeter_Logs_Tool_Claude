@@ -112,6 +112,7 @@ public class PerfLeakHprofResult {
     public List<PerfLeakClassLoader> ClassLoaders;
     public Dictionary<string, int> DuplicateLoadedClasses;
     public Dictionary<string, long> ClassStaticRetained;
+    public int FullReads;          // ダンプ全体を読んだ回数 (読み直しの有無の検証用)
 }
 
 // Only the displayed candidates need to cross the PowerShell boundary.
@@ -1100,6 +1101,23 @@ public static class PerfLeakAnalyzer {
         }
     }
 
+    const string UnknownClassName = "(unknown)";
+
+    // Lengauer-Tarjan の eval。v から、つないだ木の根までの間で、半支配節点が最も小さい頂点を返す (経路を縮めながらたどる。再帰は使わない)
+    static int MinSemiVertex(int v, int[] ancestor, int[] minLabel, int[] semi, int[] stack, ref long work) {
+        if (ancestor[v] < 0) return v;
+        int n = 0;
+        for (int u = v; ancestor[ancestor[u]] >= 0; u = ancestor[u]) stack[n++] = u;
+        work += n;
+        while (n > 0) {
+            int x = stack[--n];
+            int a = ancestor[x];
+            if (semi[minLabel[a]] < semi[minLabel[x]]) minLabel[x] = minLabel[a];
+            ancestor[x] = ancestor[a];
+        }
+        return minLabel[v];
+    }
+
     private sealed class GraphBudgetException : Exception {
         public GraphBudgetException(string detail) : base(detail) {}
     }
@@ -1113,10 +1131,13 @@ public static class PerfLeakAnalyzer {
     }
 
     public static PerfLeakHprofResult AnalyzeHprof(string path, string[] priorityClasses, int maxGraphObjects, bool uncompressedOops, byte[] content) {
-        return AnalyzeHprof(path, priorityClasses, maxGraphObjects, uncompressedOops, content, true);
+        return AnalyzeHprof(path, priorityClasses, maxGraphObjects, uncompressedOops, content, true, DefaultDominatorWork);
     }
 
-    static PerfLeakHprofResult AnalyzeHprof(string path, string[] priorityClasses, int maxGraphObjects, bool uncompressedOops, byte[] content, bool allowGraph) {
+    // 支配木 (Dominator Tree) の計算量の上限。計算量は参照の数にほぼ比例するため、通常は時間の上限 (90 秒) に先に達する
+    const long DefaultDominatorWork = 1000000000L;
+
+    public static PerfLeakHprofResult AnalyzeHprof(string path, string[] priorityClasses, int maxGraphObjects, bool uncompressedOops, byte[] content, bool allowGraph, long maxDominatorWork) {
         int refHeapBytes = uncompressedOops ? 8 : 4;
         const int instHdrBytes = 12; // HotSpot 64-bit, compressed class pointers
 
@@ -1162,6 +1183,7 @@ public static class PerfLeakAnalyzer {
 
             // ---------------- PASS 1: streaming metadata, histogram, roots, static fields ----------------
             bool gz1;
+            res.FullReads++;
             using (FastReader r = new FastReader(OpenHprofStream(path, content, out gz1), 262144)) {
                 if (gz1) r.BeginGzipVerification(path, content);
                 string ver = r.ReadNullTerminatedAscii(64);
@@ -1567,16 +1589,23 @@ public static class PerfLeakAnalyzer {
 
             // ---------------- PASS 2: Tier 1 (Exact Graph + Dominator Tree) OR Tier 2 (Streaming) ----------------
             bool ranDetailedGraph = false;
+            // 2 回目の読み込みで確定した値。読み終えたあとに詳細グラフを打ち切った場合は、ファイルを読み直さずにこの値から大規模ヒープ向けの結果を作る
+            bool pass2Completed = false;
+            ULongIntMap idToNode = null;
+            int[] nodeClassIdx = null;
+            byte[] nodeK = null;
+            int[] nodeColSize = null;
+            List<int> colNodes = null;
             if (canGraph && nodeObjIds != null && nodeObjIds.Count > 0) {
                 try {
                 res.IsDetailedGraph = true;
                 res.Mode = "詳細グラフ解析（Dominator Tree・推定保持サイズ・GC ルート経路）";
                 int nNodes = nodeObjIds.Count; // 1..nNodes (0 = SuperRoot)
-                ULongIntMap idToNode = new ULongIntMap(nNodes + 64);
-                int[] nodeClassIdx = new int[nNodes + 1];
+                idToNode = new ULongIntMap(nNodes + 64);
+                nodeClassIdx = new int[nNodes + 1];
                 long[] nodeSh = new long[nNodes + 1];
-                byte[] nodeK = new byte[nNodes + 1];
-                int[] nodeColSize = new int[nNodes + 1];
+                nodeK = new byte[nNodes + 1];
+                nodeColSize = new int[nNodes + 1];
                 for (int i = 0; i < nNodes; i++) {
                     int ni = i + 1;
                     if (nodeObjIds[i] == 0 || !idToNode.TryAdd(nodeObjIds[i], ni))
@@ -1585,7 +1614,7 @@ public static class PerfLeakAnalyzer {
                     nodeK[ni] = nk;
                     if (nk == 1) {
                         ClassDef cd;
-                        nodeClassIdx[ni] = classDefs.TryGetValue(nodeClassRaw[i], out cd) ? cd.ClassIdx : 0;
+                        nodeClassIdx[ni] = classDefs.TryGetValue(nodeClassRaw[i], out cd) ? cd.ClassIdx : getClassIdx(UnknownClassName);
                         nodeSh[ni] = 0L;
                     } else if (nk == 2) {
                         ClassDef cd;
@@ -1593,7 +1622,7 @@ public static class PerfLeakAnalyzer {
                             nodeClassIdx[ni] = cd.ClassIdx;
                             nodeSh[ni] = cd.HeapShallowSize;
                         } else {
-                            nodeClassIdx[ni] = 0;
+                            nodeClassIdx[ni] = getClassIdx(UnknownClassName);
                             nodeSh[ni] = 16L;
                         }
                     } else if (nk == 3) {
@@ -1616,7 +1645,7 @@ public static class PerfLeakAnalyzer {
                 var graphClock = System.Diagnostics.Stopwatch.StartNew();
                 Action checkGraphTime = delegate {
                     if (graphClock.ElapsedMilliseconds >= 90000)
-                        throw new GraphBudgetException("詳細グラフ解析の時間上限");
+                        throw new GraphBudgetException("詳細グラフの解析時間が上限 (90 秒) に達した");
                 };
                 int edgeCap = Math.Min(maxGraphEdges, Math.Max(65536, nNodes));
                 int[] edgeTo = new int[edgeCap];
@@ -1625,7 +1654,7 @@ public static class PerfLeakAnalyzer {
                 int edgeCount = 0;
                 Action<int, int, int> addEdge = delegate(int u, int v, int fid) {
                     if (u < 0 || v <= 0 || u == v) return;
-                    if (edgeCount >= maxGraphEdges) throw new GraphBudgetException("強参照エッジ数の上限");
+                    if (edgeCount >= maxGraphEdges) throw new GraphBudgetException("オブジェクト間の参照の数が詳細グラフ解析の上限 (" + maxGraphEdges.ToString("N0", CultureInfo.InvariantCulture) + ") に達した");
                     if ((edgeCount & 65535) == 0) checkGraphTime();
                     if (edgeCount >= edgeCap) {
                         int newCap = Math.Min(maxGraphEdges, edgeCap * 2);
@@ -1642,7 +1671,7 @@ public static class PerfLeakAnalyzer {
                 };
 
                 // Track static field node edges and large collections
-                List<int> colNodes = new List<int>(1024);
+                colNodes = new List<int>(1024);
 
                 // Add GC Root edges (sorted so higher-priority roots come first in BFS; note forward-star reverses push order, so push lowest priority first!)
                 roots.Sort(delegate(RootEntry a, RootEntry b) { return RootPriority(b.Kind).CompareTo(RootPriority(a.Kind)); });
@@ -1683,6 +1712,7 @@ public static class PerfLeakAnalyzer {
                 // Stream Pass 2: INSTANCE_DUMP and OBJ_ARRAY_DUMP strong edges + collection sizes
                 bool gz2;
                 byte[] instBuf = new byte[4096];
+                res.FullReads++;
                 using (FastReader r = new FastReader(OpenHprofStream(path, content, out gz2), 262144)) {
                     r.ReadNullTerminatedAscii(64);
                     r.ReadU4(); // idSize
@@ -1778,6 +1808,7 @@ public static class PerfLeakAnalyzer {
                         }
                     } catch (EndOfStreamException) { }
                 }
+                pass2Completed = true;
 
                 // Connect any static-holding Class nodes not yet reachable from roots via ClassLoader
                 // First run BFS from SuperRoot to compute shortest paths AND reachability
@@ -1801,14 +1832,18 @@ public static class PerfLeakAnalyzer {
                 }
                 bfsQueue = null;
 
-                // Iterative DFS from SuperRoot (0) for Reverse Post-Order
-                byte[] dfsVis = new byte[nNodes + 1];
+                // Iterative DFS from SuperRoot (0): preorder numbers for the dominator tree, Reverse Post-Order for the output order
+                int[] preNum = new int[nNodes + 1];      // node -> preorder number (-1 = not reachable)
+                int[] vertex = new int[nNodes + 1];      // preorder number -> node
+                int[] dfsParent = new int[nNodes + 1];   // preorder number -> preorder number of the DFS parent
+                for (int i = 0; i <= nNodes; i++) preNum[i] = -1;
                 int[] stkNode = new int[nNodes + 1];
                 int[] stkEdge = new int[nNodes + 1];
                 int[] postOrder = new int[nNodes + 1];
+                int preCount = 1;
                 int poCount = 0;
                 int top = 0;
-                dfsVis[0] = 1;
+                preNum[0] = 0;
                 stkNode[0] = 0;
                 stkEdge[0] = head[0];
                 while (top >= 0) {
@@ -1817,8 +1852,10 @@ public static class PerfLeakAnalyzer {
                     if (e != -1) {
                         stkEdge[top] = edgeNext[e];
                         int v = edgeTo[e];
-                        if (dfsVis[v] == 0) {
-                            dfsVis[v] = 1;
+                        if (preNum[v] < 0) {
+                            dfsParent[preCount] = preNum[u];
+                            vertex[preCount] = v;
+                            preNum[v] = preCount++;
                             top++;
                             stkNode[top] = v;
                             stkEdge[top] = head[v];
@@ -1828,17 +1865,10 @@ public static class PerfLeakAnalyzer {
                         top--;
                     }
                 }
-                dfsVis = null; stkNode = null; stkEdge = null;
 
                 int rpoCount = poCount;
                 int[] rpoNodes = new int[rpoCount];
-                int[] rpoNum = new int[nNodes + 1];
-                for (int i = 0; i <= nNodes; i++) rpoNum[i] = -1;
-                for (int i = 0; i < rpoCount; i++) {
-                    int nd = postOrder[rpoCount - 1 - i];
-                    rpoNodes[i] = nd;
-                    rpoNum[nd] = i;
-                }
+                for (int i = 0; i < rpoCount; i++) rpoNodes[i] = postOrder[rpoCount - 1 - i];
                 postOrder = null;
 
                 // Build predecessor lists for reachable nodes
@@ -1852,7 +1882,7 @@ public static class PerfLeakAnalyzer {
                     int u = rpoNodes[i];
                     for (int e = head[u]; e != -1; e = edgeNext[e]) {
                         int v = edgeTo[e];
-                        if (v > 0 && rpoNum[v] >= 0 && u != v) {
+                        if (v > 0 && preNum[v] >= 0 && u != v) {
                             if (predCnt >= predCap) {
                                 int nc = predCap * 2;
                                 Array.Resize(ref predFrom, nc);
@@ -1867,46 +1897,47 @@ public static class PerfLeakAnalyzer {
                     }
                 }
 
-                // Cooper-Harvey-Kennedy Iterative Dominator Tree
+                // Dominator tree by Lengauer-Tarjan (path compression). Every array is indexed by preorder number.
+                // The cost follows the number of references and not the shape of the graph: iterating to a fixed point needs
+                // about one round per element for a doubly linked list (java.util.LinkedList), so such heaps never finished.
+                int[] semi = new int[rpoCount];
+                int[] minLabel = new int[rpoCount];
+                int[] ancestor = new int[rpoCount];
+                int[] domPre = new int[rpoCount];
+                int[] bucketNext = new int[rpoCount];
+                int[] bucketHead = stkEdge;              // (DFS のスタックの配列を使い回す)
+                int[] pathStack = stkNode;
+                for (int i = 0; i < rpoCount; i++) { semi[i] = i; minLabel[i] = i; ancestor[i] = -1; bucketHead[i] = -1; }
+                long domWork = 0;
+                long domSteps = 0;
+                for (int w = rpoCount - 1; w >= 1; w--) {
+                    int sw = w;
+                    for (int pe = predHead[vertex[w]]; pe != -1; pe = predNext[pe]) {
+                        if ((++domSteps & 65535) == 0) checkGraphTime();
+                        if (++domWork > maxDominatorWork) throw new GraphBudgetException("支配木 (Dominator Tree) の計算量が上限に達した");
+                        int s = semi[MinSemiVertex(preNum[predFrom[pe]], ancestor, minLabel, semi, pathStack, ref domWork)];
+                        if (s < sw) sw = s;
+                    }
+                    semi[w] = sw;
+                    bucketNext[w] = bucketHead[sw];
+                    bucketHead[sw] = w;
+                    int parent = dfsParent[w];
+                    ancestor[w] = parent;
+                    for (int v = bucketHead[parent]; v != -1; v = bucketNext[v]) {
+                        int u = MinSemiVertex(v, ancestor, minLabel, semi, pathStack, ref domWork);
+                        domPre[v] = semi[u] < semi[v] ? u : parent;
+                    }
+                    bucketHead[parent] = -1;
+                }
                 int[] idom = new int[nNodes + 1];
                 for (int i = 0; i <= nNodes; i++) idom[i] = -1;
                 idom[0] = 0;
-                bool changed = true;
-                int domIter = 0;
-                long domWork = 0;
-                while (changed) {
-                    checkGraphTime();
-                    if (++domIter > 100) throw new GraphBudgetException("Dominator Tree が収束上限に達しました");
-                    changed = false;
-                    for (int i = 1; i < rpoCount; i++) {
-                        int b = rpoNodes[i];
-                        int newIdom = -1;
-                        for (int pe = predHead[b]; pe != -1; pe = predNext[pe]) {
-                            if ((++domWork & 65535) == 0) checkGraphTime();
-                            if (domWork > 100000000) throw new GraphBudgetException("Dominator Tree の処理上限");
-                            int p = predFrom[pe];
-                            if (idom[p] != -1) {
-                                if (newIdom == -1) {
-                                    newIdom = p;
-                                } else {
-                                    int f1 = p;
-                                    int f2 = newIdom;
-                                    while (f1 != f2) {
-                                        if ((++domWork & 65535) == 0) checkGraphTime();
-                                        if (domWork > 100000000) throw new GraphBudgetException("Dominator Tree の処理上限");
-                                        if (rpoNum[f1] > rpoNum[f2]) f1 = idom[f1];
-                                        else f2 = idom[f2];
-                                    }
-                                    newIdom = f1;
-                                }
-                            }
-                        }
-                        if (newIdom != -1 && idom[b] != newIdom) {
-                            idom[b] = newIdom;
-                            changed = true;
-                        }
-                    }
+                for (int w = 1; w < rpoCount; w++) {
+                    if (domPre[w] != semi[w]) domPre[w] = domPre[domPre[w]];
+                    idom[vertex[w]] = vertex[domPre[w]];
                 }
+                semi = null; minLabel = null; ancestor = null; domPre = null; bucketNext = null; bucketHead = null; pathStack = null;
+                stkNode = null; stkEdge = null; preNum = null; vertex = null; dfsParent = null;
                 // A field retained size is not the same as the target's retained size.
                 // Publish it only if that field is the sole reachable incoming edge.
                 HashSet<int> exclusiveStaticTargets = new HashSet<int>();
@@ -1920,7 +1951,7 @@ public static class PerfLeakAnalyzer {
                     if (edge >= 0 && predNext[edge] < 0 && predFrom[edge] == owner)
                         exclusiveStaticTargets.Add(target);
                 }
-                predHead = null; predFrom = null; predNext = null; rpoNum = null;
+                predHead = null; predFrom = null; predNext = null;
 
                 // Bottom-up Retained Size aggregation
                 long[] retained = new long[nNodes + 1];
@@ -1946,7 +1977,7 @@ public static class PerfLeakAnalyzer {
                 int[] domSibling = new int[nNodes + 1];
                 for (int i = 1; i < rpoCount; i++) {
                     int node = rpoNodes[i], parent = idom[node];
-                    if (parent < 0) throw new GraphBudgetException("支配木が不完全です");
+                    if (parent < 0) throw new GraphBudgetException("支配木 (Dominator Tree) を完成できなかった");
                     domSibling[node] = domFirst[parent];
                     domFirst[parent] = node;
                 }
@@ -2228,7 +2259,8 @@ public static class PerfLeakAnalyzer {
                 foreach (KeyValuePair<ulong, int> kv in loaderClassCounts) {
                     if (kv.Key == 0) continue; // bootstrap
                     int lNode = idToNode.GetOrDefault(kv.Key, 0);
-                    string lCls = (lNode > 0) ? classNamesByIdx[nodeClassIdx[lNode]] : "（クラス名未取得）";
+                    string lCls = (lNode > 0) ? classNamesByIdx[nodeClassIdx[lNode]] : UnknownClassName;
+                    if (lCls == UnknownClassName) lCls = "（クラス名未取得）";
                     long? lRet = (lNode > 0 && bfsParent[lNode] != -1) ? (long?)retained[lNode] : null;
                     List<string> apps;
                     string appStr = loaderAppSamples.TryGetValue(kv.Key, out apps) ? string.Join(", ", apps.ToArray()) : "";
@@ -2256,7 +2288,7 @@ public static class PerfLeakAnalyzer {
                     res.ReachableBytes = 0;
                     foreach (PerfLeakClassStat st in res.ByClass.Values) st.RetainedBytes = 0;
                     res.IsDetailedGraph = false;
-                    res.Warning = ex.Message + "。詳細グラフを破棄し、ストリーミング解析へ切り替えました。" + (res.Warning.Length == 0 ? "" : " " + res.Warning);
+                    res.Warning = ex.Message + "ため、詳細グラフを破棄してストリーミング解析へ切り替えました。保持サイズ・参照経路は未計測です。" + (res.Warning.Length == 0 ? "" : " " + res.Warning);
                     ranDetailedGraph = false;
                 } finally {
                     nodeObjIds = null; nodeClassRaw = null; nodeKind = null; nodeShallow = null;
@@ -2290,9 +2322,52 @@ public static class PerfLeakAnalyzer {
 
                 Dictionary<string, PerfLeakCollection> colAgg = new Dictionary<string, PerfLeakCollection>(StringComparer.Ordinal);
                 Dictionary<ulong, string> loaderClassName = new Dictionary<ulong, string>();
+                Action<string[], string, int> addLargeCollection = delegate(string[] stOwn, string colType, int csz) {
+                    string ownLbl = (stOwn != null) ? stOwn[0] : "(インスタンス保持・大規模ヒープ)";
+                    string ck = ownLbl + "|" + colType;
+                    PerfLeakCollection col;
+                    if (!colAgg.TryGetValue(ck, out col)) {
+                        col = new PerfLeakCollection();
+                        col.Key = ck;
+                        col.CollectionType = colType;
+                        col.OwnerLabel = ownLbl;
+                        col.OwnerOrigin = (stOwn != null) ? stOwn[1] : "ミドルウェア / ライブラリ";
+                        col.OwnerProgram = (stOwn != null) ? stOwn[2] : "";
+                        col.ElementCount = csz;
+                        col.InstanceCount = 1;
+                        col.RetainedBytes = null;
+                        colAgg[ck] = col;
+                    } else {
+                        col.InstanceCount++;
+                        if (csz <= col.ElementCount) return;
+                        col.ElementCount = csz;
+                    }
+                    col.PathToRoot = ownLbl + " -> " + colType + " (最大要素数 " + csz.ToString("N0", CultureInfo.InvariantCulture) + "・保持量未計測)";
+                };
 
+                if (pass2Completed) {
+                    // 詳細グラフのための 2 回目の読み込みは終わっているため、その値から作る (ノード番号の順 = ファイルの出現順)
+                    Dictionary<int, string[]> staticNodeOwner = new Dictionary<int, string[]>();
+                    foreach (KeyValuePair<ulong, string[]> kv in staticTargetOwner) {
+                        int tNode = idToNode.GetOrDefault(kv.Key, 0);
+                        if (tNode > 0) staticNodeOwner[tNode] = kv.Value;
+                    }
+                    colNodes.Sort();
+                    for (int i = 0; i < colNodes.Count; i++) {
+                        int nd = colNodes[i];
+                        if (nodeColSize[nd] < 500) continue;
+                        string[] stOwn;
+                        staticNodeOwner.TryGetValue(nd, out stOwn);
+                        addLargeCollection(stOwn, classNamesByIdx[nodeClassIdx[nd]], nodeColSize[nd]);
+                    }
+                    foreach (ulong loaderId in loaderClassCounts.Keys) {
+                        int lNode = idToNode.GetOrDefault(loaderId, 0);
+                        if (lNode > 0 && nodeK[lNode] == 2) loaderClassName[loaderId] = classNamesByIdx[nodeClassIdx[lNode]];
+                    }
+                } else {
                 bool gz2;
                 byte[] instBuf = new byte[4096];
+                res.FullReads++;
                 using (FastReader r = new FastReader(OpenHprofStream(path, content, out gz2), 262144)) {
                     r.ReadNullTerminatedAscii(64);
                     r.ReadU4();
@@ -2342,30 +2417,8 @@ public static class PerfLeakAnalyzer {
                                         }
                                         if (csz >= 500) {
                                             string[] stOwn;
-                                            string ownLbl = staticTargetOwner.TryGetValue(oid, out stOwn) ? stOwn[0] : "(インスタンス保持・大規模ヒープ)";
-                                            string ownOrg = (stOwn != null) ? stOwn[1] : "ミドルウェア / ライブラリ";
-                                            string ownPrg = (stOwn != null) ? stOwn[2] : "";
-                                            string ck = ownLbl + "|" + cd.DecodedName;
-                                            PerfLeakCollection col;
-                                            if (!colAgg.TryGetValue(ck, out col)) {
-                                                col = new PerfLeakCollection();
-                                                col.Key = ck;
-                                                col.CollectionType = cd.DecodedName;
-                                                col.OwnerLabel = ownLbl;
-                                                col.OwnerOrigin = ownOrg;
-                                                col.OwnerProgram = ownPrg;
-                                                col.ElementCount = csz;
-                                                col.InstanceCount = 1;
-                                                col.RetainedBytes = null;
-                                                col.PathToRoot = ownLbl + " -> " + cd.DecodedName + " (最大要素数 " + csz.ToString("N0", CultureInfo.InvariantCulture) + "・保持量未計測)";
-                                                colAgg[ck] = col;
-                                            } else {
-                                                col.InstanceCount++;
-                                                if (csz > col.ElementCount) {
-                                                    col.ElementCount = csz;
-                                                    col.PathToRoot = ownLbl + " -> " + cd.DecodedName + " (最大要素数 " + csz.ToString("N0", CultureInfo.InvariantCulture) + "・保持量未計測)";
-                                                }
-                                            }
+                                            staticTargetOwner.TryGetValue(oid, out stOwn);
+                                            addLargeCollection(stOwn, cd.DecodedName, csz);
                                         }
                                     } else {
                                         r.Skip(nbytes);
@@ -2388,6 +2441,7 @@ public static class PerfLeakAnalyzer {
                         }
                     } catch (EndOfStreamException) { }
                 }
+                }
 
                 res.LargeCollections.AddRange(colAgg.Values);
                 res.LargeCollections.Sort(delegate(PerfLeakCollection a, PerfLeakCollection b) {
@@ -2404,7 +2458,7 @@ public static class PerfLeakAnalyzer {
                         string resolvedName;
                         PerfLeakClassLoader cl = new PerfLeakClassLoader();
                         cl.LoaderId = kv.Key;
-                        cl.LoaderClass = loaderClassName.TryGetValue(kv.Key, out resolvedName) ? resolvedName : "（クラス名未取得）";
+                        cl.LoaderClass = (loaderClassName.TryGetValue(kv.Key, out resolvedName) && resolvedName != UnknownClassName) ? resolvedName : "（クラス名未取得）";
                         cl.LoadedClasses = kv.Value;
                         cl.RetainedBytes = null;
                         cl.SampleAppClasses = appStr;
