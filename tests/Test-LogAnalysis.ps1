@@ -4225,6 +4225,14 @@ Remote peer closed connection => クライアント切断
     $gcNew.Add((Format-GcLine $gcBase.AddMinutes(20) 'gc' 'GC(9) Pause Full (G1 Compaction Pause) 190M->150M(200M) 900.000ms'))
     $gcCms = 'CommandLine flags: -XX:MaxHeapSize=1073741824 -XX:+UseConcMarkSweepGC' + "`n" +
         '2026-12-03T10:01:00.000+0900: 60.000: [Full GC (Allocation Failure) 2026-12-03T10:01:00.000+0900: 60.000: [CMS: 600000K->500000K(700000K), 1.2000000 secs] 900000K->500000K(1000000K), [Metaspace: 50000K->50000K(1099776K)], 1.2000000 secs] [Times: user=1.20 sys=0.00, real=1.20 secs]' + "`n"
+    # 5xx の集中: リクエスト数の割合と比べて判定する (2 タスクで均等な場合も、どちらかの 5xx の割合は必ず 50% 以上になる)
+    function New-StatusAccessLog([string[]]$Status) {
+        $sb = [Text.StringBuilder]::new()
+        for ($i = 0; $i -lt $Status.Count; $i++) {
+            [void]$sb.Append(('10.0.0.1 - - [03/Dec/2026:10:{0:00}:{1:00} +0900] "GET /a HTTP/1.1" {2} 10 5' -f [int][Math]::Floor($i / 60), ($i % 60), $Status[$i])).Append("`n")
+        }
+        return $sb.ToString()
+    }
     $fixZip = Join-Path $caseDir 'review-fixes.zip'
     New-LogZip $fixZip ([ordered]@{
         'front/logs/api/application.log'       = $causeLog.ToString()
@@ -4236,8 +4244,13 @@ Remote peer closed connection => クライアント切断
         'front/logs/api/mid/parallel/gc.log'   = ($gcParallel -join "`n") + "`n"
         'front/logs/api/mid/newjdk/gc.log'     = ($gcNew -join "`n") + "`n"
         'front/logs/api/mid/cms/gc.log'        = $gcCms
+        'back/logs/even/mid/even1/access_log.log' = (New-StatusAccessLog (@('200') * 188 + @('500') * 52))
+        'back/logs/even/mid/even2/access_log.log' = (New-StatusAccessLog (@('200') * 192 + @('500') * 48))
+        'back/logs/skew/mid/skew1/access_log.log' = (New-StatusAccessLog (@('200') * 210 + @('500') * 30))
+        'back/logs/skew/mid/skew2/access_log.log' = (New-StatusAccessLog (@('200') * 230 + @('500') * 10))
+        'back/logs/codes/mid/code1/access_log.log' = (New-StatusAccessLog @(400..428))
     })
-    $fixArgs = @{ Section = @('core', 'gc', 'mwaccess') }
+    $fixArgs = @{ Section = @('core', 'gc', 'mwaccess', 'task') }
     Invoke-BothModes $fixZip '原因分類・全角数字・GC の修正' $fixArgs
     $fixOut = Join-Path $caseDir 'review-fixes.xlsx'
     [void](& $analyzer -ZipPath $fixZip -OutputPath $fixOut @fixArgs)
@@ -4266,6 +4279,15 @@ Remote peer closed connection => クライアント切断
     Assert-Equal $true ($phaseText.Contains('前処理 6.00 ms') -and $phaseText.Contains('(Evacuate Collection Set) 50.00 ms')) "Mixed GC の Optional のフェーズを合計に含める ($phaseText)"
     $evacView = '退避失敗 (to-space exhausted / Evacuation Failure)'
     Assert-Equal $true $fixIns["newjdk|$evacView"]['根拠 (GC ログの数値)'].StartsWith('退避失敗 3 回・') '固定リージョン (Pinned) だけの Evacuation Failure は空き不足の退避失敗に数えない'
+    $err5Rows = @((Get-SheetRows $fix['ECS突合せ']).ToArray() | Where-Object { [string]$_['G'] -like '*5xx 応答*' })
+    Assert-Equal '高:skew1,中:even1' (($err5Rows | ForEach-Object { '{0}:{1}' -f $_['B'], $_['E'] }) -join ',') 'ECS突合せ: 5xx の集中 (優先度「高」) は、リクエスト数の割合より多いタスクだけ'
+    Assert-Equal $true ($err5Rows[0]['G'].Contains('(30 件、サービス全体の 5xx の 75.0%)。リクエスト数の割合 (50.0%) より多く、このタスクに集中しています') -and
+        $err5Rows[1]['G'].Contains('(52 件、サービス全体の 5xx の 52.0%)。リクエスト数の割合 (50.0%) と大きな差はなく')) 'ECS突合せ: 5xx の割合とリクエスト数の割合を併記'
+    $err5Text = $fix['タスク負荷分散'].InnerText
+    Assert-Equal $true ($err5Text.Contains('5xx 応答 40 件 (リクエストの 8.33%) のうち 75% がタスク skew1') -and $err5Text.Contains('5xx 応答は 100 件 (リクエストの 20.83%) です。')) 'タスク負荷分散の所見: 均等な 5xx を「集中」と書かない'
+    foreach ($mwSheet in 'MWアクセス_IP別', 'MWアクセス_時間帯別') {
+        Assert-Equal $true (Get-CellText $fix[$mwSheet] 'A2').Contains('ステータスコードの列は件数の多い 25 種類です (全 31 種類の件数は「ステータスコード別内訳」列に出力)') "${mwSheet}: ステータスコードの列を省いた場合は注記する"
+    }
 
     # 配置スクリプトの構文・PowerShell 5.1 互換性・文字コード (UTF-8 BOM / bat の ASCII+CRLF) を検証する
     $ps7AstTypes = @('TernaryExpressionAst', 'PipelineChainAst')

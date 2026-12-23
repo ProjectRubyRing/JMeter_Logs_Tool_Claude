@@ -260,7 +260,7 @@
 
 .EXAMPLE
     .\Invoke-LogAnalysis.ps1 -Container back -Service sf-api -OutputPath .\sf-api_back.xlsx
-    バックコンテナの sf-api を、グラフの初期表示を 1 時間単位・すべての期間にして出力します。
+    バックコンテナの sf-api だけを解析し、指定した名前のファイルに出力します。
 
 .EXAMPLE
     .\Invoke-LogAnalysis.ps1 -Container back -Service sf-api -BucketMinutes 10
@@ -5662,7 +5662,8 @@ function Get-GcCauseText {
         if ($Cat -eq $script:GcCatFull) { return 'ヒープ全体に新しいオブジェクトを割り当てる空きがなくなったため実行された Full GC です。ヒープ不足・メモリリークの可能性があります。' }
         return 'Young 領域 (Eden) が満杯になり、新しいオブジェクトを割り当てられなかったため実行された通常の GC です。'
     }
-    if ($c -match 'Allocation Rate|Proactive|Warmup|High Usage|Timer|Allocation Stall') { return 'ZGC / Shenandoah の GC の開始条件 (割り当て速度・使用率・時間) によって開始された GC です。' }
+    if ($c -match 'Allocation Stall') { return 'GC が終わる前に空きヒープがなくなり、オブジェクトを割り当てようとしたスレッドが待たされたため開始された GC です (ZGC)。応答時間に直接影響します。最大ヒープと並行 GC スレッド数 (-XX:ConcGCThreads) を確認してください。' }
+    if ($c -match 'Allocation Rate|Proactive|Warmup|High Usage|Timer') { return 'ZGC / Shenandoah の GC の開始条件 (割り当て速度・使用率・時間) によって開始された GC です。' }
     if ($Type -match 'Remark|remark') { return '並行マーキングの最終段階 (参照の処理・クラスのアンロードなど) の短い停止です。' }
     if ($Type -match 'Cleanup|cleanup') { return '並行マーキングのあとに、空になった領域を解放する短い停止です。' }
     if ($Type -match 'Initial Mark') { return '並行マーキングの開始時の短い停止です。' }
@@ -8787,7 +8788,7 @@ function Get-GcInsights {
             $ttspAt = (('{0} {1}' -f (Format-GcTime $d.TtspMaxTicks), $d.TtspMaxOp).Trim())
             $ev.Add(('到達時間 P50 {0} ms・P99 {1} ms・最大 {2} ms ({3})・{4} ms 以上 {5:N0} 回' -f (& $fmt $d.TtspP50 2), (& $fmt $d.TtspP99 2), (& $fmt $d.TtspMax 2), $ttspAt, (Format-GcPreciseNum $R.TtspNoteMs 0), $d.TtspGe))
             if ($d.TtspMax -ge $R.TtspWarnMs) { $lv = [Math]::Max($lv, 2) } elseif ($d.TtspMax -ge $R.TtspNoteMs) { $lv = [Math]::Max($lv, 1) }
-            if ($d.TtspMax -ge $R.TtspNoteMs) { $dis.Add(('安全点に到達するまでに最大 {0} ms かかっています。この間、到達済みのスレッドは停止して待つため、GC の停止時間に加えて応答が遅れます。到達が遅いのは、安全点チェックが入らない長いループ (int カウンターの counted loop 等)・大きな配列のコピー・JNI 実行中などのスレッドがあるためです。' -f (& $fmt $d.TtspMax 1))) }
+            if ($d.TtspMax -ge $R.TtspNoteMs) { $dis.Add(('安全点に到達するまでに最大 {0} ms かかっています。この間、到達済みのスレッドは停止して待つため、GC の停止時間に加えて応答が遅れます。到達が遅いのは、安全点の確認が入らない長いループ (int をカウンターに使うループなど) や、大きな配列のコピーを実行しているスレッドがあるためです。' -f (& $fmt $d.TtspMax 1))) }
         }
         if ($d.NonGcCnt -gt 0) {
             $ev.Add(('GC 以外の安全点 {0:N0} 回・合計 {1} ms・最大 {2} ms ({3})' -f $d.NonGcCnt, (& $fmt $d.NonGcSum 1), (& $fmt $d.NonGcMax 1), (('{0} {1}' -f (Format-GcTime $d.NonGcMaxTicks), $d.NonGcMaxOp).Trim())))
@@ -10832,8 +10833,8 @@ function Get-TaskFindingText {
             $top = $null
             foreach ($t in $G.Tasks) { if ($null -eq $top -or $t.C5xx -gt $top.C5xx) { $top = $t } }
             $pct = $top.C5xx * 100.0 / $G.C5xx
-            if ($G.N -gt 1 -and $G.C5xx -ge 10 -and $pct -ge 50) {
-                $lines.Add(('5xx 応答 {0:N0} 件 (リクエストの {1:N2}%) のうち {2:N0}% がタスク {3} に集中しています。このタスクのエラー ({4} の同じ ECS タスクID) と、同時刻の CPU・メモリを確認してください。' -f $G.C5xx, ($G.C5xx * 100.0 / $G.Total), $pct, $top.Label, $script:MwErrMergedList))
+            if (Test-TaskErrorConcentrated $G $top) {
+                $lines.Add(('5xx 応答 {0:N0} 件 (リクエストの {1:N2}%) のうち {2:N0}% がタスク {3} に集中しています (このタスクのリクエスト数の割合は {5:N1}%)。このタスクのエラー ({4} の同じ ECS タスクID) と、同時刻の CPU・メモリを確認してください。' -f $G.C5xx, ($G.C5xx * 100.0 / $G.Total), $pct, $top.Label, $script:MwErrMergedList, $top.Share))
             }
             else { $lines.Add(('5xx 応答は {0:N0} 件 (リクエストの {1:N2}%) です。' -f $G.C5xx, ($G.C5xx * 100.0 / $G.Total))) }
         }
@@ -11470,6 +11471,14 @@ function New-TaskCheckItem {
     return @{ Prio = $Prio; Order = $Order; Row = $row }
 }
 
+function Test-TaskErrorConcentrated {
+    # 5xx 応答が 1 つのタスクに集中しているか。5xx の割合だけで判定すると、タスクが 2 つの場合は均等でもどちらかが必ず 50% 以上になるため、
+    # リクエスト数の割合と比べて多い場合 (偏りの判定と同じ TaskBalanceWarn 倍以上) だけを集中とする
+    param($G, $T)
+    if ($G.N -le 1 -or $T.C5xx -lt 10 -or ($T.C5xx * 2) -lt $G.C5xx -or $T.Share -le 0) { return $false }
+    return ([Math]::Round(($T.C5xx * 100.0 / $G.C5xx) / $T.Share, 9) -ge $script:TaskBalanceWarn)
+}
+
 function Get-TaskCheckRows {
     # ECS突合せ: 確認すべきタスク (理由ごとに 1 行。優先度の高い順)
     param([object[]]$Primary)
@@ -11535,8 +11544,11 @@ function Get-TaskCheckRows {
                 foreach ($e in $t.Err5Hours.GetEnumerator()) {
                     if ($e.Value -gt $ev -or ($e.Value -eq $ev -and ($ek -eq 0 -or $e.Key -lt $ek))) { $ek = $e.Key; $ev = $e.Value }
                 }
+                $prio = 1
+                $what = 'リクエスト数の割合 ({0:N1}%) と大きな差はなく、このタスクだけの問題ではない可能性があります' -f $t.Share
+                if (Test-TaskErrorConcentrated $g $t) { $prio = 2; $what = 'リクエスト数の割合 ({0:N1}%) より多く、このタスクに集中しています' -f $t.Share }
                 $order++
-                $items.Add((New-TaskCheckItem $g $t 2 ('5xx 応答が集中 ({0:N0} 件 ／ サービス全体の {1:N0}%)。時間帯は 5xx が最も多い 1 時間' -f $t.C5xx, ($t.C5xx * 100.0 / $g.C5xx)) $ek ($ek + $hourT) $hint.Err $order))
+                $items.Add((New-TaskCheckItem $g $t $prio ('5xx 応答が多い ({0:N0} 件、サービス全体の 5xx の {1:N1}%)。{2}。時間帯は 5xx が最も多い 1 時間' -f $t.C5xx, ($t.C5xx * 100.0 / $g.C5xx), $what) $ek ($ek + $hourT) $hint.Err $order))
             }
         }
         # tracelog の IP アドレスに対応する ECS タスクID を特定できない場合
@@ -12125,6 +12137,10 @@ function Write-MwAccessSheets {
     $cats = $catSum.Cats
     $allBucket = $catSum.All
     $allStatusCodes = Get-MwSortedStatusCodes $allBucket.Status $script:MaxMwAccessStatusCols
+    $statusColNote = ''
+    if ($allBucket.Status.Count -gt $allStatusCodes.Length) {
+        $statusColNote = (' ／ ステータスコードの列は件数の多い {0} 種類です (全 {1} 種類の件数は「ステータスコード別内訳」列に出力)' -f $allStatusCodes.Length, $allBucket.Status.Count)
+    }
 
     # ===== 1. MWアクセス集計 =====
     $widths = [double[]]@(20, 20, 15, 13, 11, 30, 22, 22, 12, 12, 28, 30, 23, 23)
@@ -12320,7 +12336,7 @@ function Write-MwAccessSheets {
     $ipCols.Add(@{ H = 'ステータスコード別内訳'; W = 32; S = $script:S_WRAP; I = 12 })
     $ipCols.Add(@{ H = '初回時刻'; W = 23; S = $script:S_DT; I = 13 })
     $ipCols.Add(@{ H = '最終時刻'; W = 23; S = $script:S_DT; I = 14 })
-    $note = ('{0} ／ リクエスト区分 (JMeter / ヘルスチェック / 通常リクエスト) × コンテナ × サービス × 送信元IPアドレス別に集計 ({1:N0} 行) ／ オートフィルターで区分・IP・サービス別に絞り込めます' -f $script:scopeNote, $ipRows.Count)
+    $note = ('{0} ／ リクエスト区分 (JMeter / ヘルスチェック / 通常リクエスト) × コンテナ × サービス × 送信元IPアドレス別に集計 ({1:N0} 行) ／ オートフィルターで区分・IP・サービス別に絞り込めます{2}' -f $script:scopeNote, $ipRows.Count, $statusColNote)
     Write-TableSheet -Zip $Xlsx -Name $script:MwAccessSheetIp -Title 'MW アクセスログ：IP アドレス別集計' -Note $note -NoteIsAlert $false -Columns $ipCols.ToArray() -Rows $ipRows
 
     # ===== 3. MWアクセス_時間帯別 (1時間ごと) =====
@@ -12372,7 +12388,7 @@ function Write-MwAccessSheets {
         $hrCols.Add(@{ H = $lbl; W = 10; S = $script:S_INT; I = (13 + $si) })
     }
     $hrCols.Add(@{ H = 'ステータスコード別内訳'; W = 32; S = $script:S_WRAP; I = 12 })
-    $note = ('{0} ／ リクエスト区分 (JMeter / ヘルスチェック / 通常リクエスト) × 時間帯 (1 時間ごと) × コンテナ × サービス別に集計 ({1:N0} 行)' -f $script:scopeNote, $hrRows.Count)
+    $note = ('{0} ／ リクエスト区分 (JMeter / ヘルスチェック / 通常リクエスト) × 時間帯 (1 時間ごと) × コンテナ × サービス別に集計 ({1:N0} 行){2}' -f $script:scopeNote, $hrRows.Count, $statusColNote)
     Write-TableSheet -Zip $Xlsx -Name $script:MwAccessSheetHourly -Title 'MW アクセスログ：時間帯別集計' -Note $note -NoteIsAlert $false -Columns $hrCols.ToArray() -Rows $hrRows
 
     # ===== 4. MWアクセス_詳細集計 (区分 × 時間帯 × コンテナ × サービス × タスクID × 送信元IP × ステータスコード) =====
