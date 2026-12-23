@@ -4179,8 +4179,8 @@ Remote peer closed connection => クライアント切断
     function Format-GcLine([datetime]$Time, [string]$Tag, [string]$Text) {
         return ('[{0:yyyy-MM-ddTHH:mm:ss.fff}+0900][{1:0.000}s][info][{2}] {3}' -f $Time, ($Time - $gcBase).TotalSeconds, $Tag, $Text)
     }
-    function New-MixedGcLog([int]$HeapMb, [int]$Base, [int]$Rise) {
-        # 20 分ごとに、並行サイクル → Mixed GC の連続 → Young GC。Mixed GC の終わりのヒープを期間中に Rise MB 増やす
+    function New-MixedGcLog([int]$HeapMb, [int]$Base, [int]$Rise, [int]$StepSec = 1200) {
+        # StepSec 秒ごとに、並行サイクル → Mixed GC の連続 → Young GC。Mixed GC の終わりのヒープを期間中に Rise MB 増やす
         $lines = [Collections.Generic.List[string]]::new()
         $lines.Add((Format-GcLine $gcBase 'gc' 'Using G1'))
         $lines.Add((Format-GcLine $gcBase 'gc,init' ('Heap Max Capacity: {0}M' -f $HeapMb)))
@@ -4189,7 +4189,7 @@ Remote peer closed connection => クライアント切断
             $after = [int][Math]::Round($Base + $Rise * $k / 8)
             foreach ($kind in 'Concurrent Start', 'Prepare Mixed', 'Mixed', 'Normal') {
                 $v = if ($kind -eq 'Mixed') { $after } else { $Base + 20 }
-                $lines.Add((Format-GcLine $gcBase.AddSeconds(300 + 1200 * $k + 20 * ($id % 4)) 'gc' ('GC({0}) Pause Young ({1}) (G1 Evacuation Pause) {2}M->{3}M({4}M) 20.000ms' -f $id, $kind, ($Base + 60), $v, $HeapMb)))
+                $lines.Add((Format-GcLine $gcBase.AddSeconds(300 + $StepSec * $k + 20 * ($id % 4)) 'gc' ('GC({0}) Pause Young ({1}) (G1 Evacuation Pause) {2}M->{3}M({4}M) 20.000ms' -f $id, $kind, ($Base + 60), $v, $HeapMb)))
                 $id++
             }
         }
@@ -4238,7 +4238,7 @@ Remote peer closed connection => クライアント切断
         'front/logs/api/application.log'       = $causeLog.ToString()
         'back/logs/api/wide.log'               = $wideLog
         'back/logs/api/mid/wide/access_log.log' = $wideAccess
-        'front/logs/api/mid/mix08/gc.log'      = (New-MixedGcLog 2048 500 8)
+        'front/logs/api/mid/mix08/gc.log'      = (New-MixedGcLog 2048 500 8 600)      # 24 時間以内に最大ヒープの 5% に達するペースでも、増加量が下限 (10.24 MB) 未満なら良好
         'front/logs/api/mid/mix16/gc.log'      = (New-MixedGcLog 2048 500 16)
         'front/logs/api/mid/mixsmall/gc.log'   = (New-MixedGcLog 200 100 6)
         'front/logs/api/mid/parallel/gc.log'   = ($gcParallel -join "`n") + "`n"
