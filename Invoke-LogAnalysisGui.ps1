@@ -425,7 +425,7 @@ function Update-ListEstimate {
             continue
         }
         $basis = Format-ListRowBasis $m
-        $text = ('対象 {0:N0} ファイル・XML 候補 約 {1:N0} 行のうち、一覧に出力するフラグが正常値以外の行は約 {4:N0} 行 ({2}: {3})。' -f $m.Files, $m.Rows, $basis.Label, $basis.Detail, $m.FlagRows)
+        $text = ('対象 {0:N0} ファイル・XML 候補 約 {1:N0} 行のうち、フラグが異常で一覧に出力する行は約 {3:N0} 行です ({2})。' -f $m.Files, $m.Rows, $basis.Label, $m.FlagRows) + $basis.Detail
         $text += ('処理時間の目安は、全候補行の読み込み・解析と、一覧への出力にかかる時間です (その他のログの解析時間は含みません)。根拠: {0}。' -f $est.Basis)
         if ($m.FlagRows -gt $ListExcelMaxRows) { $text += ('Excel の上限により {0:N0} 行を超える分は出力しません。' -f $ListExcelMaxRows) }
         $noteLbl.Text = $text

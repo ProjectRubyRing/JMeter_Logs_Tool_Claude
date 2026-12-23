@@ -542,27 +542,28 @@ function Measure-ListRows {
 }
 
 function Format-ListRowBasis {
-    # CLI (-EstimateListTime) と GUI で共用する、候補行数のラベルと根拠の説明
+    # CLI (-EstimateListTime) と GUI で共用する、候補行数のラベルと、数え方の説明 (文)
     # (末尾まで読んだ場合も簡易カウントの「候補行数」であり、本解析の最終出力行数「実数」とは区別する)
     param($Stats)
-    $scopeCaveat = '行頭に日時があり同じ行に XML 開始タグを含む候補行 (一覧に出力するのは、そのうち ErrorFlag / CA_ERRORFLG が正常値以外の行。同じ行にタグがない XML は正常値と同じ扱い)。時刻なし先頭行・継続行開始の XML・対象期間 (開始時刻 ～ 終了時刻) による絞り込みは反映していません'
+    $scope = '候補は、行頭に日時があり、同じ行に XML の開始タグがある行です。一覧に出力するのは、そのうち ErrorFlag / CA_ERRORFLG が異常な行です (同じ行にフラグのタグがない XML は、正常とみなします)。' +
+        '時刻のない行から始まる XML と、対象期間 (開始時刻 ～ 終了時刻) による絞り込みは、この件数に反映していません。'
     if ($Stats.Exact) {
         return [pscustomobject]@{
             Label  = '全ファイル走査済みの候補行数'
-            Detail = ('全ファイルを末尾まで走査して数えた件数 ({0})' -f $scopeCaveat)
+            Detail = '全ファイルを末尾まで読んで数えた件数です。' + $scope
         }
     }
     if ($Stats.HasDensity) {
         $gzNote = ''
-        if ($Stats.HasGzEstimate) { $gzNote = ('。.gz の未読・途中ファイルは圧縮後サイズ × {0:0.#} 倍を展開後サイズと仮定 (展開済みのバイト数を下限とする)' -f $ListGzRatio) }
+        if ($Stats.HasGzEstimate) { $gzNote = ('末尾まで読んでいない .gz ファイルは、圧縮後のサイズの {0:0.#} 倍を展開後のサイズとみなしています (展開済みのサイズがそれより大きい場合は、展開済みのサイズ)。' -f $ListGzRatio) }
         return [pscustomobject]@{
             Label  = '推定候補行数'
-            Detail = ('読めた範囲の展開後バイト密度 × ファイルサイズから推定{0} ({1})' -f $gzNote, $scopeCaveat)
+            Detail = '読んだ範囲の件数と、ファイルサイズから推定した件数です。' + $gzNote + $scope
         }
     }
     return [pscustomobject]@{
         Label  = '根拠不足 (未読あり)'
-        Detail = ('未読ファイル {0:N0} 件に対してサンプリングできたバイトがないため外挿できません ({1})' -f $Stats.UnreadFiles, $scopeCaveat)
+        Detail = ('読んでいないファイルが {0:N0} 件あり、推定に使えるデータがないため、件数を推定できません。' -f $Stats.UnreadFiles) + $scope
     }
 }
 

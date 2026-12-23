@@ -1499,7 +1499,7 @@ continuation NEEDLE
             if ($reqTrace.MaxTraceXmlRows -ne 0 -or $reqTrace.MaxAccessRows -ne 0) { throw "出力上限の既定が全件 (0) ではありません ($($reqTrace.MaxTraceXmlRows) / $($reqTrace.MaxAccessRows))" }
             $limText = [string]$script:Ui.TraceXmlLimit.SelectedItem
             if (-not $limText.StartsWith('全件 (異常 約 ')) { throw "tracelog_XML一覧 の出力上限の表示が想定外です ($limText)" }
-            if (-not $script:Ui.TraceXmlLimitNote.Text.Contains('対象 1 ファイル・XML 候補 約 1 行のうち、一覧に出力するフラグが正常値以外の行は約 ') -or -not $script:Ui.TraceXmlLimitNote.Text.Contains('全ファイル走査済みの候補行数')) { throw "推定の説明が想定外です ($($script:Ui.TraceXmlLimitNote.Text))" }
+            if (-not $script:Ui.TraceXmlLimitNote.Text.Contains('対象 1 ファイル・XML 候補 約 1 行のうち、フラグが異常で一覧に出力する行は約 ') -or -not $script:Ui.TraceXmlLimitNote.Text.Contains('全ファイル走査済みの候補行数')) { throw "推定の説明が想定外です ($($script:Ui.TraceXmlLimitNote.Text))" }
             Set-ListLimitItems $script:Ui.AccessXmlLimit @([pscustomobject]@{ Limit = [long]0; Text = '全件' }, [pscustomobject]@{ Limit = [long]10000; Text = '10,000 行まで' }) 10000
             $reqLim = Get-RunRequest
             if ($reqLim.MaxAccessRows -ne 10000) { throw "選んだ出力上限が Get-RunRequest に反映されていません ($($reqLim.MaxAccessRows))" }
