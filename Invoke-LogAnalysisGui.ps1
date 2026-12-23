@@ -583,8 +583,8 @@ function Register-DropTarget {
 #region ---------- 画面の作成 ----------
 
 function New-MainForm {
-    # メイン画面を作る (部品は $script:Ui に保存する)
-    param([string]$InitialZip)
+    # メイン画面を作る (部品は $script:Ui に保存する)。$WorkArea は画面を収める範囲 (既定は、タスクバーを除いた画面全体)
+    param([string]$InitialZip, [System.Drawing.Rectangle]$WorkArea = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea)
     $ui = $script:Ui
 
     $ownedFonts = New-Object System.Collections.Generic.List[System.Drawing.Font]
@@ -598,12 +598,12 @@ function New-MainForm {
     $gap = [int][Math]::Ceiling($em * 0.35)
     $buttonWidth = $em * 6
     $colGap = [int][Math]::Ceiling($em * 1.2)
-    $workArea = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea
-    $maxBodyWidth = [Math]::Max($em * 50, $workArea.Width - $em * 5)
+    $maxBodyWidth = [Math]::Max($em * 50, $WorkArea.Width - $em * 5)
     $leftWidth = [Math]::Min($em * 28, [int][Math]::Floor(($maxBodyWidth - $colGap) * 0.40))
     $rightWidth = [Math]::Min($em * 43, $maxBodyWidth - $colGap - $leftWidth)
     $totalWidth = $leftWidth + $colGap + $rightWidth
     $ui.Em = $em
+    $ui.WorkHeight = $WorkArea.Height
     $ui.ButtonHeight = [int][Math]::Ceiling($em * 1.75)
     $fontBold = New-Object System.Drawing.Font($font, [System.Drawing.FontStyle]::Bold)
     $ownedFonts.Add($fontBold)
@@ -639,9 +639,11 @@ function New-MainForm {
     # ----- メイン 2 カラム (左: 入力・対象・出力先 / 右: 出力する Excel ブックの内容) -----
     $body = New-Grid @($leftWidth, $colGap, $rightWidth) 'BodyPanel'
     $body.Margin = New-Object System.Windows.Forms.Padding(0, $gap, 0, 0)
+    $ui.Body = $body
 
     # ===== 左カラム =====
     $leftCol = New-Grid @(($leftWidth - $buttonWidth), $buttonWidth) 'LeftPanel'
+    $ui.LeftColumn = $leftCol
     $leftCol.Anchor = [System.Windows.Forms.AnchorStyles]'Top, Left, Right'
 
     # ----- 1. 解析する zip ファイル -----
@@ -662,7 +664,9 @@ function New-MainForm {
 
     # ----- 2. 分析するログの対象 (コンテナ・ECS サービス) -----
     Add-GridRow $leftCol @((New-Label '2. 分析するログの対象 (コンテナ・ECS サービス)' $fontBold $ColorAccent $em)) -Span
-    $targets = New-Grid @('Auto', '100%') 'TargetPanel'
+    $svcLabel = New-Label 'ECS サービス' $font
+    $labelWidth = $svcLabel.PreferredSize.Width + $gap
+    $targets = New-Grid @($labelWidth, ($leftWidth - $labelWidth)) 'TargetPanel'      # 列の幅を数値で決めておく (自動では、折り返しの行数より高さが大きくなることがある)
     $targets.Dock = [System.Windows.Forms.DockStyle]::Fill
     $targets.Margin = New-Object System.Windows.Forms.Padding(0, $gap, 0, 0)
 
@@ -688,7 +692,6 @@ function New-MainForm {
     }
     Add-GridRow $targets @($contLabel, $contFlow)
 
-    $svcLabel = New-Label 'ECS サービス' $null $null $gap
     $svcLabel.Anchor = [System.Windows.Forms.AnchorStyles]'Left, Top'
     $svcLabel.Margin = New-Object System.Windows.Forms.Padding(0, $gap, $gap, 0)
     $list = New-Object System.Windows.Forms.ListView
@@ -701,7 +704,7 @@ function New-MainForm {
     $list.HideSelection = $true
     $list.HeaderStyle = [System.Windows.Forms.ColumnHeaderStyle]::Nonclickable
     $list.Dock = [System.Windows.Forms.DockStyle]::Fill
-    $list.Height = $em * 10
+    $list.Height = $em * 10                              # 画面が低い場合は Update-FormHeight で縮める
     $list.Margin = New-Object System.Windows.Forms.Padding(0, $gap, 0, 0)
     [void]$list.Columns.Add('サービス名', $em * 10)
     [void]$list.Columns.Add('front', $em * 4, [System.Windows.Forms.HorizontalAlignment]::Right)
@@ -712,7 +715,7 @@ function New-MainForm {
 
     $svcFlow = New-Object System.Windows.Forms.FlowLayoutPanel
     $svcFlow.AutoSize = $true
-    $svcFlow.WrapContents = $false
+    $svcFlow.WrapContents = $true
     $svcFlow.Margin = New-Object System.Windows.Forms.Padding(0, $gap, 0, 0)
     $checkAll = New-Button 'すべて選択' 'CheckAllButton' ($em * 5)
     $checkAll.Margin = New-Object System.Windows.Forms.Padding(0, 0, $gap, 0)
@@ -720,7 +723,7 @@ function New-MainForm {
     $checkNone = New-Button 'すべて解除' 'CheckNoneButton' ($em * 5)
     $checkNone.Margin = New-Object System.Windows.Forms.Padding(0, 0, $gap, 0)
     $checkNone.Add_Click({ Set-AllServiceChecks $false })
-    $listNote = New-Label '数字は、選択中の出力内容で使うファイル数' $fontSmall $ColorMuted
+    $listNote = New-Label '数字は対象のファイル数' $fontSmall $ColorMuted
     $listNote.Anchor = [System.Windows.Forms.AnchorStyles]::Left
     $svcFlow.Controls.Add($checkAll)
     $svcFlow.Controls.Add($checkNone)
@@ -761,6 +764,7 @@ function New-MainForm {
 
     # ===== 右カラム: 4. 出力する Excel ブックの内容 (シート構成の選択) =====
     $rightCol = New-Grid @($rightWidth) 'RightPanel'
+    $ui.RightColumn = $rightCol
     $rightCol.Anchor = [System.Windows.Forms.AnchorStyles]'Top, Left, Right'
 
     Add-GridRow $rightCol @((New-Label '4. 出力する Excel ブックの内容 (シート構成の選択)' $fontBold $ColorAccent $gap))
@@ -860,7 +864,9 @@ function New-MainForm {
             Add-GridRow $secList @((New-ListLimitRow 'AccessXml' 'accesslog一覧' $fontSmall $indent $gap $descWidth))
         }
         elseif ($sec.Id -eq 'heapleak') {
-            Add-GridRow $secList @((New-Label '採取元メタデータがない場合は、同じ JVM・試験・採取条件の前後ファイルだけを入れてください。ヒープダンプには機密情報が含まれ得るため、管理された端末で扱ってください。' $fontSmall $ColorMuted 0 $descWidth))
+            $heapNote = New-Label '採取元メタデータがない場合は、同じ JVM・試験・採取条件の前後ファイルだけを入れてください。ヒープダンプには機密情報が含まれ得るため、管理された端末で扱ってください。' $fontSmall $ColorMuted 0 $descWidth
+            $heapNote.Margin = New-Object System.Windows.Forms.Padding($indent, 1, 0, 0)
+            Add-GridRow $secList @($heapNote)
         }
         elseif ($sec.Id -eq 'gc') {
             Add-GridRow $secList @((New-GcSettingsPanel $fontSmall $indent $gap $descWidth))
@@ -869,8 +875,8 @@ function New-MainForm {
 
     $secScroll.Controls.Add($secList)
     $prefH = $secList.GetPreferredSize((New-Object System.Drawing.Size($cardWidth, 0))).Height + 8
-    $maxPanelH = [Math]::Max($em * 14, $workArea.Height - $em * 17)
-    $secScroll.Height = [Math]::Min($prefH, $maxPanelH)
+    $ui.SectionHeight = [Math]::Min($prefH, [Math]::Max($em * 14, $WorkArea.Height - $em * 17))
+    $secScroll.Height = $ui.SectionHeight                # 画面が低い場合は Update-FormHeight で縮める
     Add-GridRow $rightCol @($secScroll)
 
     Add-GridRow $body @($leftCol, $null, $rightCol)
@@ -885,6 +891,8 @@ function New-MainForm {
     $line.Margin = New-Object System.Windows.Forms.Padding(0, $gap, 0, $gap)
     Add-GridRow $root @($line)
     $status = New-Label '' $null $ColorMuted 0 $totalWidth
+    $status.MaximumSize = New-Object System.Drawing.Size($totalWidth, ($em * 4))      # エラーの内容が長い場合は 4 行までにする (全文はメッセージとコンソール画面に表示する)
+    $status.AutoEllipsis = $true
     $ui.Status = $status
     $status.Name = 'StatusLabel'
     Add-GridRow $root @($status)
@@ -926,6 +934,15 @@ function New-MainForm {
 #endregion
 
 #region ---------- 画面の更新 ----------
+
+function Update-FormHeight {
+    # 画面が作業領域に収まるように、スクロールできる部分 (出力内容の一覧・ECS サービスの一覧) の高さを決める。
+    # 説明文の行数は、画面の幅・フォント・選択の状態で変わる。そのため、ほかの部分の高さは見積もらずに、配置した結果から求める
+    $ui = $script:Ui
+    $limit = $ui.WorkHeight - ($ui.Form.GetPreferredSize([System.Drawing.Size]::Empty).Height - $ui.Body.Height)     # 2 カラムの部分に使える高さ
+    $ui.SectionScroll.Height = [Math]::Min($ui.SectionHeight, [Math]::Max($ui.Em * 8, $limit - ($ui.RightColumn.Height - $ui.SectionScroll.Height)))
+    $ui.ServiceList.Height = [Math]::Min($ui.Em * 10, [Math]::Max($ui.Em * 3, $limit - ($ui.LeftColumn.Height - $ui.ServiceList.Height)))
+}
 
 function Update-Inventory {
     # zip ファイルの入力欄に合わせて、zip ファイル内のログの情報 (ECS サービスの一覧・ファイル数) を更新する
@@ -1183,6 +1200,7 @@ function Update-TargetCount {
             }
         }
     }
+    Update-FormHeight
 }
 
 function Update-StatusArea {
@@ -1206,6 +1224,7 @@ function Update-StatusArea {
         $ui.Status.ForeColor = $ColorAlert
     }
     $ui.OpenReportButton.Enabled = ($null -ne $r -and $r.Success -and [System.IO.File]::Exists($r.Report))
+    Update-FormHeight
 }
 
 #endregion

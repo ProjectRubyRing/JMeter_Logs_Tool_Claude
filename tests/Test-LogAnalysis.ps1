@@ -1538,6 +1538,41 @@ continuation NEEDLE
                 foreach ($f in $script:Ui.OwnedFonts) { if ($null -ne $f) { $f.Dispose() } }
             }
         }
+
+        # 画面の大きさ (タスクバーを除いた範囲) が違っても、下端のボタンまで収まり、文字が途中で切れないこと。解析がエラーで終わり、状態の表示が長くなった場合も収まること
+        function Get-ClippedText($Parent) {
+            foreach ($c in $Parent.Controls) {
+                if (($c -is [System.Windows.Forms.Label] -or $c -is [System.Windows.Forms.ButtonBase]) -and $c.Text.Length -gt 0) {
+                    $need = $c.GetPreferredSize([System.Drawing.Size]::new($c.Width, 0))
+                    if ($need.Width -gt $c.Width -or $need.Height -gt $c.Height -or $c.Right -gt $Parent.ClientSize.Width -or $c.Bottom -gt $Parent.ClientSize.Height) { $c.Text }
+                }
+                Get-ClippedText $c
+            }
+        }
+        foreach ($size in @('1024x720', '1280x672', '1366x720', '1920x1040')) {
+            $areaWidth, $areaHeight = $size.Split('x') | ForEach-Object { [int]$_ }
+            $form = New-MainForm $ZipFile ([System.Drawing.Rectangle]::new(0, 0, $areaWidth, $areaHeight))
+            try {
+                # テストする PC の画面より大きいフォームは、.NET が画面の大きさまで縮めるため、文字切れは確認しない
+                $need = $form.GetPreferredSize([System.Drawing.Size]::Empty)
+                if ($form.Width -ge $need.Width -and $form.Height -ge $need.Height) {
+                    $clipped = @(Get-ClippedText $form)
+                    if ($clipped.Count -gt 0) { throw "GUI の文字が途中で切れています (作業領域 $size): $($clipped -join ' / ')" }
+                }
+                foreach ($message in @('', ('エラーの内容 ' * 60))) {
+                    $script:State.LastResult = $null
+                    if ($message.Length -gt 0) { $script:State.LastResult = [pscustomobject]@{ Success = $false; Report = $null; Elapsed = [TimeSpan]::Zero; WarningCount = 0; Message = $message } }
+                    Update-StatusArea
+                    $need = $form.GetPreferredSize([System.Drawing.Size]::Empty)
+                    if ($need.Width -gt $areaWidth -or $need.Height -gt $areaHeight) { throw "GUI が作業領域に収まりません ($($need.Width)x$($need.Height) > $size。エラーの内容 $($message.Length) 文字)" }
+                }
+            }
+            finally {
+                $script:State.LastResult = $null
+                $form.Dispose()
+                foreach ($f in $script:Ui.OwnedFonts) { if ($null -ne $f) { $f.Dispose() } }
+            }
+        }
     }
     & $guiTestScript $guiDefs $toolRoot $secZip $caseDir
     } else { Write-Host 'GUI のカテゴリ操作テストは Windows のみ実行します。' }
