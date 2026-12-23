@@ -142,7 +142,7 @@ function Invoke-LogHeapLeakAnalysis {
         $group = $targets[$key]; $kind = [string]$group.Kind; $ex = $group.Files[0]
         Set-LogHeapCapturePair $ex $kind $null $null '前後ペア未確定'
         if ($group.Files.Count -gt 16) {
-            New-LogHeapDiagnosticRow $ex $kind '比較不可' @{ Detail = '同一対象の採取候補が16件を超えています。試験ごとにファイルを分けてください。' }
+            New-LogHeapDiagnosticRow $ex $kind '比較不可' @{ Detail = '同じ対象の採取ファイルの候補が 16 件を超えています。試験ごとにファイルを分けてください。' }
             continue
         }
         try {
@@ -152,23 +152,23 @@ function Invoke-LogHeapLeakAnalysis {
             $before = $null; $after = $null; $reason = ''; $method = ''; $reference = $null
             $unusedFiles = @()
             if ($bad.Count -gt 0 -or $be.Count -gt 1 -or $af.Count -gt 1) {
-                $reason = '前後ラベルが曖昧です。1試験の Before/After を各1件に絞ってください。'
+                $reason = 'ファイル名の Before/After の対応が 1 つに決まりません。1 回の試験につき、Before と After を 1 件ずつにしてください。'
             } elseif ($be.Count -eq 1 -and $af.Count -eq 1) {
                 $before = $be[0]; $after = $af[0]; $method = 'ファイル名の前後ラベル'
                 $unusedFiles = @($stamps | Where-Object { $_ -ne $before -and $_ -ne $after })
                 if ($null -ne $before.Stamp -and $null -ne $after.Stamp -and $before.Basis -eq $after.Basis -and $before.Stamp -ge $after.Stamp) {
-                    $reason = 'Before の取得時刻が After 以上です。ラベルと実際の取得順を確認してください。'
+                    $reason = 'Before の取得時刻が After と同じか、After より後です。ラベルと実際の取得順を確認してください。'
                 }
             } elseif ($stamps.Count -eq 2) {
                 $ordered = @($stamps | Sort-Object Stamp)
                 if ($null -ne $ordered[0].Stamp -and $null -ne $ordered[1].Stamp -and $ordered[0].Basis -eq $ordered[1].Basis -and
                         $ordered[0].Stamp -lt $ordered[1].Stamp -and $ordered[0].Role -ne 'after' -and $ordered[1].Role -ne 'before') {
                     $before = $ordered[0]; $after = $ordered[1]; $method = '採取日時 (' + $before.Basis + ')'
-                } else { $reason = '採取順が確定できません。信頼できる日時または明確な前後ラベルが必要です。' }
+                } else { $reason = '採取順を確定できません。ファイル名に採取日時、または before / after を含めてください。' }
             } elseif ($stamps.Count -eq 1) {
-                $reason = '前後ペアがありません。単一時点の大きいクラス・保持元を参考表示します。'
+                $reason = '前後の採取ファイルがそろっていません。1 時点だけの大きいクラスと保持元を、参考として表示します。'
                 $reference = $stamps[0]
-            } else { $reason = '安全に前後を確定できません。1試験の Before/After を各1件に絞ってください。' }
+            } else { $reason = '前後の対応を確定できません。1 回の試験につき、Before と After を 1 件ずつにしてください。' }
             if ($reason) {
                 $filesText = ($group.Files | ForEach-Object { [string]$_.Source }) -join ' / '
                 $status = if ($reference) { '単一時点' } else { '比較不可' }
@@ -629,29 +629,29 @@ function Add-LogHeapGcConsistencyRows {
                 if ($w.First -lt $w.Last) { $matches++ }
             }
             if ($zipAnchoredRef) {
-                $notes.Add($kind + ': gc.log は uptime のみのため ZIP 更新日時から推定した期間で照合しています（オフセット不明のため要確認）')
+                $notes.Add($kind + ': gc.log には経過時間 (uptime) しか記録されていないため、ZIP 内の更新日時から推定した期間で照合しています（UTC との時差が不明なため要確認）')
             } elseif ($wallReference) {
-                $notes.Add($kind + ': GC ログの UTC オフセットがないため、ファイル名とログ表記の時刻は参考です')
+                $notes.Add($kind + ': GC ログの時刻に UTC との時差がないため、ファイル名とログの時刻は参考として比べています')
             }
             if ($comparable -eq 0) {
                 $soft = $true
                 $nonHardValid++
                 $kindVerdicts[$kind] = '要確認'
-                if ($windows.Count -gt 0 -and -not $wallReference) { $notes.Add($kind + ': 採取と GC 記録を同じ時刻基準にできないか、採取時刻を取得できません') }
+                if ($windows.Count -gt 0 -and -not $wallReference) { $notes.Add($kind + ': 採取時刻を取得できないか、採取時刻と GC 記録の時刻の基準をそろえられません') }
                 continue
             }
             $evaluated++
             $kindHard = $false
             $kindSoft = ($windows.Count -gt 1) -or ($null -ne $taskEvidence -and $taskEvidence.Incomplete)
             if ($reversed -eq $comparable) {
-                $kindHard = $true; $notes.Add($kind + ' の Before が After 以後です')
+                $kindHard = $true; $notes.Add($kind + ' の Before の採取時刻が After と同じか、After より後です')
             } elseif ($matches -eq 0) {
                 if (-not $taskEvidence.Incomplete -and $comparable -eq $windows.Count -and
                     $reversed -eq 0 -and ($seenBefore -xor $seenAfter)) {
                     if (($windows | Where-Object { $_.First -eq $_.Last } | Select-Object -First 1)) { $kindSoft = $true }
                     else { $kindHard = $true }
                     $notes.Add($kind + ' の前後区間は観測できた GC 記録と重なりません')
-                } else { $kindSoft = $true; $notes.Add($kind + ': 重複する連続 GC 記録を確認できません') }
+                } else { $kindSoft = $true; $notes.Add($kind + ': 採取の前後区間と重なる、連続した GC 記録を確認できません') }
             } elseif ($comparable -lt $windows.Count -or $reversed -gt 0) { $kindSoft = $true }
 
             if ($kindHard) {
@@ -980,14 +980,14 @@ function Build-LogHeapReportModel {
         $srcText = if ($srcArr.Count -gt 1) { ($srcArr -join ' + ') + '（合算なし）' } else { $srcArr[0] + ' のみ' }
         $noteParts = [Collections.Generic.List[string]]::new()
         if ($item.Strength -eq 4) {
-            $noteParts.Add(('Static フィールド「{0}」の保持量が増加。上限・解放漏れを最優先確認。' -f $r.Candidate))
+            $noteParts.Add(('Static フィールド「{0}」の保持量が増加。上限の有無と解放漏れを最優先で確認してください。' -f $r.Candidate))
         } elseif ($item.Strength -eq 3) {
-            $noteParts.Add(('クラス「{0}」の保持サイズが増加。参照元・キャッシュ保持を確認。' -f $r.Candidate))
+            $noteParts.Add(('クラス「{0}」の保持サイズが増加。参照元と、キャッシュに残っていないかを確認してください。' -f $r.Candidate))
         } elseif ($item.Strength -eq 2) {
             $cntTxt = if ($null -ne $r.DeltaCount -and [long]$r.DeltaCount -gt 0) { ('（+{0:N0} 個）' -f [long]$r.DeltaCount) } else { '' }
-            $noteParts.Add(('クラス「{0}」のインスタンス占有量が増加{1}。一時的な増加か単調増加かを確認。' -f $r.Candidate, $cntTxt))
+            $noteParts.Add(('クラス「{0}」のインスタンスの合計サイズが増加{1}。一時的な増加か、増え続けているかを確認してください。' -f $r.Candidate, $cntTxt))
         } else {
-            $noteParts.Add(('クラス「{0}」のインスタンス数が増加。サイズ増を伴うか継続監視。' -f $r.Candidate))
+            $noteParts.Add(('クラス「{0}」のインスタンス数が増加。合計サイズも増えるか、続けて確認してください。' -f $r.Candidate))
         }
         $candPath = ''
         if ($r.PathToRoot) {
@@ -1179,7 +1179,7 @@ function Build-LogHeapReportModel {
                 }
             }
             '不一致' {
-                $crossNoteParts.Add('採取ファイルの前後区間と gc.log の観測期間が重なっていません（または Before が After 以後）。別試験・別タスクのファイルが混在していないか確認してください。')
+                $crossNoteParts.Add('採取ファイルの前後区間と gc.log の観測期間が重なっていません（または Before の採取時刻が After と同じか、After より後です）。別試験・別タスクのファイルが混在していないか確認してください。')
             }
             default {
                 if ($null -ne $meta -and $null -ne $meta.PSObject.Properties['SawUnsupportedTimestamp'] -and $meta.SawUnsupportedTimestamp) {
@@ -1329,24 +1329,25 @@ function Build-LogHeapReportModel {
     if ($gcHeapGrowingTasks -gt 0 -or $gcFullGcTasks -gt 0) {
         $gcOverviewText += ("`nGC 後のヒープ使用量が最初と最後の測定で 20 MB 以上増えたタスクは {0} 件、Full GC の記録があるタスクは {1} 件です。セクション 3 に測定範囲と結果を示します。" -f $gcHeapGrowingTasks, $gcFullGcTasks)
     } else {
-        $gcOverviewText += "`n時刻「一致」は採取時刻と gc.log 観測期間の整合を示すものであり、同一 JVM やリーク確定の証明ではありません。詳細はセクション 3 を確認してください。"
+        $gcOverviewText += "`n「一致」は、採取時刻が gc.log の記録期間に合っていることだけを示します。同じ JVM であることや、リークがあることの証明ではありません。詳しくはセクション 3 を確認してください。"
     }
 
     $actionBullets = [Collections.Generic.List[string]]::new()
     if ($staticHitCount -gt 0) {
         $sTop = @($sortedActive | Where-Object { $_.Strength -eq 4 } | Select-Object -First 1)[0]
-        $actionBullets.Add(('【最優先】Static 保持元（{0}）の保持サイズが増加しています。セクション 2 の .class / .java の候補とセクション 4 の参照経路（Path to Root）から、static コレクション・キャッシュの上限や解放漏れをソースコードで確認してください。' -f $sTop.Row.Candidate))
+        $actionBullets.Add(('【最優先】Static 保持元（{0}）の保持サイズが増加しています。セクション 2 の .class / .java の候補とセクション 4 の参照経路（Path to Root）から、static のコレクションやキャッシュに上限があるか、解放漏れがないかをソースコードで確認してください。' -f $sTop.Row.Candidate))
     } elseif ($activeCount -gt 0) {
-        $actionBullets.Add('セクション 2 の優先調査プログラム・クラスファイル一覧の上位から順に、キャッシュ・セッション・ThreadLocal・コレクション等の保持ロジックを確認してください。')
+        $actionBullets.Add('セクション 2 の優先調査プログラム・クラスファイル一覧の上位から順に、キャッシュ・セッション・ThreadLocal・コレクションなどで、オブジェクトを持ち続けている処理がないか確認してください。')
     }
     if ($summary.Held -gt 0 -or $summary.Gc['不一致'] -gt 0 -or $summary.Gc['要確認'] -gt 0) {
-        $actionBullets.Add('gc.log 照合で「不一致」または「要確認」のタスクがあります。セクション 3 で採取ファイルの時刻と gc.log の観測期間（現地時刻）を見比べ、別試験・JVM再起動を跨いだ採取でないか確認してください。')
+        $actionBullets.Add('gc.log 照合で「不一致」または「要確認」のタスクがあります。セクション 3 で採取ファイルの時刻と gc.log の観測期間（現地時刻）を見比べ、別の試験のファイルや、JVM の再起動をまたいだ採取でないか確認してください。')
     }
     $actionBullets.Add('起動直後やキャッシュへの初回登録時には、メモリ使用量が一時的に増えます。同じタスク・同じ負荷で試験を延長し、ウォームアップ後も GC 後の使用量が増え続けるか確認してください。')
     $actionText = @(for ($i = 0; $i -lt $actionBullets.Count; $i++) { '{0}. {1}' -f ($i + 1), $actionBullets[$i] }) -join "`n"
 
-    $premiseText = '・本シートの前後比較はログの集計期間指定とは独立して、perf フォルダ内の採取ファイル（jcmd GC.class_histogram / GC.heap_dump）を同一タスク単位で突き合わせています。' + "`n" +
-        '・ヒストグラムのサイズは JVM 実測値、HPROF の浅いサイズ・保持サイズ（Retained）は 64bit HotSpot（圧縮参照・8B境界）仮定の推定値です。増加候補はリークの確定ではありません。'
+    $premiseText = '・このシートの前後比較は、ログの集計期間の指定とは関係なく、perf フォルダー内の採取ファイル（jcmd GC.class_histogram / GC.heap_dump）を同じタスクどうしで比べています。' + "`n" +
+        '・浅いサイズはオブジェクト自身の大きさ、保持サイズ（Retained）は、そのオブジェクトが不要になったときに一緒に解放できるメモリの合計です。' + "`n" +
+        '・ヒストグラムのサイズは JVM の実測値、HPROF の浅いサイズと保持サイズは 64 ビットの HotSpot（圧縮参照・8 B 境界）を仮定した推定値です。増加候補はリークの確定ではありません。'
 
     $overviewItems = @(
         @('総合判定・概況', $overallText, $overallAlert),

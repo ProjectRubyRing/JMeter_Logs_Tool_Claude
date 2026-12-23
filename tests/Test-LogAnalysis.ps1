@@ -924,9 +924,9 @@ continuation NEEDLE
     # 一覧に出力するのは ErrorFlag が 0 以外の行だけ (XML は 3 件: ErrorFlag 0 (REQ-OK) は出力しない。List<String> と <init> は XML として数えない)
     Assert-Equal 2 @($rawSheets['tracelog_XML一覧'].row | Where-Object { [int]$_.r -gt 4 }).Count 'tracelog XML の一覧は ErrorFlag が 0 以外の 2 件'
     Assert-Equal $false $rawSheets['tracelog_XML一覧'].InnerText.Contains('REQ-OK') 'tracelog XML: ErrorFlag=0 の行は一覧に出力しない'
-    Assert-Equal $true (Get-CellText $rawSheets['tracelog_XML一覧'] 'A2').Contains('ErrorFlag が正常値以外 (異常) の 2 件のみ出力') 'tracelog XML の注記: 異常のみ出力'
-    Assert-Equal $true (Get-CellText $rawSheets['tracelog_XML一覧'] 'A2').Contains('XML 全 3 行 (異常でない 1 行は出力しません)') 'tracelog XML の注記: 全件数と出力しない件数'
-    Assert-Equal $true (Get-CellText $rawSheets['tracelog_XML一覧'] 'A3').Contains('正常値 (空 (値なし)') 'tracelog XML の注記: 正常値の定義'
+    Assert-Equal $true (Get-CellText $rawSheets['tracelog_XML一覧'] 'A2').Contains('ErrorFlag が異常な 2 件のみ出力') 'tracelog XML の注記: 異常のみ出力'
+    Assert-Equal $true (Get-CellText $rawSheets['tracelog_XML一覧'] 'A2').Contains('XML 全 3 行 (正常な 1 行は出力しません)') 'tracelog XML の注記: 全件数と出力しない件数'
+    Assert-Equal $true (Get-CellText $rawSheets['tracelog_XML一覧'] 'A3').Contains('正常とみなし、出力しません: 値なし、0 を表す数値 (0・00・0.0・-0 など)、false、none、normal、ok、「-」。') 'tracelog XML の注記: 正常とみなす値の定義'
     $txHdrRaw = Get-HeaderCellStyles $rawSheets['tracelog_XML一覧']
     Assert-Equal '38' $txHdrRaw['ErrorFlag(★重要)'] 'ErrorFlag 見出しの強調スタイル'
     Assert-Equal $false $txHdrRaw.ContainsKey('InfraHeader/ReqId') 'Raw モードでは tracelog XML を列展開しない'
@@ -946,8 +946,8 @@ continuation NEEDLE
     Assert-Equal $false $axHdrRaw.ContainsKey('IPADDRESS') 'Raw モードでは CA_ERRORFLG 以外を列展開しない'
     # accesslog は 3 件 (CA_ERRORFLG が 0 / 1 / 0)。一覧に出力するのは CA_ERRORFLG が 0 以外の 1 件だけ
     Assert-Equal 1 @($rawSheets['accesslog一覧'].row | Where-Object { [int]$_.r -gt 4 }).Count 'accesslog の一覧は CA_ERRORFLG が 0 以外の 1 件'
-    Assert-Equal $true (Get-CellText $rawSheets['accesslog一覧'] 'A2').Contains('CA_ERRORFLG が正常値以外 (異常) の 1 件のみ出力') 'accesslog の注記: 異常のみ出力'
-    Assert-Equal $true (Get-CellText $rawSheets['accesslog一覧'] 'A2').Contains('XML 全 3 行 (異常でない 2 行は出力しません)') 'accesslog の注記: 全件数と出力しない件数'
+    Assert-Equal $true (Get-CellText $rawSheets['accesslog一覧'] 'A2').Contains('CA_ERRORFLG が異常な 1 件のみ出力') 'accesslog の注記: 異常のみ出力'
+    Assert-Equal $true (Get-CellText $rawSheets['accesslog一覧'] 'A2').Contains('XML 全 3 行 (正常な 2 行は出力しません)') 'accesslog の注記: 全件数と出力しない件数'
     $axRow1Raw = Get-TableRow $rawSheets['accesslog一覧'] 5
     $axRow2Raw = $axRow1Raw
     $axSt2Raw = Get-TableCellStyles $rawSheets['accesslog一覧'] 5
@@ -1058,7 +1058,7 @@ continuation NEEDLE
 
     # 4) 一覧の出力上限 (-MaxTraceXmlRows / -MaxAccessRows、既定は全件) と概要シート (ErrorFlag / CA_ERRORFLG の時間帯別件数分布。常に全件で集計)
     Assert-Equal 2 @($expSheets['tracelog_XML一覧'].row | Where-Object { [int]$_.r -gt 4 }).Count '既定 (全件): tracelog_XML一覧 は ErrorFlag が 0 以外の全 2 行'
-    Assert-Equal $false (Get-CellText $expSheets['tracelog_XML一覧'] 'A2').Contains('行のみ出力') '既定 (全件): 打ち切りの注意なし'
+    Assert-Equal $false (Get-CellText $expSheets['tracelog_XML一覧'] 'A2').Contains('(上限 -MaxTraceXmlRows') '既定 (全件): 打ち切りの注意なし'
     [void](& $analyzer -ZipPath $featZip -OutputPath $report -WorkPath $featWork -MaxTraceXmlRows 1 -MaxAccessRows 1)
     Test-WorkbookStructure $report
     $limSheets = Read-Report $report
@@ -1072,10 +1072,10 @@ continuation NEEDLE
     Assert-Equal ([array]::IndexOf($limOrder, 'tracelog_XML一覧') + 1) ([array]::IndexOf($limOrder, 'tracelog_XML概要')) 'tracelog_XML概要 は一覧の直後'
     Assert-Equal ([array]::IndexOf($limOrder, 'accesslog一覧') + 1) ([array]::IndexOf($limOrder, 'accesslog概要')) 'accesslog概要 は一覧の直後'
     Assert-Equal 1 @($limSheets['tracelog_XML一覧'].row | Where-Object { [int]$_.r -gt 4 }).Count '-MaxTraceXmlRows 1: 一覧は 1 行'
-    Assert-Equal $true ((Get-CellText $limSheets['tracelog_XML一覧'] 'A2').Contains('ErrorFlag 異常 (正常値以外) の 2 件のうち 1 件のみ出力 (上限 -MaxTraceXmlRows') -and (Get-CellText $limSheets['tracelog_XML一覧'] 'A2').Contains('異常と判定した行のうち出現順の先着 1 件')) '-MaxTraceXmlRows 1: 一覧の注意 (出力対象は ErrorFlag 異常の行)'
+    Assert-Equal $true ((Get-CellText $limSheets['tracelog_XML一覧'] 'A2').Contains('ErrorFlag が異常 (正常値以外) の 2 件のうち 1 件のみ出力 (上限 -MaxTraceXmlRows') -and (Get-CellText $limSheets['tracelog_XML一覧'] 'A2').Contains('異常と判定した行のうち、zip 内の並び順で先に見つかった 1 件を時刻順に並べています')) '-MaxTraceXmlRows 1: 一覧の注意 (出力対象は ErrorFlag 異常の行)'
     Assert-Equal 1 @($limSheets['accesslog一覧'].row | Where-Object { [int]$_.r -gt 4 }).Count '-MaxAccessRows 1: 一覧は 1 行'
     $txOv = @((Get-SheetRows $limSheets['tracelog_XML概要']).ToArray())
-    Assert-Equal $true ((Get-CellText $limSheets['tracelog_XML概要'] 'A2').Contains('一覧シートへの出力は ErrorFlag が正常値以外 (異常) の 2 行のうち 1 行 (出力上限)') -and (Get-CellText $limSheets['tracelog_XML概要'] 'A2').Contains('正常な行を含む全 3 行を集計')) 'tracelog_XML概要: 一覧の条件・上限にかかわらず正常な行を含む全件を集計'
+    Assert-Equal $true ((Get-CellText $limSheets['tracelog_XML概要'] 'A2').Contains('一覧シートには ErrorFlag が異常な 2 行のうち 1 行 (出力上限) だけを出力していますが、') -and (Get-CellText $limSheets['tracelog_XML概要'] 'A2').Contains('正常な行を含む全 3 行を集計')) 'tracelog_XML概要: 一覧の条件・上限にかかわらず正常な行を含む全件を集計'
     $txVal = @{}
     foreach ($row in ($txOv | Where-Object { $_['D'] -eq '正常' -or $_['D'] -eq '異常' })) { $txVal[$row['A']] = $row['B'] + '/' + $row['D'] }
     Assert-Equal '1/正常' $txVal['0'] 'tracelog_XML概要: ErrorFlag=0 は 1 件・正常'
@@ -1847,9 +1847,9 @@ continuation NEEDLE
         Assert-Equal 2 @($fl['accesslog一覧'].row | Where-Object { [int]$_.r -gt 4 }).Count "フラグ ($mode): accesslog一覧は 1・true の 2 行だけ"
         $flAxStyles = @(5..6 | ForEach-Object { (Get-TableCellStyles $fl['accesslog一覧'] $_)['CA_ERRORFLG'] }) -join ','
         Assert-Equal '39,39' $flAxStyles "フラグ ($mode): 一覧の CA_ERRORFLG は 1・true (異常、赤強調 39)"
-        Assert-Equal $true ((Get-CellText $fl['tracelog_XML一覧'] 'A2').Contains('ErrorFlag が正常値以外 (異常) の 2 件のみ出力')) "フラグ ($mode): 一覧の注記の異常件数"
-        Assert-Equal $true ((Get-CellText $fl['tracelog_XML一覧'] 'A2').Contains('XML 全 8 行 (異常でない 6 行は出力しません)')) "フラグ ($mode): 一覧の注記の全件数"
-        Assert-Equal $true ((Get-CellText $fl['accesslog一覧'] 'A2').Contains('XML 全 4 行 (異常でない 2 行は出力しません)')) "フラグ ($mode): accesslog 一覧の注記の全件数"
+        Assert-Equal $true ((Get-CellText $fl['tracelog_XML一覧'] 'A2').Contains('ErrorFlag が異常な 2 件のみ出力')) "フラグ ($mode): 一覧の注記の異常件数"
+        Assert-Equal $true ((Get-CellText $fl['tracelog_XML一覧'] 'A2').Contains('XML 全 8 行 (正常な 6 行は出力しません)')) "フラグ ($mode): 一覧の注記の全件数"
+        Assert-Equal $true ((Get-CellText $fl['accesslog一覧'] 'A2').Contains('XML 全 4 行 (正常な 2 行は出力しません)')) "フラグ ($mode): accesslog 一覧の注記の全件数"
     }
     $flOv = @((Get-SheetRows $fl['tracelog_XML概要']).ToArray())
     $flVal = @{}
@@ -2675,7 +2675,7 @@ continuation NEEDLE
     Assert-Equal '2' ([string]@($j21Gc | Where-Object { $_['種別'] -eq 'Pause Young (Normal)' })[0]['並列ワーカー数']) 'J21: 退避のワーカー数 (Using 2 workers of 2 for evacuation) は停止のワーカー数'
     $j21LongFind = @((Get-TableRows $j21Rep['GC所見']) | Where-Object { $_['項目'] -eq '停止時間が長い (Young / Mixed GC など)' })
     Assert-Equal 1 $j21LongFind.Count 'J21: 停止時間が長い (Full GC 以外の最大 350 ms) の所見'
-    Assert-Equal $true $j21LongFind[0]['状況 (詳細な説明)'].Contains('G1 の停止時間の目標 (200 ms。ツールの既定値') "J21: 停止時間の目標 (既定 200 ms) を超えた説明 ($($j21LongFind[0]['状況 (詳細な説明)']))"
+    Assert-Equal $true $j21LongFind[0]['状況 (詳細な説明)'].Contains('G1 の停止時間の目標 200 ms (ツールの既定値') "J21: 停止時間の目標 (既定 200 ms) を超えた説明 ($($j21LongFind[0]['状況 (詳細な説明)']))"
     $j21Ins = @{}
     foreach ($r in (Get-TableRows $j21Rep['GC考察'])) { $j21Ins[$r['観点']] = $r }
     Assert-Equal 18 $j21Ins.Count 'J21: GC考察は 18 観点 (メモリリーク (GC 後ヒープの増加傾向) を含む)'
@@ -2700,7 +2700,7 @@ continuation NEEDLE
     Assert-Equal $true $j21Ins['GC の CPU 時間と並列度']['根拠 (GC ログの数値)'].Contains('記録あり 1/2 回') 'J21: 実ワーカー数のない Full GC を並列度の評価から除外'
     Assert-Equal $true $j21Ins['ヒープの構成とサイジング']['根拠 (GC ログの数値)'].Contains('初期 512 MB') 'J21: gc,init の Heap Initial Capacity'
     Assert-Equal '注意' $j21Ins['access_log との突合せ (同じ ECS タスク・同じ区間)']['判定'] 'J21: GC 高負荷区間に 5xx が集中 (注意)'
-    Assert-Equal $true $j21Ins['access_log との突合せ (同じ ECS タスク・同じ区間)']['根拠 (GC ログの数値)'].Contains('5xx 8 (40.00%)') 'J21: 突合せの 5xx 件数・割合'
+    Assert-Equal $true $j21Ins['access_log との突合せ (同じ ECS タスク・同じ区間)']['根拠 (GC ログの数値)'].Contains('5xx 8 件 (40.00%)') 'J21: 突合せの 5xx 件数・割合'
     foreach ($r in $j21Ins.Values) {
         foreach ($col in '根拠 (GC ログの数値)', '判定のしきい値', '考察') {
             Assert-Equal $false ([string]::IsNullOrEmpty($r[$col])) "J21: GC考察 [$($r['観点'])] の $col あり"
@@ -2741,7 +2741,7 @@ continuation NEEDLE
     $corrRep = Read-Report $corrOut
     $corrRow = (Get-TableRows $corrRep['GC考察']) | Where-Object { $_['観点'] -like 'access_log との突合せ*' }
     Assert-Equal '評価不可' $corrRow['判定'] '5xx の比較先にリクエストがない'
-    Assert-Equal $true $corrRow['根拠 (GC ログの数値)'].Contains('5xx 8 (40.00%)') '5xx の比較先がない場合も高負荷側の測定値を表示'
+    Assert-Equal $true $corrRow['根拠 (GC ログの数値)'].Contains('5xx 8 件 (40.00%)') '5xx の比較先がない場合も高負荷側の測定値を表示'
 
 
     # 並行サイクルの開始行あり・終了行のみ・Undo Cycle を混ぜて Full GC との重なりを確認。
@@ -2782,7 +2782,7 @@ continuation NEEDLE
     Assert-Equal $true $j21PsT['停止時間の目標の根拠'].Contains('-GcPauseTargetMs') 'J21: 目標の根拠に指定値と記載'
     # 目標 1,000 ms では Full GC 以外の最大 350 ms は目標以内のため、GC所見・GCグラフに「目標を超えています」(既定値 200 ms との比較) と書かない
     $j21LongFindT = @((Get-TableRows $j21RepT['GC所見']) | Where-Object { $_['項目'] -eq '停止時間が長い (Young / Mixed GC など)' })[0]
-    Assert-Equal $false ($j21LongFindT['状況 (詳細な説明)'].Contains('停止時間の目標 (') -or $j21LongFindT['状況 (詳細な説明)'].Contains('既定値 200 ms')) "J21: -GcPauseTargetMs 1000 では目標超過と書かない ($($j21LongFindT['状況 (詳細な説明)']))"
+    Assert-Equal $false ($j21LongFindT['状況 (詳細な説明)'].Contains('停止時間の目標') -or $j21LongFindT['状況 (詳細な説明)'].Contains('既定値 200 ms')) "J21: -GcPauseTargetMs 1000 では目標超過と書かない ($($j21LongFindT['状況 (詳細な説明)']))"
     # J21: -GcRuleFile でしきい値を変更 (TTSP の注意 100 → 200 ms で良好)・不明な項目は警告・負の値はエラー
     $j21Rule = Join-Path $caseDir 'gc-rules.json'
     [IO.File]::WriteAllText($j21Rule, '{ "TtspNoteMs": 200, "NoSuchRule": 1 }', [Text.UTF8Encoding]::new($true))
@@ -2988,12 +2988,12 @@ continuation NEEDLE
     }
     Assert-Equal '注意' $lkChart['lk-rise']['I'] 'LK: GCグラフ (ヒープ使用量) の評価は増加の兆候で注意'
     Assert-Equal $true ($lkChart['lk-rise']['R'].Contains('判定に必要な情報が不足しているため判定できません') -and $lkChart['lk-rise']['R'].Contains('メモリリークの兆候の可能性があります')) 'LK: GCグラフの評価に判定できない旨と兆候'
-    Assert-Equal $true $lkChart['lk-rise']['J'].Contains('増加傾向 (暫定の回帰。区間・期間が不足のため判定には使わない)') 'LK: GCグラフの読み取りに暫定の回帰直線'
+    Assert-Equal $true $lkChart['lk-rise']['J'].Contains('区間数または期間が足りないため、メモリリークの判定には使わない暫定値です') 'LK: GCグラフの読み取りに暫定の回帰直線'
     Assert-Equal '良好' $lkChart['lk-flat']['I'] 'LK: 判定不可でもヒープ使用量のグラフ (生存データ量) の評価は変えない'
     Assert-Equal $true $lkChart['lk-flat']['R'].Contains('メモリリークの判定: 判定不可 (') "LK: GCグラフの評価に判定不可を明記 ($($lkChart['lk-flat']['R']))"
     Assert-Equal $false (($lkChart.Values | ForEach-Object { $_['J'] + $_['R'] }) -join '').Contains('8 点未満のため算出対象外') 'LK: 「2 時間以上・8 点未満」の誤記を出さない'
     $lkGcOv = Get-OverviewText $lkRep['サマリー'] 'GC'
-    Assert-Equal $true $lkGcOv.Contains('メモリリーク (GC 後ヒープの増加傾向) の判定は、増加傾向あり 1 個、緩やかな増加の兆候があるが判定に必要な情報が不足 2 個、判定に必要な情報が不足して判定不可 3 個です') "LK: サマリーにメモリリークの判定の内訳 ($lkGcOv)"
+    Assert-Equal $true $lkGcOv.Contains('メモリリーク (GC 後ヒープの増加傾向) の判定は、増加傾向あり 1 個、判定不可 (緩やかな増加の兆候あり) 2 個、判定不可 3 個です') "LK: サマリーにメモリリークの判定の内訳 ($lkGcOv)"
     Invoke-BothModes $lkZip 'LK C#/PS 一致 (メモリリークの判定)' @{ Section = @('core', 'gc') }
     # 対象期間 (既定はログの終了日の 0:00 から) の外に同じ JVM の稼働中の GC がある場合は、開始時刻を前にすると判定できる旨を案内する
     $lkWinZip = Join-Path $caseDir 'lk-win.zip'
@@ -3411,7 +3411,7 @@ CommandLine flags: -XX:+UseParallelGC -XX:MaxHeapSize=2g -XX:InitialHeapSize=512
     Assert-Equal $true $cfgSheets['GC考察'].InnerText.Contains('1.25 vCPU') '変更したコンテナ vCPU'
     $cfgRow = (Get-TableRows $cfgSheets['GC一覧']) | Where-Object { $_['ECS タスクID'] -eq 'a' }
     Assert-Equal '50' $cfgRow['使用率(GC 前, %)'] '再開時にも変更後の MAX を分母として計算'
-    Assert-Equal $true $cfgSheets['GC所見'].InnerText.Contains('最大ヒープ (MAX) 1,024 MB') 'GC 所見の補完元'
+    Assert-Equal $true $cfgSheets['GC所見'].InnerText.Contains('最大ヒープ 1,024 MB (構成前提)') 'GC 所見の補完元'
     # 解析条件・総合評価の文に、書式の置換漏れ ({0:N0} など) が残らないこと (タスク負荷分散の解析条件で -f の優先順位により置換されていなかった)
     $cfgSummaryText = $cfgSheets['サマリー'].InnerText
     Assert-Equal '' ([regex]::Match($cfgSummaryText, '\{\d+(?::[^{}]*)?\}').Value) 'サマリーに書式の置換漏れがない'
@@ -3947,12 +3947,12 @@ broken-3
     # GC jvm fast-skip: "Merge Heap Roots" in gc.log must NOT be extracted as SQL
     Assert-Equal $false $r456['SQL一覧'].InnerText.Contains('Merge Heap Roots') 'GC fast-skip: gc.log の Merge Heap Roots を SQL 誤抽出しない'
     # R4: Truncation selection rule
-    Assert-Equal $true (Get-CellText $r456['AP_エラー一覧'] 'A2').Contains('zip 内の出現順で先に見つかった 1 件を表示時に時刻順へ並べたもので、上限到達後のファイル・行は一覧に含まれません') 'R4: AP_エラー一覧の上限注意に選び方を明記'
-    Assert-Equal $true (Get-CellText $r456['accesslog一覧'] 'A2').Contains('異常と判定した行のうち出現順の先着 1 件を表示時に時刻順へ並べたもので、上限到達後のファイル・行は一覧に含まれません') 'R4: accesslog一覧の上限注意に選び方を明記'
-    Assert-Equal $true $r456['サマリー'].InnerText.Contains('zip 内の出現順で先に見つかった先着分') 'R4: サマリーの一覧の上限に選び方を明記'
+    Assert-Equal $true (Get-CellText $r456['AP_エラー一覧'] 'A2').Contains('zip 内の並び順で先に見つかった 1 件を時刻順に並べています (上限に達した後に読み込んだファイル・行は含まれません)') 'R4: AP_エラー一覧の上限注意に選び方を明記'
+    Assert-Equal $true (Get-CellText $r456['accesslog一覧'] 'A2').Contains('異常と判定した行のうち、zip 内の並び順で先に見つかった 1 件を時刻順に並べています (上限に達した後に読み込んだファイル・行は含まれません)') 'R4: accesslog一覧の上限注意に選び方を明記'
+    Assert-Equal $true $r456['サマリー'].InnerText.Contains('zip 内の並び順で先に見つかった行 (XML の一覧では、異常と判定した行のうち先に見つかった行) を時刻順に並べています') 'R4: サマリーの一覧の上限に選び方を明記'
     # R5: No misleading "0 以外" in titles or Summary conditions
-    Assert-Equal 'tracelog XML 一覧 (ErrorFlag が正常値以外の行のみ)' (Get-CellText $r456['tracelog_XML一覧'] 'A1') 'R5: tracelog_XML一覧タイトルは正常値以外'
-    Assert-Equal 'accesslog 一覧 (CA_ERRORFLG が正常値以外の行のみ)' (Get-CellText $r456['accesslog一覧'] 'A1') 'R5: accesslog一覧タイトルは正常値以外'
+    Assert-Equal 'tracelog XML 一覧 (ErrorFlag が異常な行のみ)' (Get-CellText $r456['tracelog_XML一覧'] 'A1') 'R5: tracelog_XML一覧タイトルは異常な行のみ'
+    Assert-Equal 'accesslog 一覧 (CA_ERRORFLG が異常な行のみ)' (Get-CellText $r456['accesslog一覧'] 'A1') 'R5: accesslog一覧タイトルは異常な行のみ'
     Assert-Equal $false $r456['サマリー'].InnerText.Contains('0 以外') 'R5: サマリーに「0 以外」の表記が残らない'
     # R6: SQL condition separates replaced vs unreplaced
     Assert-Equal $true $r456['サマリー'].InnerText.Contains('未置換の行は ? が残っており、そのまま実行できる形ではありません') 'R6: サマリー SQL 条件で未置換は実行不可と明記'
@@ -4023,7 +4023,7 @@ broken-3
     Assert-Equal $true ((Get-TableRows $rGc['GC分析'])[0].Contains('最低スループット(10 分間, %)')) 'R8: GC分析の列見出しは維持'
     # R9: Region chart evaluation compares live data 80% against 70%/85%, not Old 55%
     $r9ChartText = $rGc['GCグラフ'].InnerText
-    Assert-Equal $true ($r9ChartText.Contains('生存データ量 (10 分ごとの GC 後最小値の最大) が最大ヒープの 80.0% で基準 (70% / 85%) を超えています') -and $r9ChartText.Contains('Old 領域は最大 275.0 MB (最大ヒープの 55.0%)')) 'R9: GCグラフ領域評価で生存データ量 80% と Old 最大 55% を区別して表記'
+    Assert-Equal $true ($r9ChartText.Contains('生存データ量 (10 分ごとの GC 後ヒープの最小値のうち、最大の値) が最大ヒープの 80.0% と多くなっています (基準: 70% 以上で警告、85% 以上で重大)') -and $r9ChartText.Contains('Old 領域は最大 275.0 MB (最大ヒープの 55.0%)')) 'R9: GCグラフ領域評価で生存データ量 80% と Old 最大 55% を区別して表記'
 
     # 原因分類: 規則は上から順に調べて最初に一致したものを使うため、代表的なメッセージと分類の組で、順序や条件の崩れを検出する
     # (DB に接続できない障害と接続プールの枯渇、HTTP クライアントの接続プールの枯渇、ファイル名などに含まれるメッセージ ID に似た文字列、総称の例外など)

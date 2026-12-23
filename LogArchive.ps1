@@ -99,7 +99,7 @@ $OutputSections = @(
         Id          = 'core'
         Label       = '基本レポート (エラー・警告)'
         Sheets      = 'サマリー / グラフ / AP・MW エラー・警告 (分析・一覧・マージ前) / 対象ファイル'
-        Description = '総合評価・データ品質、期間・集計単位切替グラフ、AP/MW エラー・警告の分析と一覧、対象ファイル一覧を出力します。'
+        Description = '総合評価・データ品質、発生件数のグラフ (集計単位を切り替え可)、AP/MW エラー・警告の分析と一覧、対象ファイル一覧を出力します。'
         DefaultCli  = $true
         DefaultGui  = $true
     },
@@ -107,7 +107,7 @@ $OutputSections = @(
         Id          = 'gc'
         Label       = 'GC 分析'
         Sheets      = 'GC分析 / GC所見 / GC考察 / GCグラフ / GC時系列 / GC停止分析 / GC停止上位 / GC一覧 / GC原因別 / GC解説'
-        Description = 'mid 配下の gc.log* から JVM 別の評価・所見、停止時間・ヒープ推移などの 10 グラフと詳細 (GC考察) を出力します (多ファイル時は所要時間増)。'
+        Description = 'mid 配下の gc.log* から JVM 別の評価・所見、停止時間・ヒープ推移などの 10 グラフと詳細 (GC考察) を出力します (ファイルが多いと時間がかかります)。'
         DefaultCli  = $false
         DefaultGui  = $true
     },
@@ -115,7 +115,7 @@ $OutputSections = @(
         Id          = 'task'
         Label       = 'タスク負荷分散'
         Sheets      = 'タスク負荷分散 / タスク負荷グラフ / タスク負荷時間帯 / ECS突合せ / タスク負荷データ'
-        Description = 'tracelog・MW access_log から ECS タスク別のリクエスト分散・偏り、1 タスク集中時比較グラフ、ECS 突合せ情報を出力します。'
+        Description = 'tracelog・MW access_log から、ECS タスク別のリクエストの分散・偏りと、1 タスクに集中した場合との比較グラフ、ECS メトリクスとの突合せ情報を出力します。'
         DefaultCli  = $true
         DefaultGui  = $true
     },
@@ -155,7 +155,7 @@ $OutputSections = @(
         Id          = 'heapleak'
         Label       = 'メモリリーク調査'
         Sheets      = 'メモリリーク調査'
-        Description = 'perf の jcmd ヒストグラム・HPROF を同じサービス／コンテナ／タスクごとに前後比較します (既定は実行しない)。採取条件は手動確認してください。'
+        Description = 'perf の jcmd ヒストグラム・HPROF を、同じサービス・コンテナ・タスクごとに前後で比較します (既定では実行しません)。前後の採取条件が同じかは、手動で確認してください。'
         DefaultCli  = $false
         DefaultGui  = $false
     }

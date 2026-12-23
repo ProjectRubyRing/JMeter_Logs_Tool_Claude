@@ -426,7 +426,7 @@ function Update-ListEstimate {
         }
         $basis = Format-ListRowBasis $m
         $text = ('対象 {0:N0} ファイル・XML 候補 約 {1:N0} 行のうち、一覧に出力するフラグが正常値以外の行は約 {4:N0} 行 ({2}: {3})。' -f $m.Files, $m.Rows, $basis.Label, $basis.Detail, $m.FlagRows)
-        $text += ('処理時間の目安 = 全候補行の読み込み・解析 + 出力する行 (フラグが正常値以外) の一覧への出力 (その他のログの解析時間は含みません)。根拠: {0}。' -f $est.Basis)
+        $text += ('処理時間の目安は、全候補行の読み込み・解析と、一覧への出力にかかる時間です (その他のログの解析時間は含みません)。根拠: {0}。' -f $est.Basis)
         if ($m.FlagRows -gt $ListExcelMaxRows) { $text += ('Excel の上限により {0:N0} 行を超える分は出力しません。' -f $ListExcelMaxRows) }
         $noteLbl.Text = $text
     }
@@ -720,7 +720,7 @@ function New-MainForm {
     $checkNone = New-Button 'すべて解除' 'CheckNoneButton' ($em * 5)
     $checkNone.Margin = New-Object System.Windows.Forms.Padding(0, 0, $gap, 0)
     $checkNone.Add_Click({ Set-AllServiceChecks $false })
-    $listNote = New-Label '数字は有効な調査のファイル数' $fontSmall $ColorMuted
+    $listNote = New-Label '数字は、選択中の出力内容で使うファイル数' $fontSmall $ColorMuted
     $listNote.Anchor = [System.Windows.Forms.AnchorStyles]::Left
     $svcFlow.Controls.Add($checkAll)
     $svcFlow.Controls.Add($checkNone)
