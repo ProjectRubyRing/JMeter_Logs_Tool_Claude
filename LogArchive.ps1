@@ -307,24 +307,25 @@ function Resolve-XmlModeName {
 #   2. 時間: 一覧に関する処理時間 = 全候補行数 × 1 行あたりの解析時間 (対象ファイルの読み込み・XML の読み取り) + 出力行数 × 1 行あたりの出力時間 (一覧への登録・シートへの書き込み)。
 #      出力行数 = min(出力上限, 全候補行数, Excel の上限 $ListExcelMaxRows)。1 行あたりの時間は、前回までの実行で測った値
 #      (Invoke-LogAnalysis.ps1 が 1,000 行以上を出力したときに $ListCalibrationFile に保存) を使い、なければ既定値 ($ListDefaultCost) を使う。
-#      既定値は PowerShell 7 で測った値。Windows PowerShell 5.1 で実測値がない場合は $ListPs51Factor 倍する (目安。1 の場合は補正しない)。
+#      既定値は PowerShell 7 と Windows PowerShell 5.1 で測った値。5.1 で実測値がない場合は $ListPs51Factor 倍する (目安。1 の場合は補正しない)。
 #   その他のログ (エラー・警告・GC など) の解析時間は含まない。出力上限で変わるのは「出力行数 × 出力時間」の部分のみ。
 $ListExcelMaxRows = 1048572          # 一覧シートに出力できる最大行数 (Excel の 1,048,576 行 - タイトル・注記・見出しの 4 行)
 $ListLimitCandidates = @(0, 1000000, 500000, 200000, 100000, 50000, 10000)    # 画面で選べる出力上限 (0 = 全件)
 $ListSamplePerFile = 524288          # 1 ファイルあたりにストリームから読む最大バイト数 (展開後)
 $ListSampleBudget = 8388608          # 推定のためにストリームから読む合計の最大バイト数 (展開後、EOF 確認の 1 バイトを含む)
 $ListGzRatio = 8.0                   # .gz の展開後のサイズの目安 (圧縮後のサイズの倍数)
-$ListPs51Factor = 1.0                # 実測値がない場合の Windows PowerShell 5.1 の補正 (既定値は PowerShell 7 での測定値。高速化の処理 (C#) を使用する場合、5.1 も同程度)
+$ListPs51Factor = 1.0                # 実測値がない場合の Windows PowerShell 5.1 の補正 (高速化の処理 (C#) を使用する場合は PowerShell 7 と同程度のため補正しない)
 $ListCalibrationFile = '.list-time-calibration.json'    # 実測値の保存先 (output フォルダー内)
 $ListCalibrationLockTimeoutMs = 5000 # 校正ファイル保存時のロック待機上限 (ミリ秒)
 # 既定値 (ミリ秒 / 行。Parse = 全行に掛かる時間、Out = 出力する行に掛かる時間)
-#   PowerShell 7.7 (Windows 11) で、高速化の処理 (C#) を使用して、tracelog・accesslog 各 100,000 行 (4 ファイルずつ、XML の項目 9 列 / 6 列) を解析して測った値
-#   (同じ条件の Windows PowerShell 5.1 は 0.85～1 倍程度。高速化の処理を使用できない環境では、1 回実行して実測値ができると正確になる)
+#   高速化の処理 (C#) を使用して、tracelog・accesslog 各 100,000 行 (4 ファイルずつ、XML の項目 9 個 / 6 個、うち 2 割がフラグ異常) を解析し、
+#   PowerShell 7.7 と Windows PowerShell 5.1 (Windows 11) で測った値の大きいほうを切り上げたもの
+#   (高速化の処理を使用できない環境では 10 倍以上かかる。1 回実行して実測値ができると正確になる)
 $ListDefaultCost = @{
-    'trace|Expand'  = @{ Parse = 0.36; Out = 0.07 }
-    'trace|Raw'     = @{ Parse = 0.33; Out = 0.06 }
-    'access|Expand' = @{ Parse = 0.31; Out = 0.06 }
-    'access|Raw'    = @{ Parse = 0.31; Out = 0.05 }
+    'trace|Expand'  = @{ Parse = 0.03; Out = 0.07 }
+    'trace|Raw'     = @{ Parse = 0.03; Out = 0.05 }
+    'access|Expand' = @{ Parse = 0.02; Out = 0.04 }
+    'access|Raw'    = @{ Parse = 0.02; Out = 0.04 }
 }
 # 行頭の日時 (Invoke-LogAnalysis.ps1 の $ReTs と同じ形式: 先頭のレベル表記・日付なしの時刻のみも含む)
 $ReListLineTime = [regex]::new('^[\s\[]{0,3}(?:[A-Za-z]{3,8}\s*\]?:?\s+\[?)?(?:[0-9]{4}[-/][0-9]{1,2}[-/][0-9]{1,2}[T\s][0-9]{1,2}:[0-9]{2}:[0-9]{2}|[0-9]{1,2}[-\s][A-Za-z]{3}[-\s][0-9]{4}\s[0-9]{1,2}:[0-9]{2}:[0-9]{2}|[0-9]{2}:[0-9]{2}:[0-9]{2}(?=[\s\].,]))', $archiveRegexOptions)
@@ -809,7 +810,7 @@ function Get-ListTimeEstimate {
     else {
         $d = $ListDefaultCost[$key]
         $f = 1.0
-        $basis = ('既定値 (1 行あたり 解析 {0:N3} ms + 出力 {1:N3} ms。PowerShell 7 での測定値。まだこの PC で実測していません)' -f $d.Parse, $d.Out)
+        $basis = ('既定値 (1 行あたり 解析 {0:N3} ms + 出力 {1:N3} ms。まだこの PC で実測していません)' -f $d.Parse, $d.Out)
         if ($PSVersionTable.PSVersion.Major -lt 6 -and $ListPs51Factor -ne 1.0) {
             $f = $ListPs51Factor
             $basis = ('既定値 (1 行あたり 解析 {0:N3} ms + 出力 {1:N3} ms を、Windows PowerShell 5.1 向けに {2} 倍。まだこの PC で実測していません)' -f $d.Parse, $d.Out, $f)

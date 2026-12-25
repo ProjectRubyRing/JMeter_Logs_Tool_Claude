@@ -176,6 +176,12 @@ try {
     if ($oneGc.GcHeapTrendText -notlike '*1 点*' -or $oneGc.Note -like '*安定*' -or $oneGc.ConsistencyLabel -like '*安定*') { throw 'A single GC heap sample cannot establish stability' }
     $epoch = Clock-Read ("[1797397200000ms][1000ms]$tail`n[1797397201000000000ns][2000ms]$tail")
     if ($epoch.Windows.Count -ne 1 -or -not $epoch.Windows[0].Utc -or $epoch.Windows[0].Last - $epoch.Windows[0].First -ne [TimeSpan]::TicksPerSecond) { throw 'GC epoch milliseconds/nanoseconds must not use the report host timezone' }
+    # タグのない統合ログ (JBoss EAP 8.1 の既定 time,uptimemillis)。領域の内訳の行は、ヒープ全体の推移に数えない
+    $plain = Clock-Read ("[2026-12-16T14:00:00.000+0900][1000ms] GC(0) Pause Young (Normal) (G1 Evacuation Pause)`n[2026-12-16T14:00:00.010+0900][1010ms] GC(0) Metaspace: 6K->6K(1056768K)`n" +
+        "[2026-12-16T14:00:00.010+0900][1010ms] GC(0) Pause Young (Normal) (G1 Evacuation Pause) 20M->10M(512M) 1.000ms`n[2026-12-16T15:00:00.000+0900][3601000ms] GC(1) Pause Full (System.gc()) 40M->30M(512M) 9.000ms")
+    if ($plain.Windows.Count -ne 1 -or $plain.Windows[0].LocalOffset -ne 540 -or $plain.Windows[0].GcCount -ne 2 -or $plain.Windows[0].FullGcCount -ne 1 -or $plain.Windows[0].LastHeapAfterMb -ne 30.0) { throw 'タグのない統合ログの GC の記録を認識できません' }
+    $forTask[$infKey] = $plain
+    Assert-Status @(Add-LogHeapGcConsistencyRows $forTask) 'inferred' '一致'
     $capTest = [IO.MemoryStream]::new([Text.Encoding]::UTF8.GetBytes(("[2026-12-16T14:00:00.000+0900][1.000s]$tail`n" * 64)))
     try {
         $partial = [JMeterLogHeap.HeapGcClockEvidence]::Read($capTest,512)
@@ -855,5 +861,8 @@ try {
     if ($r11Model.ActiveProgramCount -ne 16 -or $r11Model.ShownActiveCount -ne 15 -or $r11Model.HeldProgramCount -ne 11 -or $r11Model.ShownHeldCount -ne 10) {
         throw "R11 failed: active=$($r11Model.ActiveProgramCount)/$($r11Model.ShownActiveCount), held=$($r11Model.HeldProgramCount)/$($r11Model.ShownHeldCount)"
     }
+    # --- サイズの表示: ちょうど中間の値も、Windows PowerShell 5.1 と PowerShell 7 で同じく四捨五入する (101.25 KB・2.125 MB) ---
+    $sizeTexts = @((Format-LogHeapBytes 103680), (Format-LogHeapShortBytes -2228224), (Format-LogHeapDeltaBytes 103680), (Format-LogHeapShortBytes 1023 -Signed), (Format-LogHeapMb 12.25)) -join ' | '
+    if ($sizeTexts -cne '101.3 KB (103,680 B) | -2.13 MB | +101.3 KB (+103,680 B) | +1,023 B | 12.3') { throw "size format failed: $sizeTexts" }
     'HeapLeakAnalysis extended regression tests (B1-B10, I1/I3, P3, R3/R11) OK'
 } finally { Remove-Item -LiteralPath $tmp -Recurse -Force }

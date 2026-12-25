@@ -3,6 +3,14 @@ $script:LogHeapAnalyzerPath = Join-Path $PSScriptRoot 'HeapLeakAnalyzer.cs'
 # GC 照合用: タスクごとの採取時刻 (Invoke-LogHeapArchiveAnalysis が実行ごとに初期化する)
 $script:LogHeapCaptureTimes = $null
 
+function Initialize-LogHeapAnalyzer {
+    # HPROF・ヒストグラムの解析と GC 照合の処理 (C#) を読み込む (読み込み済みの場合は何もしない)
+    if ('JMeterLogHeap.PerfLeakAnalyzer' -as [type]) { return }
+    # PowerShell 7 の Add-Type は既定では最適化せずにコンパイルするため、最適化を指定する (指定しないと、HPROF の解析時間が 2 倍以上になる)
+    $optimize = if ($PSVersionTable.PSVersion.Major -ge 7) { @{ CompilerOptions = '/optimize+' } } else { @{} }
+    Add-Type -TypeDefinition ([IO.File]::ReadAllText($script:LogHeapAnalyzerPath, [Text.Encoding]::UTF8)) -ErrorAction Stop @optimize
+}
+
 function Get-LogHeapCaptureStamp {
     param($File, [string]$Kind)
     $stem = [regex]::Replace([string]$File.Name, '\.(?:hprof(?:\.gz)?|txt)$','',[Text.RegularExpressions.RegexOptions]::IgnoreCase)
@@ -88,34 +96,44 @@ function Get-LogHeapClassFileHint {
     return $classFile
 }
 
+function Format-LogHeapSize {
+    # サイズ (0 以上) を GB / MB (小数 2 桁)・KB (小数 1 桁)・B で表す。
+    # ちょうど中間の値 (101.25 KB など) の丸め方が Windows PowerShell 5.1 と PowerShell 7 で違うため、四捨五入してから書式にする
+    param([long]$Bytes)
+    if ($Bytes -ge 1073741824L) { return ('{0:N2} GB' -f [Math]::Round([decimal]$Bytes / 1073741824, 2, [MidpointRounding]::AwayFromZero)) }
+    if ($Bytes -ge 1048576L) { return ('{0:N2} MB' -f [Math]::Round([decimal]$Bytes / 1048576, 2, [MidpointRounding]::AwayFromZero)) }
+    if ($Bytes -ge 1024L) { return ('{0:N1} KB' -f [Math]::Round([decimal]$Bytes / 1024, 1, [MidpointRounding]::AwayFromZero)) }
+    return ('{0:N0} B' -f $Bytes)
+}
+
+function Format-LogHeapMb {
+    # GC ログのヒープ使用量 (MB) を小数 1 桁で表す (四捨五入の理由は Format-LogHeapSize と同じ)
+    param([double]$Value)
+    if ([double]::IsNaN($Value)) { return '-' }
+    return ('{0:N1}' -f [Math]::Round([decimal]$Value, 1, [MidpointRounding]::AwayFromZero))
+}
+
 function Format-LogHeapBytes {
     param([long]$Bytes)
     $abs = [Math]::Abs($Bytes)
+    if ($abs -lt 1024L) { return ('{0:N0} B' -f $Bytes) }
     $sign = if ($Bytes -lt 0) { '-' } else { '' }
-    if ($abs -ge 1073741824L) { return ('{0}{1:N2} GB ({2:N0} B)' -f $sign, ($abs / 1073741824.0), $Bytes) }
-    if ($abs -ge 1048576L) { return ('{0}{1:N2} MB ({2:N0} B)' -f $sign, ($abs / 1048576.0), $Bytes) }
-    if ($abs -ge 1024L) { return ('{0}{1:N1} KB ({2:N0} B)' -f $sign, ($abs / 1024.0), $Bytes) }
-    return ('{0:N0} B' -f $Bytes)
+    return ('{0}{1} ({2:N0} B)' -f $sign, (Format-LogHeapSize $abs), $Bytes)
 }
 
 function Format-LogHeapDeltaBytes {
     param([long]$Bytes)
     $abs = [Math]::Abs($Bytes)
     $sign = if ($Bytes -gt 0) { '+' } elseif ($Bytes -lt 0) { '-' } else { '' }
-    if ($abs -ge 1073741824L) { return ('{0}{1:N2} GB ({0}{2:N0} B)' -f $sign, ($abs / 1073741824.0), $abs) }
-    if ($abs -ge 1048576L) { return ('{0}{1:N2} MB ({0}{2:N0} B)' -f $sign, ($abs / 1048576.0), $abs) }
-    if ($abs -ge 1024L) { return ('{0}{1:N1} KB ({0}{2:N0} B)' -f $sign, ($abs / 1024.0), $abs) }
-    return ('{0}{1:N0} B' -f $sign, $abs)
+    if ($abs -lt 1024L) { return ('{0}{1:N0} B' -f $sign, $abs) }
+    return ('{0}{1} ({0}{2:N0} B)' -f $sign, (Format-LogHeapSize $abs), $abs)
 }
 
 function Format-LogHeapShortBytes {
     param([long]$Bytes, [switch]$Signed)
     $abs = [Math]::Abs($Bytes)
     $sign = if ($Bytes -lt 0) { '-' } elseif ($Signed -and $Bytes -gt 0) { '+' } else { '' }
-    if ($abs -ge 1073741824L) { return ('{0}{1:N2} GB' -f $sign, ($abs / 1073741824.0)) }
-    if ($abs -ge 1048576L) { return ('{0}{1:N2} MB' -f $sign, ($abs / 1048576.0)) }
-    if ($abs -ge 1024L) { return ('{0}{1:N1} KB' -f $sign, ($abs / 1024.0)) }
-    return ('{0}{1:N0} B' -f $sign, $abs)
+    return ($sign + (Format-LogHeapSize $abs))
 }
 
 function Format-LogHeapOffset {
@@ -128,9 +146,7 @@ function Format-LogHeapOffset {
 function Invoke-LogHeapLeakAnalysis {
     param([AllowEmptyCollection()][object[]]$Files)
     if ($null -eq $Files -or $Files.Count -eq 0) { return }
-    if (-not ('JMeterLogHeap.PerfLeakAnalyzer' -as [type])) {
-        Add-Type -TypeDefinition ([IO.File]::ReadAllText($script:LogHeapAnalyzerPath,[Text.Encoding]::UTF8)) -ErrorAction Stop
-    }
+    Initialize-LogHeapAnalyzer
     $targets = [Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
     foreach ($file in $Files) {
         $kind = if ($file.Name -match '\.hprof(?:\.gz)?$') { 'HPROF' } elseif ($file.Name -match '\.txt$') { 'ヒストグラム' } else { continue }
@@ -181,7 +197,7 @@ function Invoke-LogHeapLeakAnalysis {
                 $chosenText = ([string]$before.File.Source + ' → ' + [string]$after.File.Source)
                 New-LogHeapDiagnosticRow $ex $kind '注意' @{
                     SourceFile = $unusedText
-                    Detail = ('同一対象に before/after ラベル付きの2件 ({0}) 以外のファイルが {1} 件あり、ラベル付きの2件を前後比較に採用し、以下のファイルは比較対象から除外しました: {2}' -f $chosenText, $unusedFiles.Count, $unusedText)
+                    Detail = ('ファイル名に before / after を含む 2 件 ({0}) を比較しました。同じタスクのほかの {1} 件は比較に使っていません: {2}' -f $chosenText, $unusedFiles.Count, $unusedText)
                 }
             }
             $first = $before; $last = $after
@@ -222,11 +238,11 @@ function Invoke-LogHeapLeakAnalysis {
                 if ($null -ne $a) { $totalBefore = [long]$a.TotalShallowBytes }
                 if ($null -ne $b) { $totalAfter = [long]$b.TotalShallowBytes }
             }
-            $detail = if ($pair) { $method + 'で選択。同一 JVM・試験・採取条件はメタデータなしのため未照合。増加は候補でありリーク確定ではありません。' }
-                      else { '前後差分は未計測です。' }
+            $detail = if ($pair) { '比較する 2 ファイルは、' + $method + 'で選びました。同じ JVM・試験・採取条件かどうかは、採取元の情報がないため確認していません。増加したクラスは候補であり、リークの確定ではありません。' }
+                      else { '1 時点だけのため、前後の差はありません。' }
             if ($kind -eq 'HPROF') {
-                $detail += ' 浅いサイズ・保持量は64ビット HotSpot（圧縮参照、8 B境界）を仮定した推定です。'
-                if ($pair -and -not $graphPair) { $detail += ' 両時点の参照グラフが揃わないため保持差分は未計測です。' }
+                $detail += '浅いサイズと保持サイズは、64 ビットの HotSpot（圧縮参照・8 B 境界）を仮定した推定値です。'
+                if ($pair -and -not $graphPair) { $detail += '参照グラフを作れなかった採取ファイルがあるため、保持サイズの差は求めていません。' }
             }
             New-LogHeapDiagnosticRow $ex $kind $(if ($pair) { '前後比較（取得元未照合）' } else { '単一時点の参考' }) @{
                 SourceFile = $source; Detail = $detail
@@ -275,7 +291,7 @@ function Invoke-LogHeapLeakAnalysis {
                         Detail = ('クラス名合算後の増加候補はありませんが、同名クラスが複数行に分かれているため（{0} クラス）、クラスローダー別の増減が相殺された可能性があります。HPROF での確認を推奨します。' -f $histoDupNames.Count)
                     }
                 } else {
-                    New-LogHeapDiagnosticRow $ex $kind 'クラス増加候補なし' @{ Detail = '比較した2時点でクラス集計の増加候補がありません。リークがないことの証明ではありません。' }
+                    New-LogHeapDiagnosticRow $ex $kind 'クラス増加候補なし' @{ Detail = '比較した 2 時点の間に増加したクラスはありません。ただし、リークがないことの証明ではありません。' }
                 }
             }
             if ($kind -eq 'HPROF') {
@@ -347,7 +363,10 @@ function Invoke-LogHeapLeakAnalysis {
                         }
                     }
                     foreach ($ret in @($graph.TopDominators | Where-Object { $_.ProgramName } | Select-Object -First 8)) {
-                        $domHint = Get-LogHeapClassFileHint ([string]$ret.TargetClass) ([string]$ret.ProgramName)
+                        # 保持されているのが JDK などのクラス (ConcurrentHashMap など) の場合は、保持しているプログラムのファイルを示す
+                        $domClass = [string]$ret.TargetClass
+                        if ([JMeterLogHeap.PerfLeakAnalyzer]::ExtractProgramName($domClass) -cne [string]$ret.ProgramName) { $domClass = [string]$ret.ProgramName }
+                        $domHint = Get-LogHeapClassFileHint $domClass ([string]$ret.ProgramName)
                         New-LogHeapDiagnosticRow $ex $kind '参照経路（参考）' @{
                             Candidate = $ret.DisplayName; Program = $ret.ProgramName; ClassFile = $domHint; SourceFile = $source
                             Origin = [string]$ret.Origin; RetainedBytes = [long]$ret.RetainedBytes; PathToRoot = [string]$ret.PathToRoot
@@ -365,7 +384,7 @@ function Invoke-LogHeapLeakAnalysis {
                     } | Sort-Object @{ Expression = { $_.OwnerOrigin -eq 'アプリ / 業務候補' }; Descending = $true },
                         @{ Expression = { $null -ne $_.RetainedBytes }; Descending = $true },
                         @{ Expression = { if ($null -ne $_.RetainedBytes) { [long]$_.RetainedBytes } else { -1L } }; Descending = $true },
-                        @{ Expression = { [long]$_.ElementCount }; Descending = $true } | Select-Object -First 10)
+                        @{ Expression = { [long]$_.ElementCount }; Descending = $true }, @{ Expression = { $_.Key } } | Select-Object -First 10)
                     $colModeNote = if ($colSource.IsDetailedGraph) { '詳細グラフ解析・推定' } else { 'ストリーミング解析・保持量は未計測' }
                     foreach ($col in $cols) {
                         $colProg = if ($col.OwnerOrigin -eq 'アプリ / 業務候補') { [string]$col.OwnerProgram } else { '' }
@@ -677,7 +696,7 @@ function Add-LogHeapGcConsistencyRows {
                     $a = Convert-LogHeapGcCapture $h[$role] $basis
                     $b = Convert-LogHeapGcCapture $c[$role] $basis
                     if ($null -ne $a -and $null -ne $b -and [Math]::Abs($a - $b) -ge [TimeSpan]::FromMinutes(30).Ticks) {
-                        $soft = $true; $notes.Add($role + ' のヒストグラムと HPROF が30分以上離れています')
+                        $soft = $true; $notes.Add($role + ' のヒストグラムと HPROF の採取時刻が 30 分以上離れています')
                     }
                 }
             }
@@ -893,7 +912,8 @@ function Get-LogHeapReportSummary {
         @{ Expression = { $_.Gc -eq '一致' }; Descending = $true }, @{ Expression = { $_.Value }; Descending = $true },
         @{ Expression = { $_.Row.Program } }, @{ Expression = { $_.Row.Service } }, @{ Expression = { $_.Row.Container } }, @{ Expression = { $_.Row.TaskId } })
     $sortedHeld = @($heldMap.Values | Sort-Object -Property @{ Expression = { $_.Strength }; Descending = $true },
-        @{ Expression = { $_.Value }; Descending = $true }, @{ Expression = { $_.Row.Program } })
+        @{ Expression = { $_.Value }; Descending = $true }, @{ Expression = { $_.Row.Program } },
+        @{ Expression = { $_.Row.Service } }, @{ Expression = { $_.Row.Container } }, @{ Expression = { $_.Row.TaskId } })
     [pscustomobject]@{ TargetCount = $targets.Count; Pairs = $pairs; Single = $single; Unavailable = $unavailable
         CandidateRows = $candidateRows; Gc = $gcCounts; Held = $sortedHeld.Count; ProgramCount = $sortedActive.Count
         Programs = @($sortedActive | Select-Object -First 5)
@@ -999,7 +1019,9 @@ function Build-LogHeapReportModel {
         if ($candPath) {
             $noteParts.Add(('参照経路: ' + $candPath))
         } else {
-            $noteParts.Add('参照経路: （この候補の参照経路は未出力）')
+            $noteParts.Add($(if ($r.Evidence -ne 'HPROF') { '参照経路: （ヒストグラムには参照の情報がないため分かりません。HPROF で確認してください）' }
+                             elseif ($null -eq $r.RetainedDeltaBytes) { '参照経路: （オブジェクト間の参照を解析できなかったため分かりません。理由はセクション 5 の「注意」の行を参照してください）' }
+                             else { '参照経路: （保持サイズの大きいオブジェクトに含まれないため、出力していません）' }))
         }
         $priorityList.Add([pscustomobject]@{
             Rank = [string]$rankNo; PriorityLabel = $prioLabel; PriorityLevel = $prioLevel; Held = $false
@@ -1077,20 +1099,21 @@ function Build-LogHeapReportModel {
         $canCompareHeap = $hasMeasuredHeap -and $meta.GcCount -ge 2 -and $meta.Windows.Count -eq 1 -and -not $meta.Incomplete -and -not $meta.Overlap
         if ($canCompareHeap) {
             $diffMb = $meta.LastHeapAfterMb - $meta.FirstHeapAfterMb
-            $signMb = if ($diffMb -gt 0) { '+' } else { '' }
-            $gcHeapText = ('{0:N1} → {1:N1} MB ({2}{3:N1} MB)' -f $meta.FirstHeapAfterMb, $meta.LastHeapAfterMb, $signMb, $diffMb)
+            $diffText = Format-LogHeapMb $diffMb
+            if ([Math]::Abs($diffMb) -lt 0.05) { $diffText = '増減なし' } elseif ($diffMb -gt 0) { $diffText = '+' + $diffText + ' MB' } else { $diffText += ' MB' }
+            $gcHeapText = ('{0} → {1} MB ({2})' -f (Format-LogHeapMb $meta.FirstHeapAfterMb), (Format-LogHeapMb $meta.LastHeapAfterMb), $diffText)
             if (-not [double]::IsNaN($meta.MaxHeapAfterMb)) {
-                $gcHeapText += ("`n最大 {0:N1} MB" -f $meta.MaxHeapAfterMb)
+                $gcHeapText += ("`n最大 {0} MB" -f (Format-LogHeapMb $meta.MaxHeapAfterMb))
                 if (-not [double]::IsNaN($meta.HeapCapacityMb) -and $meta.HeapCapacityMb -gt 0) {
                     $gcHeapText += (' / 容量 {0:N0} MB' -f $meta.HeapCapacityMb)
                 }
             }
             if ($diffMb -ge 20.0) { $gcHeapGrowing = $true; $gcHeapGrowingTasks++ }
         } elseif ($hasMeasuredHeap) {
-            $gcHeapText = if (-not $meta.Overlap -and $meta.GcCount -eq 1) { '{0:N1} MB（測定は 1 点のみ）' -f $meta.FirstHeapAfterMb }
-                          else { '最小 {0:N1} / 最大 {1:N1} MB（記録区間の分断・重複または未読部分があるため差分なし）' -f $meta.MinHeapAfterMb, $meta.MaxHeapAfterMb }
+            $gcHeapText = if (-not $meta.Overlap -and $meta.GcCount -eq 1) { '{0} MB（測定は 1 点のみ）' -f (Format-LogHeapMb $meta.FirstHeapAfterMb) }
+                          else { '最小 {0} / 最大 {1} MB（記録区間の分断・重複または未読部分があるため、差は求めていません）' -f (Format-LogHeapMb $meta.MinHeapAfterMb), (Format-LogHeapMb $meta.MaxHeapAfterMb) }
         } elseif ($null -ne $gcJvm -and $null -ne $gcJvm.Stats -and -not [double]::IsNaN($gcJvm.Stats.HaMin)) {
-            $gcHeapText = ('GC分析の対象期間内で最小 {0:N1} / 最大 {1:N1} MB' -f $gcJvm.Stats.HaMin, $gcJvm.Stats.HaMax)
+            $gcHeapText = ('GC分析の対象期間内で最小 {0} / 最大 {1} MB' -f (Format-LogHeapMb $gcJvm.Stats.HaMin), (Format-LogHeapMb $gcJvm.Stats.HaMax))
         }
 
         # gc.log 異常・GC分析リーク判定との連携
@@ -1153,9 +1176,9 @@ function Build-LogHeapReportModel {
                 elseif (-not $canCompareHeap) { '時刻一致・推移は判定不可' }
                 else { '時刻一致・差分を参照' }
             }
-            '要確認' { if ($hasMixedMismatch) { '種別間で時刻差（不一致側のみ保留）' } else { '時刻要確認（再起動/基準差）' } }
+            '要確認' { if ($hasMixedMismatch) { '採取の種類で結果が異なる（不一致の側だけ保留）' } else { '時刻の確認が必要（再起動・時差など）' } }
             '不一致' { '時刻不一致（比較対象外）' }
-            default { '照合不可（gc.log/ペア不足）' }
+            default { '照合不可（gc.log または前後の採取ファイルが不足）' }
         }
 
         $crossNoteParts = [Collections.Generic.List[string]]::new()
@@ -1185,7 +1208,7 @@ function Build-LogHeapReportModel {
                 if ($null -ne $meta -and $null -ne $meta.PSObject.Properties['SawUnsupportedTimestamp'] -and $meta.SawUnsupportedTimestamp) {
                     $crossNoteParts.Add('同じタスク配下に GC ログはありますが、この形式の時刻表記は照合に未対応のため突き合わせできませんでした。')
                 } else {
-                    $crossNoteParts.Add('同じタスク配下の時刻付き gc.log または有効な前後採取ペアが揃っていないため突き合わせできませんでした。')
+                    $crossNoteParts.Add('同じタスクのフォルダーに、時刻付きの gc.log、または比較できる前後の採取ファイルがそろっていないため、突き合わせできませんでした。')
                 }
             }
         }
@@ -1251,7 +1274,7 @@ function Build-LogHeapReportModel {
         @{ Expression = { if ($null -ne $_.RetainedDeltaBytes) { [long]$_.RetainedDeltaBytes } else { 0L } }; Descending = $true },
         @{ Expression = { if ($null -ne $_.DeltaBytes) { [long]$_.DeltaBytes } else { 0L } }; Descending = $true },
         @{ Expression = { if ($null -ne $_.DeltaCount) { [long]$_.DeltaCount } else { 0L } }; Descending = $true },
-        'Service', 'Container', 'TaskId', 'Candidate')
+        'Service', 'Container', 'TaskId', 'Candidate', 'Evidence')
 
     foreach ($row in $detailCandidates) {
         $progAndFile = if ($row.Program) {
@@ -1294,19 +1317,19 @@ function Build-LogHeapReportModel {
             if ($top1Matched) {
                 '【要調査】保持サイズが増加したアプリ／業務プログラム候補を {0} 件検出しました（うち Static 保持元の増加あり: {1} 件）。' -f $activeCount, $staticHitCount
             } else {
-                '【要調査・時刻未確認】保持サイズが増加したアプリ／業務プログラム候補を {0} 件検出しました（うち Static 保持元の増加あり: {1} 件）。最優先候補は gc.log と時刻が一致していません（GC照合: {2}）。' -f $activeCount, $staticHitCount, $top1.Gc
+                '【要調査・時刻未確認】保持サイズが増加したアプリ／業務プログラム候補を {0} 件検出しました（うち Static 保持元の増加あり: {1} 件）。最優先候補は、gc.log との時刻の一致を確認できていません（GC照合: {2}）。' -f $activeCount, $staticHitCount, $top1.Gc
             }
         } elseif ($top1.Strength -eq 2) {
             if ($top1Matched) {
                 '【要確認】浅いサイズが増加したアプリ／業務プログラム候補を {0} 件検出しました（保持サイズ増は未確認）。' -f $activeCount
             } else {
-                '【要確認・時刻未確認】浅いサイズが増加したアプリ／業務プログラム候補を {0} 件検出しましたが、最優先候補は gc.log との時刻が未確認です（GC照合: {1}）。' -f $activeCount, $top1.Gc
+                '【要確認・時刻未確認】浅いサイズが増加したアプリ／業務プログラム候補を {0} 件検出しましたが、最優先候補は gc.log との時刻の一致を確認できていません（GC照合: {1}）。' -f $activeCount, $top1.Gc
             }
         } else {
             if ($top1Matched) {
                 '【増加候補】インスタンス個数のみ増加したアプリ／業務プログラム候補を {0} 件検出しました（サイズ増・保持サイズ増は未確認）。' -f $activeCount
             } else {
-                '【増加候補・時刻未確認】インスタンス個数のみ増加したアプリ／業務プログラム候補を {0} 件検出しましたが、最優先候補は gc.log との時刻が未確認です（GC照合: {1}）。' -f $activeCount, $top1.Gc
+                '【増加候補・時刻未確認】インスタンス個数のみ増加したアプリ／業務プログラム候補を {0} 件検出しましたが、最優先候補は gc.log との時刻の一致を確認できていません（GC照合: {1}）。' -f $activeCount, $top1.Gc
             }
         }
         $overallText = $headLead +

@@ -1675,10 +1675,16 @@ public static class PerfLeakAnalyzer {
 
                 // Add GC Root edges (sorted so higher-priority roots come first in BFS; note forward-star reverses push order, so push lowest priority first!)
                 roots.Sort(delegate(RootEntry a, RootEntry b) { return RootPriority(b.Kind).CompareTo(RootPriority(a.Kind)); });
+                // An object can be a root of several kinds (e.g. a Thread is both a thread object and a local of its own frame): label it with the highest priority one.
+                Dictionary<int, byte> bestRootKind = new Dictionary<int, byte>();
+                for (int i = 0; i < roots.Count; i++) {
+                    int ni = idToNode.GetOrDefault(roots[i].ObjId, 0);
+                    if (ni > 0) bestRootKind[ni] = roots[i].Kind;       // (優先度の低い順に並んでいるため、最後に書いた種類が最も優先度が高い)
+                }
                 HashSet<int> rootedNodes = new HashSet<int>();
                 for (int i = 0; i < roots.Count; i++) {
                     int ni = idToNode.GetOrDefault(roots[i].ObjId, 0);
-                    if (ni > 0 && rootedNodes.Add(ni)) {
+                    if (ni > 0 && bestRootKind[ni] == roots[i].Kind && rootedNodes.Add(ni)) {
                         addEdge(0, ni, internField(RootKindLabel(roots[i].Kind)));
                     }
                 }
@@ -2162,7 +2168,10 @@ public static class PerfLeakAnalyzer {
                     }
                 }
                 res.StaticRetainers.AddRange(staticMap.Values);
-                res.StaticRetainers.Sort(delegate(PerfLeakRetainer a, PerfLeakRetainer b) { return b.RetainedBytes.CompareTo(a.RetainedBytes); });
+                res.StaticRetainers.Sort(delegate(PerfLeakRetainer a, PerfLeakRetainer b) {
+                    int c = b.RetainedBytes.CompareTo(a.RetainedBytes);
+                    return c != 0 ? c : string.CompareOrdinal(a.Key, b.Key);
+                });
                 const int staticPairLimit = 20000;
                 if (res.StaticRetainers.Count > staticPairLimit) {
                     res.StaticRetainers.RemoveRange(staticPairLimit, res.StaticRetainers.Count - staticPairLimit);
@@ -2186,7 +2195,7 @@ public static class PerfLeakAnalyzer {
                     }
                     domCands.Add(nd);
                 }
-                domCands.Sort(delegate(int a, int b) { return retained[b].CompareTo(retained[a]); });
+                domCands.Sort(delegate(int a, int b) { int c = retained[b].CompareTo(retained[a]); return c != 0 ? c : a.CompareTo(b); });
                 int domLim = Math.Min(40, domCands.Count);
                 for (int i = 0; i < domLim; i++) {
                     int nd = domCands[i];
@@ -2251,7 +2260,8 @@ public static class PerfLeakAnalyzer {
                 res.LargeCollections.AddRange(colAgg.Values);
                 res.LargeCollections.Sort(delegate(PerfLeakCollection a, PerfLeakCollection b) {
                     int c = b.RetainedBytes.GetValueOrDefault().CompareTo(a.RetainedBytes.GetValueOrDefault());
-                    return c != 0 ? c : b.ElementCount.CompareTo(a.ElementCount);
+                    if (c == 0) c = b.ElementCount.CompareTo(a.ElementCount);
+                    return c != 0 ? c : string.CompareOrdinal(a.Key, b.Key);
                 });
                 if (res.LargeCollections.Count > 80) res.LargeCollections.RemoveRange(80, res.LargeCollections.Count - 80);
 
@@ -2446,7 +2456,8 @@ public static class PerfLeakAnalyzer {
                 res.LargeCollections.AddRange(colAgg.Values);
                 res.LargeCollections.Sort(delegate(PerfLeakCollection a, PerfLeakCollection b) {
                     int c = b.RetainedBytes.GetValueOrDefault().CompareTo(a.RetainedBytes.GetValueOrDefault());
-                    return c != 0 ? c : b.ElementCount.CompareTo(a.ElementCount);
+                    if (c == 0) c = b.ElementCount.CompareTo(a.ElementCount);
+                    return c != 0 ? c : string.CompareOrdinal(a.Key, b.Key);
                 });
                 if (res.LargeCollections.Count > 80) res.LargeCollections.RemoveRange(80, res.LargeCollections.Count - 80);
 
@@ -2469,7 +2480,8 @@ public static class PerfLeakAnalyzer {
 
             res.ClassLoaders.Sort(delegate(PerfLeakClassLoader a, PerfLeakClassLoader b) {
                 int c = b.RetainedBytes.GetValueOrDefault().CompareTo(a.RetainedBytes.GetValueOrDefault());
-                return c != 0 ? c : b.LoadedClasses.CompareTo(a.LoadedClasses);
+                if (c == 0) c = b.LoadedClasses.CompareTo(a.LoadedClasses);
+                return c != 0 ? c : a.LoaderId.CompareTo(b.LoaderId);
             });
             if (res.ClassLoaders.Count > 25) res.ClassLoaders.RemoveRange(25, res.ClassLoaders.Count - 25);
 
@@ -2528,12 +2540,15 @@ public sealed class HeapGcClockEvidence {
 
     private const long Epoch = 621355968000000000L;
     private static readonly Regex Unified = new Regex(@"^(?<d>(?:\[[^\]\r\n]{1,96}\]){1,16})\s*GC\([0-9]+\)", RegexOptions.CultureInvariant);
-    private static readonly Regex UnifiedUsing = new Regex(@"^(?<d>(?:\[[^\]\r\n]{1,96}\]){1,16})\s*Using\s+", RegexOptions.CultureInvariant);
+    private static readonly Regex UnifiedUsing = new Regex(@"^(?:\[[^\]\r\n]{1,96}\]){1,16}\s*Using (?:G1|Parallel|Serial|Concurrent Mark Sweep|The Z Garbage Collector|Shenandoah|Epsilon)\b", RegexOptions.CultureInvariant);
     private static readonly Regex LegacyGc = new Regex(@"^(?:(?<iso>[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:[.,][0-9]{1,9})?(?:Z|[+-][0-9]{2}:?[0-9]{2})?):\s*)?(?:(?<up>[0-9]+(?:[.,][0-9]+)?):\s*)?(?<rest>\[(?:Full\s+)?GC\b.*)$", RegexOptions.CultureInvariant);
     private static readonly Regex Token = new Regex(@"\[([^\]]+)\]", RegexOptions.CultureInvariant);
     private static readonly Regex Iso = new Regex(@"^(?<wall>[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})(?:[.,](?<frac>[0-9]{1,9}))?(?<zone>Z|[+-][0-9]{2}:?[0-9]{2})?$", RegexOptions.CultureInvariant);
     private static readonly Regex TimeNum = new Regex(@"^(?<n>[0-9]+(?:[.,][0-9]+)?)(?<unit>ms|ns|s)$", RegexOptions.CultureInvariant);
     private static readonly Regex HeapTransition = new Regex(@"(?<before>[0-9]+(?:\.[0-9]+)?)(?<bu>[BKMG])->(?<after>[0-9]+(?:\.[0-9]+)?)(?<au>[BKMG])\((?<cap>[0-9]+(?:\.[0-9]+)?)(?<cu>[BKMG])\)", RegexOptions.CultureInvariant);
+    // ZGC のサイクルの行 (Garbage Collection / Major Collection / Minor Collection): 括弧内は容量ではなく使用率
+    private static readonly Regex ZHeapTransition = new Regex(@"(?<before>[0-9]+)(?<bu>[BKMG])\([0-9]+%\)->(?<after>[0-9]+)(?<au>[BKMG])\([0-9]+%\)", RegexOptions.CultureInvariant);
+    private static readonly string[] SummaryHeads = new string[] { "Pause ", "Concurrent ", "Garbage Collection ", "Major Collection ", "Minor Collection " };
     private static readonly Regex LegacyG1Heap = new Regex(@"Heap:\s*(?<before>[0-9]+(?:\.[0-9]+)?)(?<bu>[BKMG])\([0-9]+(?:\.[0-9]+)?[BKMG]\)->(?<after>[0-9]+(?:\.[0-9]+)?)(?<au>[BKMG])\((?<cap>[0-9]+(?:\.[0-9]+)?)(?<cu>[BKMG])\)", RegexOptions.CultureInvariant);
 
     public HeapGcClockEvidence() : this(long.MaxValue) { }
@@ -2604,11 +2619,12 @@ public sealed class HeapGcClockEvidence {
         ticks = 0; utc = false; localOffset = null; boot = null; uptimeMs = -1; summary = false; sawGcLine = false;
         Match h = Unified.Match(line);
         if (!h.Success) return false;
+        sawGcLine = true;        // GC(n) が付くのは GC のログだけ
         long wall = 0, isoUtc = 0, epochUtc = 0;
-        bool gc = false;
+        bool tagged = false;
         foreach (Match d in Token.Matches(h.Groups["d"].Value)) {
             string text = d.Groups[1].Value.Trim();
-            if (text == "gc" || text.StartsWith("gc,", StringComparison.Ordinal)) { gc = true; summary = text == "gc"; continue; }
+            if (text == "gc" || text.StartsWith("gc,", StringComparison.Ordinal)) { tagged = true; summary = text == "gc"; continue; }
             if (Iso.IsMatch(text)) {
                 if (!TryParseIso(text, ref wall, ref isoUtc, ref localOffset)) return false;
                 continue;
@@ -2633,14 +2649,29 @@ public sealed class HeapGcClockEvidence {
                 if (u >= 0 && u <= 3153600000000d && (uptimeMs < 0 || unit == "s")) uptimeMs = u;
             }
         }
-        if (!gc) return false;
-        sawGcLine = true;
+        // デコレーターにタグがないログ (JBoss EAP 8.1 の既定 time,uptimemillis など) では、本文の書き出しで要約行かどうかを判断する
+        if (!tagged) summary = IsSummaryMessage(line, h.Length);
         if (isoUtc != 0 && epochUtc != 0 && Math.Abs(isoUtc - epochUtc) > TimeSpan.TicksPerSecond) return false;
         ticks = isoUtc != 0 ? isoUtc : (epochUtc != 0 ? epochUtc : wall);
         utc = isoUtc != 0 || epochUtc != 0;
         if (ticks <= 0) return false;
         if (uptimeMs >= 0) boot = ticks - (long)(uptimeMs * TimeSpan.TicksPerMillisecond);
         return true;
+    }
+
+    // GC(n) の後ろが、ヒープ全体の使用量の推移を含み得る行 (停止・並行処理・ZGC のサイクル) か。領域ごとの内訳の行 (Metaspace: など) は含めない
+    private static bool IsSummaryMessage(string line, int start) {
+        while (start < line.Length && line[start] == ' ') start++;
+        foreach (string head in SummaryHeads) {
+            if (string.CompareOrdinal(line, start, head, 0, head.Length) == 0) return true;
+        }
+        return false;
+    }
+
+    private static Match MatchHeap(string line, bool summary) {
+        if (!summary) return Match.Empty;
+        Match m = HeapTransition.Match(line);
+        return m.Success ? m : ZHeapTransition.Match(line);
     }
 
     private HeapGcClockWindow GetOrCreateWindow(long ticks, bool utc, int? offset, long? boot) {
@@ -2751,7 +2782,7 @@ public sealed class HeapGcClockEvidence {
                 }
                 // Only the [gc] summary line carries the whole-heap transition; [gc,metaspace] / [gc,heap]
                 // (JDK 11: "Metaspace: 6K->6K(1056768K)", "PSYoungGen: ...") would double count and skew the trend.
-                Match hm = summary ? HeapTransition.Match(line) : Match.Empty;
+                Match hm = MatchHeap(line, summary);
                 if (hm.Success) {
                     bool isFull = line.IndexOf("Pause Full", StringComparison.OrdinalIgnoreCase) >= 0;
                     RecordHeapStats(w, null, isFull,
@@ -2768,7 +2799,7 @@ public sealed class HeapGcClockEvidence {
                             line.IndexOf("to-space exhausted", StringComparison.OrdinalIgnoreCase) >= 0) {
                         run.EvacFailCount++;
                     }
-                    Match hm = summary ? HeapTransition.Match(line) : Match.Empty;
+                    Match hm = MatchHeap(line, summary);
                     if (hm.Success) {
                         bool isFull = line.IndexOf("Pause Full", StringComparison.OrdinalIgnoreCase) >= 0;
                         RecordHeapStats(null, run, isFull,
@@ -2780,12 +2811,9 @@ public sealed class HeapGcClockEvidence {
                 }
                 return;
             }
-            // Detect JVM restart in uptime-only Unified GC logs (e.g. [0.003s][info][gc] Using G1)
-            if (line.IndexOf("Using ", StringComparison.Ordinal) >= 0) {
-                Match um = UnifiedUsing.Match(line);
-                if (um.Success && um.Groups["d"].Value.IndexOf("[gc", StringComparison.Ordinal) >= 0 && _uptimeRuns.Count > 0) {
-                    _uptimeRestartPending = true;
-                }
+            // Detect JVM restart in uptime-only Unified GC logs (e.g. [0.003s][info][gc] Using G1, or [0.003s] Using G1 without tags)
+            if (_uptimeRuns.Count > 0 && line.IndexOf("Using ", StringComparison.Ordinal) >= 0 && UnifiedUsing.IsMatch(line)) {
+                _uptimeRestartPending = true;
             }
             // JDK 8 GC line with neither timestamp nor uptime
             if (line.StartsWith("[GC ", StringComparison.Ordinal) || line.StartsWith("[Full GC ", StringComparison.Ordinal)) {

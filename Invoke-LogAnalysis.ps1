@@ -428,7 +428,7 @@ $MaxCellChars = 32000        # トレース行・XML の生テキストなどを
 $ExcelMaxCellChars = 32767   # 警告メッセージはこれを超えた分を続き列に出力する
 $MaxSheetRows = 1048576       # Excel ワークシートの行数 (タイトル・ヘッダーも含む)
 $FormatSampleLines = 300     # ログ形式の判定に使う先頭行数
-$CkptMagic = 'LGCK22'        # 再開用ファイルの形式識別子 (保存内容を変更した場合は値を変えること)
+$CkptMagic = 'LGCK23'        # 再開用ファイルの形式識別子 (保存内容を変更した場合は値を変えること)
 
 # SQL のパラメーター (?) の置換の状態 (0: ? なし / 1: 実値に置換済 / 2: 実値を特定できないため未置換) の表示名
 $SqlBindLabels = @('-', '置換済', '未置換')
@@ -515,6 +515,7 @@ $GcBaselineMinutes = 10       # 生存データ量・増加傾向の算出に使
 # JVM の設定の項目名: ヒープの世代の名前 (PSYoungGen / ParOldGen → Parallel、DefNew / Tenured → Serial、ParNew / CMS → CMS) から推定した GC 方式。
 # ローテーションで JVM の起動時の行 (Using … / CommandLine flags) が残っていない GC ログでも GC 方式を判定するために記録する
 # (GC 方式が分からないと Parallel / Serial の通常の Full GC を「通常は発生しない Full GC (重大)」と判定するため)
+$GcInfoCompareKeys = @('GC', 'Version', 'VM', 'Heap Max Capacity', 'Max Capacity', 'Heap Initial Capacity', 'Initial Capacity', 'Heap Region Size', 'CommandLine flags')     # JVM の再起動の前後で比べる設定
 $GcGenInfoKey = 'GC 方式 (世代名から推定)'
 # GC考察 (詳細分析) の判定しきい値 ($GcRules)・-GcRuleFile の読み取りは LogArchive.ps1 (画面と共用)
 $GcRuleLoad = Read-GcRuleFile $GcRuleFile
@@ -782,16 +783,17 @@ $ReGcPhase    = New-Object regex(('^(?<ph>Pre Evacuate Collection Set|Merge (?:O
 #   停止の並列ワーカー数 (Using N workers of M for evacuation / full compaction)。並行マーキングの Using N workers of M for marking は、
 #   並行サイクルの GC ID (同じ GC ID の Remark・Cleanup の停止と共通) に出力される並行処理のワーカー数のため、停止のワーカー数として使わない
 $ReGcWorkers  = New-Object regex('^Using (?<n>[0-9]+) workers of (?<m>[0-9]+) for (?!marking\b)', $roC)
-$ReGcConc     = New-Object regex(('^(?<name>Concurrent (?:Mark |Undo )?Cycle|Concurrent marking)\b.*?(?<ms>' + $gcNum + ')ms$'), $roC)
+$ReGcConc     = New-Object regex(('^(?<name>Concurrent (?:Mark |Undo )?Cycle|Concurrent marking(?! roots))\b.*?(?<ms>' + $gcNum + ')ms$'), $roC)
 $ReGcConcStart = New-Object regex('^Concurrent (?:Mark |Undo )?Cycle$', $roC)
 # G1 の並行サイクル内のフェーズの終了行: Concurrent Mark 55.123ms (JDK 11 以前は Concurrent Mark (1.234s, 1.456s) 222.000ms)・
 # Concurrent Rebuild Remembered Sets (and Scrub Regions) 20.000ms
 $ReGcConcPhase = New-Object regex(('^Concurrent (?<ph>Mark|Rebuild Remembered Sets(?: and Scrub Regions)?)(?: \([^()]*\))? (?<ms>' + $gcNum + ')ms$'), $roC)
 # Full GC のフェーズ (G1 / Serial): Phase 1: Mark live objects 100.000ms / Phase 2: Prepare compaction / Phase 3: Adjust pointers / Phase 4: Compact heap
 $ReGcFullPhase = New-Object regex(('^Phase (?<n>[1-4]): .*?(?<ms>' + $gcNum + ')ms$'), $roC)
-$ReGcZgc      = New-Object regex('^Garbage Collection \((?<cause>[^)]*)\) (?<b>[0-9]+)M\([0-9]+%\)->(?<a>[0-9]+)M\([0-9]+%\)', $roC)
+$ReGcZgc      = New-Object regex('^(?<t>Garbage Collection|Major Collection|Minor Collection) \((?<cause>[^)]*)\) (?<b>[0-9]+)M\([0-9]+%\)->(?<a>[0-9]+)M\([0-9]+%\)', $roC)
 $ReGcUsing    = New-Object regex('^Using (?<gc>G1|Parallel|Serial|Concurrent Mark Sweep|The Z Garbage Collector|Shenandoah|Epsilon)\b', $roC)
-$ReGcInfo     = New-Object regex(('^(?<k>Version|CPUs|Memory|Large Page Support|NUMA Support|Compressed Oops|Heap Region Size|Heap region size|Heap Min Capacity|' +
+# (ZGC の統計表の行 (Memory: Page Cache Hit L1 …) を物理メモリ量として扱わないよう、Memory の値は数字で始まるものに限る)
+$ReGcInfo     = New-Object regex(('^(?<k>Version|CPUs|Memory(?=\s*:\s*[0-9])|Large Page Support|NUMA Support|Compressed Oops|Heap Region Size|Heap region size|Heap Min Capacity|' +
         'Heap Initial Capacity|Heap Max Capacity|Pre-touch|Parallel Workers|Concurrent Workers|Concurrent Refinement Workers|Periodic GC|CardTable entry size|' +
         'Alignments|Min Capacity|Initial Capacity|Max Capacity|Soft Max Capacity|GC Workers|Mode|Heuristics|Heap address)\s*:\s*(?<v>.+)$'), $roC)
 # 安全点の行。到達時間と合計の間の項目は JDK の版で異なる (Cleanup は JDK 21 など、Leaving safepoint は JDK 21.0.8 以降など) ため、項目名を限定しない
@@ -1286,12 +1288,13 @@ function Get-TimeOnlyRolloverCount {
     try {
         $st = $File.Entry.Open()
         if ($File.RelPath.EndsWith('.gz', [System.StringComparison]::OrdinalIgnoreCase)) {
-            $st = New-Object System.IO.Compression.GZipStream($st, [System.IO.Compression.CompressionMode]::Decompress)
+            $st = [System.IO.Compression.GZipStream]::new($st, [System.IO.Compression.CompressionMode]::Decompress)
         }
-        $rd = New-Object System.IO.StreamReader($st, $Encoding, $true, 1048576)
-        if ($AccessLoop -and -not $SearchOnly -and $script:Fast) {
-            # 高速化の処理 (C#): 下の access_log の処理と同じ数え方
-            return $script:FastScanTemplate.CountTimeOnlyRollovers($rd)
+        $rd = [System.IO.StreamReader]::new($st, $Encoding, $true, 65536)      # (日付付きのログは先頭の数行だけで判定が終わる)
+        if ($script:Fast) {
+            # 高速化の処理 (C#): 下のそれぞれの処理と同じ数え方
+            if ($AccessLoop -and -not $SearchOnly) { return $script:FastScanTemplate.CountTimeOnlyRollovers($rd) }
+            return $script:FastLineTemplate.Clone().CountTimeOnlyRollovers($rd)
         }
         $prevTs = ''; $prevTsLen = 0; $prevTimeOnly = $false
         while ($null -ne ($line = $rd.ReadLine())) {
@@ -1407,6 +1410,11 @@ function ConvertFrom-JsonEscaped {
 
 function Find-CauseRule {
     param([string]$Text)
+    if ($script:Fast) {
+        $i = $script:FastRegexList::First($script:FastCauseRegexes, $Text)
+        if ($i -lt 0) { return $null }
+        return $script:CauseRules[$i]
+    }
     foreach ($r in $script:CauseRules) {
         if ($r.Regex.IsMatch($Text)) { return $r }
     }
@@ -1738,7 +1746,7 @@ function Get-SqlFromText {
             if ($lm.Success) {
                 # 選択リストが「単一の項目」でも「SQL らしい記号を含む」でもなければ文章とみなす
                 $list = $lm.Groups['list'].Value.Trim()
-                if ($list.IndexOf(' ') -ge 0 -and -not $script:ReSqlListOk.IsMatch($list)) {
+                if ($list.IndexOf([char]' ') -ge 0 -and -not $script:ReSqlListOk.IsMatch($list)) {
                     $start = -1
                     $g = $g.NextMatch()
                 }
@@ -1896,7 +1904,7 @@ function Get-EventCause {
     if ($null -eq $rule) { return $script:DefaultCause }
     $action = $rule.Action
     if ($rule.Category -in 'DB接続障害', 'DB接続プール枯渇', 'DB接続リーク・接続検証', 'SQL実行タイムアウト') {
-        $action += (' 発生時刻の接続待ちは、RDS Proxy と実際の接続先インスタンスの両方で確認してください (DB 構成の前提 ― {0})。' -f $script:DatabaseText)
+        $action += ('発生時刻の接続待ちは、RDS Proxy と実際の接続先インスタンスの両方で確認してください (DB 構成の前提 ― {0})。' -f $script:DatabaseText)
     }
     return @($rule.Category, $rule.Cause, $action)
 }
@@ -2688,7 +2696,8 @@ function Write-HttpStatusTable {
     Write-XlsxRow $Sheet $r @('■ アプリケーションの accesslog (XML) の HTTP 応答状況', $null, $null, $null, $null, $null, $null, $null) (@($script:S_SECTION) * 8) 22
     $r++
     Write-XlsxRow $Sheet $r @('コンテナ', 'ECS サービス', 'XML 件数', 'HTTP 判定数', '4xx 件数', '5xx 件数', '判定不能', '4xx + 5xx (%)') (@($script:S_HEADER) * 8) 24
-    foreach ($group in ($Files | Group-Object Container, Service)) {
+    # (PowerShell 7 の Group-Object は名前順に並べ替えるため、ほかの表と同じ front → back、サービス名の順にそろえる)
+    foreach ($group in ($Files | Group-Object Container, Service | Sort-Object { [Array]::IndexOf($script:KnownContainers, $_.Group[0].Container) }, { $_.Group[0].Service })) {
         $values = @($group.Group[0].Container, $group.Group[0].Service) + (Get-HttpSummaryValues $group.Group)
         $r++
         Write-XlsxRow $Sheet $r $values @($script:S_TEXT, $script:S_TEXT, $script:S_INT, $script:S_INT, $script:S_INT, $script:S_INT, $script:S_INT, $script:S_DEC2)
@@ -2781,6 +2790,14 @@ function Get-FormatKey {
 function Get-LogFormat {
     # 先頭行のサンプルからログ形式を判定する (ログとして認識できる行がない場合は $null)
     param($Sample)
+    if ($script:Fast) {
+        # 高速化の処理 (C#): 以下と同じ判定
+        $i = $script:FastRegexList::DetectFormat($Sample, $script:FastFormatRegexes, $script:ReTs, $script:ReJsonLevel)
+        if ($i -ge 0) { return $script:LogFormats[$i] }
+        if ($i -eq -1) { return $script:FmtGeneric }
+        if ($i -eq -2) { return $script:FmtJson }
+        return $null
+    }
     $n = $script:LogFormats.Count
     $scores = New-Object int[] $n
     $tsLines = 0
@@ -2836,10 +2853,11 @@ function Test-LogFormat {
 
 function Open-CheckpointWriter {
     param([string]$Path, $File, [string]$FormatId, [string]$FormatBy)
-    $fs = New-Object System.IO.FileStream($Path, [System.IO.FileMode]::Create, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None, 65536)
+    # (ファイルごとに呼ぶため、時間のかかる New-Object を使わない。Open-CheckpointReader も同じ)
+    $fs = [System.IO.FileStream]::new($Path, [System.IO.FileMode]::Create, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None, 65536)
     try {
-        $ds = New-Object System.IO.Compression.DeflateStream($fs, [System.IO.Compression.CompressionLevel]::Fastest)
-        $bw = New-Object System.IO.BinaryWriter((New-Object System.IO.BufferedStream($ds, 65536)), $script:Utf8NoBom)
+        $ds = [System.IO.Compression.DeflateStream]::new($fs, [System.IO.Compression.CompressionLevel]::Fastest)
+        $bw = [System.IO.BinaryWriter]::new([System.IO.BufferedStream]::new($ds, 65536), $script:Utf8NoBom)
     }
     catch {
         $fs.Dispose()
@@ -2886,10 +2904,10 @@ function Read-CheckpointSpan {
 
 function Open-CheckpointReader {
     param([string]$Path)
-    $fs = New-Object System.IO.FileStream($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read, 65536)
+    $fs = [System.IO.FileStream]::new($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read, 65536)
     try {
-        $ds = New-Object System.IO.Compression.DeflateStream($fs, [System.IO.Compression.CompressionMode]::Decompress)
-        return New-Object System.IO.BinaryReader((New-Object System.IO.BufferedStream($ds, 65536)), $script:Utf8NoBom)
+        $ds = [System.IO.Compression.DeflateStream]::new($fs, [System.IO.Compression.CompressionMode]::Decompress)
+        return [System.IO.BinaryReader]::new([System.IO.BufferedStream]::new($ds, 65536), $script:Utf8NoBom)
     }
     catch {
         $fs.Dispose()
@@ -3336,6 +3354,14 @@ function Convert-LogXmlRecord {
     }
 }
 
+function Clear-NormalXmlRecord {
+    # 一覧に出力するのはフラグが異常の行だけのため、正常の行の記録には件数の集計に使う値 (フラグ・HTTP ステータス) だけを残す
+    param($Rec)
+    if (Test-IsFlagError $Rec.Flag) { return }
+    $Rec.Root = ''; $Rec.Note = ''; $Rec.Other = ''; $Rec.Raw = ''
+    $script:AxNames.Clear(); $script:AxValues.Clear()
+}
+
 function Write-AccessRecord {
     # accesslog の 1 件 (タイムスタンプ行 + 継続行) から XML を取り出して記録する (CA_ERRORFLG は常に抽出)
     # (高速化の処理 (C#) を使用する場合は、解析ループから XmlEntryReader が同じ取り出し・展開と、同じ形式の記録を行う)
@@ -3343,6 +3369,7 @@ function Write-AccessRecord {
 
     $rec = Convert-LogXmlRecord $Text $script:AccessXmlExpand $true $script:ReXmlCaErrorFlg $script:AccessFlagTag
     if ($null -eq $rec) { return }
+    Clear-NormalXmlRecord $rec
     $axNames = $script:AxNames; $axValues = $script:AxValues
     $w = $script:Ckpt
     $w.Write([byte]5)
@@ -3369,6 +3396,7 @@ function Write-TraceXmlRecord {
 
     $rec = Convert-LogXmlRecord $Text $script:TraceXmlExpand $false $script:ReXmlErrorFlag $script:TraceXmlFlagTag
     if ($null -eq $rec) { return }
+    Clear-NormalXmlRecord $rec
     $axNames = $script:AxNames; $axValues = $script:AxValues
     $w = $script:Ckpt
     $w.Write([byte]13)
@@ -3606,8 +3634,6 @@ function New-FastXmlReplay {
 function New-EventReplay {
     # 高速化の処理 (C#): 再開用ファイルのエラー・警告 (タグ 1) を読み戻して集計する EventReplay を作る (全ファイルで 1 つを使い回す)
     $rep = $script:FastEventReplayType::new()
-    $rep.ReException = $script:ReException; $rep.ReCausedBy = $script:ReCausedBy
-    $rep.ReNormUuid = $script:ReNormUuid; $rep.ReNormHex = $script:ReNormHex; $rep.ReNormNum = $script:ReNormNum
     $rep.ReStackLine = $script:ReStackLine; $rep.ReStackCont = $script:ReStackCont; $rep.ReStackFrame = $script:ReStackFrame; $rep.ReExHeader = $script:ReExHeader
     $rep.MaxDetailRows = $script:MaxDetailRows; $rep.MaxContLines = $script:MaxContLinesEvent
     $rep.MaxMergeExtraLines = $script:MaxMergeExtraLines; $rep.MaxMergeDetailChars = $script:MaxMergeDetailChars
@@ -3616,6 +3642,16 @@ function New-EventReplay {
     $rep.Counts = $script:Counts; $rep.CatCounts = $script:CatCounts
     $rep.ApErrors = $script:Details['AP|ERROR']; $rep.ApWarns = $script:Details['AP|WARN']
     $rep.MwErrors = $script:Details['MW|ERROR']; $rep.MwWarns = $script:Details['MW|WARN']; $rep.RawRows = $script:RawDetails
+    $rep.WinOn = $script:WinOn; $rep.WinStart = $script:WinStart; $rep.WinEnd = $script:WinEnd
+    return $rep
+}
+
+function New-SqlReplay {
+    # 高速化の処理 (C#): 再開用ファイルの SQL (タグ 2) を読み戻して集計する SqlReplay を作る (全ファイルで 1 つを使い回す)
+    $rep = $script:FastSqlReplayType::new()
+    $rep.Extractor = $script:FastSql
+    $rep.Groups = $script:SqlGroups; $rep.Rows = $script:SqlRows; $rep.MaxRows = $script:MaxSqlRows
+    $rep.BindLabels = [string[]]$script:SqlBindLabels; $rep.BindCounts = $script:SqlBindCounts
     $rep.WinOn = $script:WinOn; $rep.WinStart = $script:WinStart; $rep.WinEnd = $script:WinEnd
     return $rep
 }
@@ -3630,6 +3666,18 @@ function Complete-EventReplay {
     $File.RawErr += $Rep.RawErrors; $script:RawErrTotal += $Rep.RawErrors
     if ($Rep.OutErrors -gt 0) { Add-WinOut $File ($File.Kind + '|ERROR') $Rep.OutErrors }
     if ($Rep.OutWarns -gt 0) { Add-WinOut $File ($File.Kind + '|WARN') $Rep.OutWarns }
+}
+
+function Complete-SqlReplay {
+    # 1 ファイル分の読み戻しの終わり: SQL の件数をファイルの情報と全体の件数に加える
+    param($File, $Rep)
+    if ($Rep.Count -gt 0) {
+        $File.Sql += $Rep.Count
+        $script:SqlTotal += $Rep.Count
+        $scopeKey = $File.Container + '|' + $File.Service
+        $script:SqlCounts[$scopeKey] = [int]$script:SqlCounts[$scopeKey] + $Rep.Count
+    }
+    if ($Rep.OutWin -gt 0) { Add-WinOut $File 'SQL' $Rep.OutWin }
 }
 
 function Read-Checkpoint {
@@ -3657,10 +3705,13 @@ function Read-Checkpoint {
             $File.FormatBy = $script:FormatByLabel[$fby]
         }
         $evRep = $null
+        $sqRep = $null
         if ($script:Fast) {
-            if ($null -eq $script:EventReplay) { $script:EventReplay = New-EventReplay }
+            if ($null -eq $script:EventReplay) { $script:EventReplay = New-EventReplay; $script:SqlReplay = New-SqlReplay }
             $evRep = $script:EventReplay
             $evRep.BeginFile($File.Kind, $File.Container, $File.Service, $File.Task, $File.RelPath, [long]$File.Seq)
+            $sqRep = $script:SqlReplay
+            $sqRep.BeginFile([string]$script:KindLabel[$File.Kind], $File.Container, $File.Service, $File.Task, $File.RelPath)
         }
         elseif ($isMw) { Reset-MergeState }
         $pendTag = -1      # 高速化の処理 (C#) が先に読み込んだ次のタグ (-1 = なし)
@@ -3668,8 +3719,11 @@ function Read-Checkpoint {
         while ($true) {
             if ($pendTag -ge 0) { $tag = $pendTag; $pendTag = -1 }
             else { $tag = $br.ReadByte() }
+            if ($null -ne $evRep -and ($tag -eq 1 -or $tag -eq 2)) {
+                $pendTag = $sqRep.RunWith($evRep, $br, $tag)      # 高速化の処理 (C#): 続いているエラー・警告と SQL をまとめて読み戻す
+                continue
+            }
             if ($tag -eq 1) {
-                if ($null -ne $evRep) { $pendTag = $evRep.Run($br); continue }      # 高速化の処理 (C#): 続いているエラー・警告をまとめて読み戻す
                 $ticks = $br.ReadInt64()
                 $lv = $br.ReadString()
                 $cls = $br.ReadString()
@@ -4082,6 +4136,10 @@ function Read-Checkpoint {
                             if ($ticks -gt $t2) { $t2 = $ticks }
                         }
                     }
+                    if ($null -ne $script:GcCur) {
+                        # JVM の設定の行に時刻がない場合 (JDK 8 の先頭の行・稼働時間だけのログなど) は、そのファイルの最初の時刻とみなす
+                        foreach ($x in $script:GcCur.InfoList) { if ([long]$x[0] -le 0 -and $x[4] -eq $File.Seq) { $x[0] = $t1 } }
+                    }
                 }
                 if ($File.Gc -and $t1 -gt 0 -and $File.FormatBy -eq $script:FormatByLabel['none']) {
                     $File.Format = 'JVM GC ログ'
@@ -4094,7 +4152,7 @@ function Read-Checkpoint {
                 }
                 if ($t1 -gt 0) { $File.First = [datetime]::new($t1) }
                 if ($t2 -gt 0) { $File.Last = [datetime]::new($t2) }
-                if ($null -ne $evRep) { Complete-EventReplay $File $evRep }
+                if ($null -ne $evRep) { Complete-EventReplay $File $evRep; Complete-SqlReplay $File $sqRep }
                 elseif ($isMw) { Complete-MergeFile $File }
                 break
             }
@@ -4124,6 +4182,12 @@ function Move-CompletedFile {
         [IO.File]::Move($Source, $Destination, $true)
     }
     else {
+        # 移動先がなければ File.Move を使う。上書きのできる VisualBasic の MoveFile は、ディスクへの書き込みの完了を待つため 1 回に約 20 ms かかる
+        # (確認したあとに移動先が作られた場合は、下の上書きの処理に進む)
+        if (-not [IO.File]::Exists($Destination)) {
+            try { [IO.File]::Move($Source, $Destination); return }
+            catch [IO.IOException] { if (-not [IO.File]::Exists($Destination)) { throw } }
+        }
         if (-not $script:HasVbFileSystem) {
             Add-Type -AssemblyName Microsoft.VisualBasic
             $script:HasVbFileSystem = $true
@@ -4557,6 +4621,11 @@ function Read-GcLine {
                 }
                 $m = $Line.Substring($dm.Length).Trim()
                 if ($m.Length -eq 0) { return }
+                if ($m.StartsWith('Y: ', $ord) -or $m.StartsWith('y: ', $ord) -or $m.StartsWith('O: ', $ord)) {
+                    # 世代別 ZGC (JDK 21 以降): Y: / y: = Young 世代 (Major / Minor Collection)、O: = Old 世代。停止の行だけを読む
+                    $m = $m.Substring(3).Trim()
+                    if (-not $m.StartsWith('Pause ', $ord)) { return }
+                }
                 $id = [int]$gid.Value
                 $ch0 = $m[0]
                 $pend = $script:GcPend
@@ -4697,6 +4766,10 @@ function Read-GcLine {
                     return
                 }
                 if ($ch0 -ceq 'M') {
+                    if ($m.StartsWith('Major Collection', $ord) -or $m.StartsWith('Minor Collection', $ord)) {
+                        Read-GcUnifiedConcurrent $id $m $ticks $up $LineNo
+                        return
+                    }
                     if ($m.StartsWith('Metaspace: ', $ord)) {
                         $x = $script:ReGcMeta.Match($m)
                         if ($x.Success) {
@@ -4993,7 +5066,7 @@ function Read-GcUnifiedConcurrent {
     if ($x.Success) {
         $e = New-GcRecord $Ticks $Uptime $LineNo $Id
         $e.Cat = $script:GcCatConc
-        $e.Type = 'Garbage Collection'
+        $e.Type = $x.Groups['t'].Value
         $e.Cause = $x.Groups['cause'].Value
         $e.N[$script:GN_HB] = [double]::Parse($x.Groups['b'].Value, $script:Inv)
         $e.N[$script:GN_HA] = [double]::Parse($x.Groups['a'].Value, $script:Inv)
@@ -5360,8 +5433,6 @@ $GcListMap = @(
     @(32, $GN_USER), @(33, $GN_SYS), @(34, $GN_REAL), @(35, $GN_WORK), @(36, $GN_PPRE), @(37, $GN_PEVAC), @(38, $GN_PPOST), @(39, $GN_POTHER)
 )
 $GcListWidth = 48
-$GcListMapDst = [int[]]@($GcListMap | ForEach-Object { $_[0] })      # (高速化の処理 (C#) の Rows.CopyGcNums に渡す、GcListMap の列と項目の位置)
-$GcListMapSrc = [int[]]@($GcListMap | ForEach-Object { $_[1] })
 # GC時系列の行の列番号と、集計の項目の対応 (値がない場合に空欄にする列)
 $GcSeriesMap = @(
     @(13, $GA_PMAX), @(16, $GA_HBMAX), @(17, $GA_HAMIN), @(19, $GA_HAMAX), @(20, $GA_HCMAX),
@@ -5392,7 +5463,7 @@ function Get-GcJvm {
         Files = (New-Object System.Collections.Generic.List[string]); LastFile = $File.RelPath
         Events = (New-Object System.Collections.Generic.List[object])
         Safepoints = (New-Object System.Collections.Generic.List[object])
-        Infos = [ordered]@{}
+        Infos = [ordered]@{}; InfoList = (New-Object System.Collections.Generic.List[object])      # JVM の設定 (Resolve-GcJvmInfo で決めた値) と、読み込んだ設定の行
         Minutes = (New-Object 'System.Collections.Generic.SortedDictionary[long,double[]]')
         Done = $false; UptimeOnly = $false
         Deep = $null; Insights = $null      # GC の詳細分析 (Complete-GcDeep) と GC考察 (Get-GcInsights)
@@ -5417,10 +5488,37 @@ function Add-GcEvent {
 }
 
 function Add-GcInfo {
-    # JVM の設定 (GC 方式・バージョン・ヒープサイズなど) を登録する (同じ項目は後の値で上書きする)
+    # JVM の設定の行 (GC 方式・バージョン・ヒープサイズなど) を登録する。どの値を使うかは、JVM のファイルをすべて読んだあとに Resolve-GcJvmInfo で決める
     param($File, [long]$Ticks, [string]$Key, [string]$Value)
     $jvm = Get-GcJvm $File
-    $jvm.Infos[$Key] = $Value
+    $jvm.InfoList.Add(@($Ticks, $jvm.InfoList.Count, $Key, $Value, $File.Seq))
+}
+
+function Select-GcJvmInfo {
+    # JVM の設定の値を決める ($Jvm.Infos)。ローテーションした古いログ (gc.log.0 など) は新しい gc.log より後に読み込まれるため、読み込んだ順ではなく
+    # 行の時刻で選ぶ: 同じ項目は新しい値を使う。JVM が再起動している場合は、最後に起動した JVM の設定だけを使う
+    # (起動時の行 (Using …) の 10 秒前より古い行は、前の JVM の設定とみなす。JDK 11 などは Using … より前にも設定を出力するため、少しさかのぼる)。
+    # 前の JVM と違う設定は $Jvm.OldInfos に残す。対象期間の終了後に出力された設定は使わない (期間内の設定が 1 行もない場合を除く)
+    param($Jvm)
+    $list = @($Jvm.InfoList | Sort-Object @{ Expression = { $_[0] } }, @{ Expression = { $_[1] } })
+    if ($script:WinOn) {
+        $inWin = @($list | Where-Object { [long]$_[0] -le $script:WinEnd })
+        if ($inWin.Count -gt 0) { $list = $inWin }
+    }
+    $from = [long]0
+    foreach ($r in $list) { if ($r[2] -ceq 'GC' -and [long]$r[0] -gt $from) { $from = [long]$r[0] } }
+    if ($from -gt 0) { $from -= 10 * [TimeSpan]::TicksPerSecond }
+    $info = $Jvm.Infos
+    $old = [ordered]@{}
+    foreach ($r in $list) {
+        $k = [string]$r[2]; $v = [string]$r[3]
+        if ([long]$r[0] -lt $from) { $old[$k] = $v; continue }
+        if ($info.Contains($k) -and [string]$info[$k] -cne $v) { $old[$k] = [string]$info[$k] }
+        $info[$k] = $v
+    }
+    $Jvm.OldInfos = @(foreach ($k in $script:GcInfoCompareKeys) {
+            if ($old.Contains($k) -and $info.Contains($k) -and [string]$old[$k] -cne [string]$info[$k]) { '{0}: {1}' -f $k, (Get-Truncated $old[$k] 300) }
+        })
 }
 
 function Add-GcSafepoint {
@@ -5493,6 +5591,7 @@ function Resolve-GcUptime {
 function Resolve-GcJvmInfo {
     # GC ログの先頭の情報 (Using … / Version / Heap Max Capacity / CommandLine flags など) から、JVM の設定を求める
     param($Jvm)
+    Select-GcJvmInfo $Jvm
     $info = $Jvm.Infos
     $flags = ''
     if ($info.Contains('CommandLine flags')) { $flags = [string]$info['CommandLine flags'] }
@@ -5599,12 +5698,17 @@ function Resolve-GcJvmInfo {
         if ($sb.Length -gt 0) { [void]$sb.Append("`n") }
         [void]$sb.Append($k).Append(': ').Append([string]$info[$k])
     }
+    if ($Jvm.OldInfos.Length -gt 0) {
+        [void]$sb.Append("`n").Append(('※ JVM の再起動の前後で設定が変わっています。上は最後に起動した JVM の設定です (変更前: {0})' -f ($Jvm.OldInfos -join '、')))
+    }
     $Jvm.ConfigText = $sb.ToString()
 }
 
 function Format-GcNum {
     param([double]$Value, [int]$Decimals = 1)
     if ([double]::IsNaN($Value)) { return '-' }
+    # 四捨五入してから書式にする (8.25 のようにちょうど中間の値の丸め方が、Windows PowerShell 5.1 と PowerShell 7 で違うため)。0.0 を足すのは -0.0 と表示しないため
+    if ([Math]::Abs($Value) -lt 1e15) { $Value = [double][Math]::Round([decimal]$Value, $Decimals, [MidpointRounding]::AwayFromZero) + 0.0 }
     return $Value.ToString(('N{0}' -f $Decimals), $script:Inv)
 }
 
@@ -5631,6 +5735,14 @@ function Format-GcTime {
     return ([datetime]::new($Ticks)).ToString('yyyy/MM/dd HH:mm:ss')
 }
 
+function Format-GcPauseName {
+    # 停止の種別と原因 (GC ログと同じ書き方: Pause Full (System.gc()))
+    param([string]$Type, [string]$Cause)
+    if ($Cause.Length -eq 0) { return $Type }
+    if ($Type.Length -eq 0) { return $Cause }
+    return ('{0} ({1})' -f $Type, $Cause)
+}
+
 function Get-GcCellValue {
     param([double]$Value)
     if ([double]::IsNaN($Value)) { return $null }
@@ -5644,7 +5756,7 @@ function Get-GcCauseText {
     if ($c.Length -eq 0) { $c = $Type }
     if ($Cat -eq $script:GcCatConc) {
         if ($Type -match 'Abort|abort') { return '並行マーキングが完了する前にヒープが満杯になり、中止されました。直後に Full GC が発生します (ヒープ不足)。' }
-        if ($Type -ceq 'Garbage Collection') { return 'ZGC の GC サイクル (アプリケーションと並行して実行。停止は Pause Mark Start などの短い停止のみ)。' }
+        if ($Type -ceq 'Garbage Collection' -or $Type -ceq 'Major Collection' -or $Type -ceq 'Minor Collection') { return 'ZGC の GC サイクル (アプリケーションと並行して実行。停止は Pause Mark Start などの短い停止のみ)。' }
         return 'Old 領域の使用率がしきい値 (G1 の IHOP など) を超えたため、アプリケーションと並行して生存オブジェクトをマーキングした処理です (停止しません)。'
     }
     if ($c -match 'G1 Evacuation Pause') { return 'Eden 領域が満杯になったため、生き残ったオブジェクトを Survivor / Old 領域へ移動 (退避) した通常の GC です。' }
@@ -6096,57 +6208,47 @@ function Complete-GcJvm {
     if ($script:WinOn) {
         # 対象期間 (ログの終了日の 0:00 ～ 終了時刻) の外の GC イベント・安全点の停止は集計しない
         # (稼働時間だけのログは、更新日時から復元した時刻で判定する。時刻不明のものは従来どおり集計しない)
-        $kept = New-Object System.Collections.Generic.List[object]
-        foreach ($ev in $Jvm.Events) {
-            $t = [long]$ev[0]
-            if ($t -gt 0 -and ($t -lt $script:WinStart -or $t -gt $script:WinEnd)) {
-                if ([int]$ev[2] -le $script:GcCatConc) {
-                    $outWinGc++
-                    if ($t -lt $script:WinStart) { $outWinGcBefore++ }     # (開始時刻より前。メモリリークの判定の期間が足りない場合の案内に使う)
-                    $script:GcEventTotal--
-                    $gf = $ev[12]
-                    if ($null -ne $gf) { $gf.GcEvents--; Add-WinOut $gf 'GC' 1 }
-                    else { $script:WinOut['GC'] = [long]$script:WinOut['GC'] + 1 }
-                }
-                continue
+        $outEvents = $null
+        if ($script:Fast) {
+            # 高速化の処理 (C#): 期間外のものを一覧から取り除いて返す
+            $outEvents = $script:FastGcScan.TakeOutside($Jvm.Events, $script:WinStart, $script:WinEnd)
+            $outWinSp = $script:FastGcScan.TakeOutside($Jvm.Safepoints, $script:WinStart, $script:WinEnd).Count
+        }
+        else {
+            $outEvents = New-Object System.Collections.Generic.List[object]
+            $kept = New-Object System.Collections.Generic.List[object]
+            foreach ($ev in $Jvm.Events) {
+                $t = [long]$ev[0]
+                if ($t -gt 0 -and ($t -lt $script:WinStart -or $t -gt $script:WinEnd)) { $outEvents.Add($ev) } else { $kept.Add($ev) }
             }
-            $kept.Add($ev)
+            $Jvm.Events = $kept
+            $keptSp = New-Object System.Collections.Generic.List[object]
+            foreach ($sp in $Jvm.Safepoints) {
+                $t = [long]$sp[0]
+                if ($t -gt 0 -and ($t -lt $script:WinStart -or $t -gt $script:WinEnd)) { $outWinSp++ } else { $keptSp.Add($sp) }
+            }
+            $Jvm.Safepoints = $keptSp
         }
-        $Jvm.Events = $kept
-        $keptSp = New-Object System.Collections.Generic.List[object]
-        foreach ($sp in $Jvm.Safepoints) {
-            $t = [long]$sp[0]
-            if ($t -gt 0 -and ($t -lt $script:WinStart -or $t -gt $script:WinEnd)) { $outWinSp++; continue }
-            $keptSp.Add($sp)
+        # 期間外の件数 (対象ファイルシートの備考・サマリーに出力する)。イベントはファイルごとに続いているため、ファイルが変わるところでまとめて加える
+        $gf = $null; $nf = 0
+        foreach ($ev in $outEvents) {
+            if ([int]$ev[2] -gt $script:GcCatConc) { continue }
+            $outWinGc++
+            if ([long]$ev[0] -lt $script:WinStart) { $outWinGcBefore++ }     # (開始時刻より前。メモリリークの判定の期間が足りない場合の案内に使う)
+            if (-not [object]::ReferenceEquals($gf, $ev[12])) {
+                if ($null -ne $gf) { $gf.GcEvents -= $nf; Add-WinOut $gf 'GC' $nf }
+                $gf = $ev[12]; $nf = 0
+            }
+            if ($null -ne $gf) { $nf++ } else { $script:WinOut['GC'] = [long]$script:WinOut['GC'] + 1 }
         }
-        $Jvm.Safepoints = $keptSp
+        if ($null -ne $gf) { $gf.GcEvents -= $nf; Add-WinOut $gf 'GC' $nf }
+        $script:GcEventTotal -= $outWinGc
     }
     $Jvm.OutWinGc = $outWinGc
     $Jvm.OutWinGcBefore = $outWinGcBefore
     $Jvm.OutWinSp = $outWinSp
     $evs = $Jvm.Events
-    $n = $evs.Count
-
-    # 時刻順に並べる (同時刻は記録順。時刻が不明なイベントは集計しない)
-    $keys = New-Object long[] $n
-    $order = New-Object int[] $n
-    for ($i = 0; $i -lt $n; $i++) {
-        $t = [long]$evs[$i][0]
-        if ($t -le 0) { $t = [long]::MaxValue }
-        $keys[$i] = $t
-        $order[$i] = $i
-    }
-    if ($n -gt 1) {
-        [Array]::Sort($keys, $order)
-        $i = 0
-        while ($i -lt $n) {
-            $j = $i + 1
-            while ($j -lt $n -and $keys[$j] -eq $keys[$i]) { $j++ }
-            if (($j - $i) -gt 1) { [Array]::Sort($order, $i, $j - $i) }
-            $i = $j
-        }
-    }
-
+    $safepoints = $Jvm.Safepoints
     $mins = $Jvm.Minutes
     $mt = $script:MinuteTicks
     $cnt = New-Object int[] 8
@@ -6165,8 +6267,9 @@ function Complete-GcJvm {
     $youngIntSum = 0.0; $youngIntCnt = 0; $lastYoungTicks = [long]0
     $evac = 0; $promoFail = 0; $cmFail = 0; $markAbort = 0; $humGc = 0; $sysGc = 0; $metaGc = 0; $lastDitch = 0; $diagGc = 0
     $evacFirst = [long]0; $evacOnlyFirst = [long]0; $sysTimes = New-Object System.Collections.Generic.List[long]
-    $userSum = 0.0; $sysSum = 0.0; $realSum = 0.0; $hasCpu = $false
+    $userSum = 0.0; $sysSum = 0.0; $realSum = 0.0; $cpuPauseMs = 0.0; $hasCpu = $false      # cpuPauseMs: CPU 時間の記録がある停止の、停止時間の合計
     $concCnt = 0; $concDurSum = 0.0; $concDurMax = [double]::NaN
+    $spCnt = 0; $spSum = 0.0; $spMax = [double]::NaN; $spMaxTicks = [long]0
     $noTime = 0
     $first = [long]0; $last = [long]0
     $prevHa = [double]::NaN; $prevPauseTicks = [long]0; $prevTicks = [long]0; $prevUp = [double]-1
@@ -6179,15 +6282,62 @@ function Complete-GcJvm {
     # 0 の場合、GC 後のヒープの増加は、回収前の不要なオブジェクトが Old 領域に残っているだけの可能性がある (Get-GcLeakAssessment)
     $oldReclaim = 0
     $causes = New-Object 'System.Collections.Generic.Dictionary[string,object]'
-    $gcStats = $null
-    if ($script:Fast) { $gcStats = $script:FastGcStats }      # 高速化の処理 (C#): Add-GcCause / Add-GcDeepPause と同じ集計
     $hasAlloc = $false; $hasPromo = $false; $hasMeta = $false; $hasGen = $false; $hasHum = $false
     $listRows = $script:GcListRows
     $firstJvmRow = $listRows.Count
     $used = $script:GcListUsed
-    $fastRows = [bool]$script:Fast        # GC一覧の数値列の書き込みに高速化の処理 (C#) を使う
-    $label = $Jvm.Label
     $deep = New-GcDeep $Jvm
+
+    if ($script:Fast) {
+        # 高速化の処理 (C#): 下のイベントごと・安全点の停止ごとのループと同じ集計を行い、同じ名前の変数に受け取る
+        $sc = $script:FastGcScan.Clone()
+        $sc.Container = $Jvm.Container; $sc.Service = $Jvm.Service; $sc.Task = $Jvm.Task; $sc.HeapMax = $Jvm.HeapMax
+        $sc.TtspNoteMs = [double]$script:GcRules['TtspNoteMs']
+        $sc.Deep = $deep; $sc.Minutes = $mins; $sc.HeapMins = $heapMins; $sc.Causes = $causes
+        $sc.ListRows = $listRows; $sc.Used = $used; $sc.MaxRows = $script:MaxGcRows; $sc.ListTotal = $script:GcListTotal; $sc.ListSeq = $script:GcListSeq
+        $sc.Run($evs)
+        $sc.RunSafepoints($safepoints)
+        $script:GcListTotal = $sc.ListTotal; $script:GcListSeq = $sc.ListSeq
+        $cnt = $sc.Cnt; $pauses = $sc.Pauses; $pausesNF = $sc.PausesNF; $pauseSum = $sc.PauseSum
+        $pauseGe200 = $sc.PauseGe200; $pauseGe500 = $sc.PauseGe500; $pauseGe1000 = $sc.PauseGe1000
+        $maxP = $sc.MaxP; $maxPTicks = $sc.MaxPTicks; $maxPType = $sc.MaxPType; $maxPCause = $sc.MaxPCause
+        $maxNF = $sc.MaxNF; $maxNFTicks = $sc.MaxNFTicks; $maxNFType = $sc.MaxNFType; $maxNFCause = $sc.MaxNFCause
+        $haMin = $sc.HaMin; $haMax = $sc.HaMax; $haSum = $sc.HaSum; $haCnt = $sc.HaCnt; $hbMax = $sc.HbMax; $hcMax = $sc.HcMax; $humMax = $sc.HumMax
+        $fulls = $sc.Fulls; $oldReclaim = $sc.OldReclaim
+        $metaFirst = $sc.MetaFirst; $metaLast = $sc.MetaLast; $metaMax = $sc.MetaMax; $metaCMax = $sc.MetaCMax
+        $allocSum = $sc.AllocSum; $allocMs = $sc.AllocMs; $allocCnt = $sc.AllocCnt
+        $promoSum = $sc.PromoSum; $promoAllocSum = $sc.PromoAllocSum; $promoMs = $sc.PromoMs; $promoCnt = $sc.PromoCnt
+        $youngIntSum = $sc.YoungIntSum; $youngIntCnt = $sc.YoungIntCnt
+        $evac = $sc.Evac; $promoFail = $sc.PromoFail; $cmFail = $sc.CmFail; $markAbort = $sc.MarkAbort; $evacFirst = $sc.EvacFirst; $evacOnlyFirst = $sc.EvacOnlyFirst
+        $humGc = $sc.HumGc; $sysGc = $sc.SysGc; $sysTimes = $sc.SysTimes; $metaGc = $sc.MetaGc; $lastDitch = $sc.LastDitch; $diagGc = $sc.DiagGc
+        $userSum = $sc.UserSum; $sysSum = $sc.SysSum; $realSum = $sc.RealSum; $cpuPauseMs = $sc.CpuPauseMs; $hasCpu = $sc.HasCpu
+        $concCnt = $sc.ConcCnt; $concDurSum = $sc.ConcDurSum; $concDurMax = $sc.ConcDurMax
+        $spCnt = $sc.SpCnt; $spSum = $sc.SpSum; $spMax = $sc.SpMax; $spMaxTicks = $sc.SpMaxTicks
+        $noTime = $sc.NoTime; $first = $sc.First; $last = $sc.Last; $starts = $sc.Starts; $restarts = $sc.Restarts; $exits = $sc.Exits
+        $hasAlloc = $sc.HasAlloc; $hasPromo = $sc.HasPromo; $hasMeta = $sc.HasMeta; $hasGen = $sc.HasGen; $hasHum = $sc.HasHum
+        $evs = @(); $safepoints = @()      # (下のループで集計するものはない)
+    }
+
+    # 時刻順に並べる (同時刻は記録順。時刻が不明なイベントは集計しない)
+    $n = $evs.Count
+    $keys = New-Object long[] $n
+    $order = New-Object int[] $n
+    for ($i = 0; $i -lt $n; $i++) {
+        $t = [long]$evs[$i][0]
+        if ($t -le 0) { $t = [long]::MaxValue }
+        $keys[$i] = $t
+        $order[$i] = $i
+    }
+    if ($n -gt 1) {
+        [Array]::Sort($keys, $order)
+        $i = 0
+        while ($i -lt $n) {
+            $j = $i + 1
+            while ($j -lt $n -and $keys[$j] -eq $keys[$i]) { $j++ }
+            if (($j - $i) -gt 1) { [Array]::Sort($order, $i, $j - $i) }
+            $i = $j
+        }
+    }
 
     foreach ($idx in $order) {
         $ev = $evs[$idx]
@@ -6237,12 +6387,9 @@ function Complete-GcJvm {
             if ([int]$ev[5] -ge 0) { $row[7] = [int]$ev[5]; $used[7] = $true }
             $row[8] = $script:GcCatNames[$cat]; $row[9] = $type
             if ($cause.Length -gt 0) { $row[10] = $cause; $used[10] = $true }
-            if ($fastRows) { $script:FastRows::CopyGcNums($row, $used, $nn, $script:GcListMapDst, $script:GcListMapSrc) }
-            else {
-                foreach ($mp in $script:GcListMap) {
-                    $v = $nn[$mp[1]]
-                    if (-not [double]::IsNaN($v)) { $row[$mp[0]] = $v; $used[$mp[0]] = $true }
-                }
+            foreach ($mp in $script:GcListMap) {
+                $v = $nn[$mp[1]]
+                if (-not [double]::IsNaN($v)) { $row[$mp[0]] = $v; $used[$mp[0]] = $true }
             }
             $noteText = [string]$ev[9]
             if ($mark.Length -gt 0) { if ($noteText.Length -gt 0) { $noteText = $mark + ' / ' + $noteText } else { $noteText = $mark } }
@@ -6285,8 +6432,7 @@ function Complete-GcJvm {
             if ($null -ne $row) {
                 if (($flags -band $script:GF_MARKABORT) -ne 0) { $row[44] = '並行マーキング中止'; $used[44] = $true }
             }
-            if ($null -ne $gcStats) { $gcStats::AddCause($causes, $cat, $type, $cause, [double]::NaN, $ticks) }
-            else { Add-GcCause $causes $cat $type $cause ([double]::NaN) $ticks }
+            Add-GcCause $causes $cat $type $cause ([double]::NaN) $ticks
             continue
         }
 
@@ -6402,6 +6548,7 @@ function Complete-GcJvm {
             if (-not [double]::IsNaN($ru)) { $userSum += $ru; $agg[$script:GA_USER] += $ru }
             if (-not [double]::IsNaN($rs)) { $sysSum += $rs; $agg[$script:GA_SYS] += $rs }
             $realSum += $rr; $agg[$script:GA_REAL] += $rr
+            if (-not [double]::IsNaN($nn[$script:GN_PAUSE])) { $cpuPauseMs += $nn[$script:GN_PAUSE] }
         }
         # フラグ・原因
         $flagText = $null
@@ -6438,14 +6585,8 @@ function Complete-GcJvm {
         # ヒープ値のない停止をまたぐと、前回値と経過時間の起点がずれる。
         $prevHa = $ha
         $prevPauseTicks = $ticks
-        if ($null -ne $gcStats) {
-            $gcStats::AddCause($causes, $cat, $type, $cause, $p, $ticks)
-            $gcStats::AddPause($deep, $ticks, $up, $cat, $type, $cause, $flags, $nn, [string]$ev[6], [int]$ev[7], $minute, $agg)
-        }
-        else {
-            Add-GcCause $causes $cat $type $cause $p $ticks
-            Add-GcDeepPause $deep $ticks $up $cat $type $cause $flags $nn $ev $minute $agg
-        }
+        Add-GcCause $causes $cat $type $cause $p $ticks
+        Add-GcDeepPause $deep $ticks $up $cat $type $cause $flags $nn $ev $minute $agg
 
         if ($null -ne $row) {
             if (-not [double]::IsNaN($hb) -and -not [double]::IsNaN($ha)) { $row[15] = $hb - $ha; $used[15] = $true }
@@ -6461,8 +6602,7 @@ function Complete-GcJvm {
     }
 
     # ----- 安全点の停止 -----
-    $spCnt = 0; $spSum = 0.0; $spMax = [double]::NaN; $spMaxTicks = [long]0
-    foreach ($sp in $Jvm.Safepoints) {
+    foreach ($sp in $safepoints) {
         $t = [long]$sp[0]
         if ($t -le 0) { continue }
         $tot = [double]$sp[2]
@@ -6596,7 +6736,7 @@ function Complete-GcJvm {
         YoungInterval = $(if ($youngIntCnt -gt 0) { $youngIntSum / $youngIntCnt } else { [double]::NaN })
         Evac = $evac; EvacFirst = $evacFirst; EvacOnlyFirst = $evacOnlyFirst; PromoFail = $promoFail; CmFail = $cmFail; MarkAbort = $markAbort
         HumGc = $humGc; SysGc = $sysGc; SysTimes = $sysTimes; MetaGc = $metaGc; LastDitch = $lastDitch; DiagGc = $diagGc
-        UserSum = $userSum; SysSum = $sysSum; RealSum = $realSum; HasCpu = $hasCpu; LongPauses = $deep.ParCnt; Starved = $deep.Starved; StarvedFirst = $deep.StarvedFirst
+        UserSum = $userSum; SysSum = $sysSum; RealSum = $realSum; CpuPauseMs = $cpuPauseMs; HasCpu = $hasCpu; LongPauses = $deep.ParCnt; Starved = $deep.Starved; StarvedFirst = $deep.StarvedFirst
         ConcCnt = $concCnt; ConcDurSum = $concDurSum; ConcDurMax = $concDurMax
         SpCnt = $spCnt; SpSum = $spSum; SpMax = $spMax; SpMaxTicks = $spMaxTicks
         NoTime = $noTime; Fulls = $fulls
@@ -6608,7 +6748,8 @@ function Complete-GcJvm {
     $Jvm.HasCpu = $hasCpu; $Jvm.HasSp = ($spCnt -gt 0)
     $gcTotalInWin = $cnt[$script:GcCatYoung] + $cnt[$script:GcCatMixed] + $cnt[$script:GcCatFull] + $cnt[$script:GcCatConcPause] + $cnt[$script:GcCatOther] + $concCnt
     $Jvm.HasMeasure = ($gcTotalInWin -gt 0 -or $pauses.Count -gt 0 -or $haCnt -gt 0 -or $spCnt -gt 0)
-    $Jvm.Causes = @($causes.Values | Sort-Object @{ Expression = { $_.Cat } }, @{ Expression = { $_.Num }; Descending = $true })
+    # (Windows PowerShell 5.1 の Sort-Object は同順位の並びを保たないため、回数が同じ場合の順序も決める: 停止時間の合計の長い順 → 種別・原因の名前順)
+    $Jvm.Causes = @($causes.Values | Sort-Object @{ Expression = { $_.Cat } }, @{ Expression = { $_.Num }; Descending = $true }, @{ Expression = { $_.Sum }; Descending = $true }, @{ Expression = { $_.Type } }, @{ Expression = { $_.Cause } })
     # メモリリークの判定 (GC所見・GCグラフ・GC考察・サマリーで共通に使う。判定できない場合の理由・増加の兆候も含む)
     $Jvm.Leak = Get-GcLeakAssessment $Jvm
     $Jvm.Findings = Get-GcFindings $Jvm
@@ -6819,7 +6960,7 @@ function Get-GcLeakAssessment {
             if ([Math]::Round($a.Remain, 9) -le 24) { $a.Severity = $script:SevCrit }
             if ($a.Remain -gt 0) {
                 $sit += (' このペースが続くと、約 {0} 時間後に最大ヒープの 90% ({1} MB) に達します。' -f (Format-GcNum $a.Remain 1), (Format-GcNum ($heapMax * 0.9) 0))
-                $brief += ('(継続すると約 {0} 時間後に最大ヒープの 90% に到達見込み)' -f (Format-GcNum $a.Remain 1))
+                $brief += ('このペースが続くと、約 {0} 時間後に最大ヒープの 90% に達します。' -f (Format-GcNum $a.Remain 1))
                 $ev += (' ／ 最大ヒープの 90% ({0} MB) まで約 {1} 時間' -f (Format-GcNum ($heapMax * 0.9) 0), (Format-GcNum $a.Remain 1))
             }
             else {
@@ -6892,7 +7033,7 @@ function Get-GcLeakAssessment {
         $cp = New-Object System.Collections.Generic.List[string]
         if ($a.Points -eq 0) { $cp.Add('最後の JVM の再起動以降に、GC 後のヒープ使用量を記録した GC がない') }
         else {
-            if ($a.Span -lt 2) { $cp.Add('対象期間内におけるこの JVM の GC ログ期間が短い') }
+            if ($a.Span -lt 2) { $cp.Add('対象期間内の GC ログの期間が短い') }
             if ($a.Points -lt 8 -and $a.Span -ge 2) { $cp.Add('GC の間隔が長く、GC 後のヒープ使用量を記録した区間が少ない') }
             if ($Jvm.Restarts.Count -gt 0) { $cp.Add('期間の途中で JVM が再起動した (再起動より前の記録は使わない)') }
         }
@@ -6909,6 +7050,12 @@ function Get-GcLeakAssessment {
     }
     $a.Evidence = $ev
     return $a
+}
+
+function Join-GcSentences {
+    # 条件に応じて文をつなげた文章から、文と文の間の空白を除く
+    param([string]$Text)
+    return $Text.Replace('。 ', '。')
 }
 
 function Get-GcFindings {
@@ -7270,6 +7417,7 @@ function Get-GcFindings {
                 'GC ログのデコレーター (-Xlog の time / uptime) または -XX:+PrintGCDateStamps が指定されていない可能性があります。',
                 '-Xlog:gc*:file=gc.log:time,uptimemillis (JDK 9 以降) または -XX:+PrintGCDateStamps (JDK 8) の指定を検討してください。', ''))
     }
+    foreach ($fd in $list) { for ($i = 2; $i -le 4; $i++) { $fd[$i] = Join-GcSentences $fd[$i] } }
     return , $list
 }
 
@@ -7305,16 +7453,42 @@ function Get-GcAccessMinutes {
     return $tl.Min
 }
 
+function Get-GcTopFindings {
+    # 主な所見: 重要度の高い順、同じ重要度の中では所見の登録順 (GC所見シートと同じ順) に、注意以上を最大 Max 件返す
+    # (Windows PowerShell 5.1 の Sort-Object は同順位の並びを保たないため、重要度ごとに順に取り出す)
+    param($Jvm, [int]$Max)
+    $n = 0
+    foreach ($sev in @($script:SevCrit, $script:SevWarn, $script:SevNote)) {
+        foreach ($fd in $Jvm.Findings) {
+            if ([int]$fd[0] -ne $sev) { continue }
+            if ($n -ge $Max) { return }
+            $n++
+            , $fd
+        }
+    }
+}
+
 function Get-GcSeriesRows {
     # GC時系列シート・GCグラフの元データ: JVM ごとに、集計単位の区間ごとの行を作る (JVM の SeriesFirst / SeriesCount に行の位置を設定する)
     param([int]$UnitMinutes)
     $rows = New-Object 'System.Collections.Generic.List[object[]]'
     $ut = [long]$UnitMinutes * $script:MinuteTicks
     $offset = $script:graphDayFirst % $ut
+    $fast = $null
+    if ($script:Fast) { $fast = $script:FastGcSeries.Clone(); $fast.UnitTicks = $ut; $fast.Offset = $offset }
     foreach ($j in $script:GcJvms) {
         $j.SeriesFirst = $rows.Count
         $j.SeriesCount = 0
         if ($j.First -le 0) { continue }
+        if ($null -ne $fast) {
+            # 高速化の処理 (C#): 以下と同じ処理
+            $fast.HasAlloc = $j.HasAlloc; $fast.HasPromo = $j.HasPromo; $fast.HasCpu = $j.HasCpu; $fast.HasSp = $j.HasSp
+            $pauseMin = $null; $target = [double]::NaN
+            if ($null -ne $j.Deep) { $pauseMin = $j.Deep.PauseMin; $target = $j.Deep.Target }
+            $j.SeriesCount = $fast.AddRows($rows, $j.No, $j.Container, $j.Service, $j.Task, $j.First, $j.Last, $j.Minutes, $j.Restarts, $j.Exits,
+                $pauseMin, (Get-GcAccessMinutes $j), $j.HeapMax, $target)
+            continue
+        }
         $buckets = New-Object 'System.Collections.Generic.Dictionary[long,double[]]'
         foreach ($kv in $j.Minutes.GetEnumerator()) {
             $bk = $kv.Key - (($kv.Key - $offset) % $ut)
@@ -7461,7 +7635,7 @@ function Get-GcChartSummaries {
     }
     $mkItem = {
         param([int]$Level, [string]$Reading, [string]$Evaluation)
-        return @{ Level = $Level; Badge = (Get-GcLevelText $Level); Reading = $Reading; Evaluation = $Evaluation }
+        return @{ Level = $Level; Badge = (Get-GcLevelText $Level); Reading = (Join-GcSentences $Reading); Evaluation = (Join-GcSentences $Evaluation) }
     }
 
     # GC時系列 (グラフに実際にプロットされる区間値) を 1 パスで走査する
@@ -7786,7 +7960,7 @@ function Get-GcChartSummaries {
         }
     }
     else {
-        $maxDesc = ($st.MaxPType + ' ' + $st.MaxPCause).Trim()
+        $maxDesc = Format-GcPauseName $st.MaxPType $st.MaxPCause
         $maxTail = ''
         if ($st.MaxPTicks -gt 0) { $maxTail = Format-GcTime $st.MaxPTicks }
         if ($maxDesc.Length -gt 0) { if ($maxTail.Length -gt 0) { $maxTail += ' / ' + $maxDesc } else { $maxTail = $maxDesc } }
@@ -8150,10 +8324,12 @@ function Get-GcChartSummaries {
     else {
         $rp = New-Object System.Collections.Generic.List[string]
         $rp.Add(('合計は User {0} 秒・Sys {1} 秒・Real {2} 秒' -f (Format-GcNum $st.UserSum 2), (Format-GcNum $st.SysSum 2), (Format-GcNum $st.RealSum 2)))
+        # 並列度: Real は 0.01 秒単位に丸められ、10 ms に満たない停止が続くと合計が小さくなりすぎるため、停止時間の合計のほうが長ければそちらで割る
         $parRatio = [double]::NaN
-        if ($st.RealSum -gt 0) {
-            $parRatio = ($st.UserSum + $st.SysSum) / $st.RealSum
-            $rp.Add(('並列度 (User + Sys) ÷ Real は約 {0} 倍' -f (Format-GcNum $parRatio 2)))
+        $elapsedSec = [Math]::Max($st.RealSum, $st.CpuPauseMs / 1000.0)
+        if ($elapsedSec -gt 0) {
+            $parRatio = ($st.UserSum + $st.SysSum) / $elapsedSec
+            $rp.Add(('並列度 ((User + Sys) ÷ 停止時間) は約 {0} 倍' -f (Format-GcNum $parRatio 1)))
         }
         $sysRatio = [double]::NaN
         if ($st.UserSum -gt 0) {
@@ -8186,8 +8362,8 @@ function Get-GcChartSummaries {
         else {
             $head = 'GC の CPU 時間はごくわずかで、'
             if (-not [double]::IsNaN($parRatio)) {
-                if ($parRatio -ge 1.0) { $head = ('User + Sys は Real の約 {0} 倍で、並列に処理できています。' -f (Format-GcNum $parRatio 2)) }
-                else { $head = ('User + Sys は Real の約 {0} 倍ですが、' -f (Format-GcNum $parRatio 2)) }
+                if ([Math]::Round($parRatio, 1) -gt 1.0) { $head = ('CPU 時間 (User + Sys) は停止時間の約 {0} 倍で、並列に処理できています。' -f (Format-GcNum $parRatio 1)) }
+                else { $head = ('CPU 時間 (User + Sys) は停止時間の約 {0} 倍です。' -f (Format-GcNum $parRatio 1)) }
             }
             $eText = $head + 'CPU 不足 (50 ms 以上の停止の 10% 以上かつ 3 回以上で CPU 待ちの疑い) や、カーネル時間の増えすぎ (Sys が User の 30% 以上) は見られません。'
             if ($st.Starved -gt 0) { $eText += (' ※CPU 待ちの疑いのある停止が {0:N0} 回ありますが、警告の基準を下回っています。' -f $st.Starved) }
@@ -8219,7 +8395,7 @@ function Get-GcInsights {
     $list = New-Object System.Collections.Generic.List[object]
     $add = {
         param([string]$Key, [string]$Aspect, [int]$Level, [string]$Evidence, [string]$Threshold, [string]$Discussion, [string]$Action)
-        $list.Add(@{ Key = $Key; Aspect = $Aspect; Level = $Level; Evidence = $Evidence; Threshold = $Threshold; Discussion = $Discussion; Action = $Action })
+        $list.Add(@{ Key = $Key; Aspect = $Aspect; Level = $Level; Evidence = $Evidence; Threshold = $Threshold; Discussion = (Join-GcSentences $Discussion); Action = (Join-GcSentences $Action) })
     }
     $fmt = { param([double]$v, [int]$n) Format-GcNum $v $n }
     $heapMax = $Jvm.HeapMax
@@ -8374,7 +8550,8 @@ function Get-GcInsights {
             $dis.Add('後処理・その他の割合が高く、参照の処理 (Reference Processing)・コレクションセットの解放・Humongous の回収などに時間がかかっている可能性があります。')
             $act.Add('-Xlog:gc+phases=debug,gc+ref=debug で Post Evacuate Collection Set の内訳 (Reference Processing など) を確認してください。')
         }
-        if ($lv -eq 0) { $dis.Add(('停止の大部分 ({0}%) は生存オブジェクトのコピー (退避) で、停止時間は Young 領域で生き残るデータ量に比例する通常の構成です。' -f (& $fmt $evP 1))) }
+        if ($lv -eq 0 -and $evP -ge 50) { $dis.Add(('停止の大部分 ({0}%) は生存オブジェクトのコピー (退避) で、停止時間は Young 領域で生き残るデータ量に比例する通常の構成です。' -f (& $fmt $evP 1))) }
+        elseif ($lv -eq 0) { $dis.Add(('前処理と後処理の割合は、どちらも注意の基準未満です。退避 (生存オブジェクトのコピー) は {0}% です。フェーズ別の時間は丸めて出力されるため、停止が短い場合は合計が 100% になりません。' -f (& $fmt $evP 1))) }
         else { $dis.Add(('退避 (生存オブジェクトのコピー) は {0}% です。' -f (& $fmt $evP 1))) }
         if ($act.Count -eq 0) { $act.Add('退避が長い場合は、Young 領域で生き残るデータ (短命でないオブジェクト) を減らすか、Young 領域のサイズを確認してください。') }
         & $add 'phase' 'G1 のフェーズの内訳 (Young / Mixed GC)' $lv $ev $thr ($dis -join ' ') ($act -join ' ')
@@ -8394,6 +8571,8 @@ function Get-GcInsights {
         $ev = New-Object System.Collections.Generic.List[string]
         $ev.Add(('Full GC {0:N0} 回' -f $nFull))
         $dis = New-Object System.Collections.Generic.List[string]
+        $fi = Get-GcFullGcSummary $Jvm
+        if ($fi.ExplicitOnly) { $dis.Add('Full GC は、すべて System.gc() またはヒープダンプ・jcmd などの診断操作によるもので、ヒープ不足によるものではありません。') }
         if ($d.FullPairCnt -gt 0) {
             $ev.Add(('前後のヒープを測定 {0:N0}/{1:N0} 回 ／ 正味の回収量 平均 {2} MB ／ 使用量の減少なし {3:N0} 回' -f $d.FullPairCnt, $nFull,
                 (Format-GcRate ($d.FullReclaimSum / $d.FullPairCnt) 1), $d.FullNoReductionCnt))
@@ -8408,7 +8587,8 @@ function Get-GcInsights {
                 $lpCmp = [Math]::Round($lp, 12)
                 if ($lpCmp -ge $R.FullLiveCritPct) { $lv = [Math]::Max($lv, 3); $dis.Add(('Full GC の後でもヒープの {0}% が使用中で、回収できない生存データが最大ヒープに近づいています (ヒープ不足またはメモリリーク)。' -f (& $fmt $lp 1))) }
                 elseif ($lpCmp -ge $R.FullLiveWarnPct) { $lv = [Math]::Max($lv, 2); $dis.Add(('Full GC の後でもヒープの {0}% が使用中で、生存データに対してヒープの余裕が少ない状態です。' -f (& $fmt $lp 1))) }
-                else { $dis.Add(('Full GC 後のヒープ (生存データの実測値) は最大ヒープの {0}% です。この測定値だけでは継続的なヒープ圧迫を裏付けられません。割り当ての急増や Humongous 領域、並行サイクルの状況を確認してください。' -f (& $fmt $lp 1))) }
+                elseif ($fi.ExplicitOnly) { $dis.Add(('Full GC 後のヒープ (生存データの実測値) は最大ヒープの {0}% で、ヒープには余裕があります。' -f (& $fmt $lp 1))) }
+                else { $dis.Add(('Full GC 後のヒープ (生存データの実測値) は最大ヒープの {0}% で、ヒープが常に不足しているとは言えません。割り当ての急増、Humongous 領域、並行サイクルの状況を確認してください。' -f (& $fmt $lp 1))) }
             }
             if ($d.FullLongestRise -ge 3) {
                 $lv = [Math]::Max($lv, 2)
@@ -8430,12 +8610,10 @@ function Get-GcInsights {
             $ev.Add(('並行サイクルの途中の Full GC {0} 回 (初回 {1})' -f $d.FullInCycle, (Format-GcTime $d.FullInCycleFirst)))
             $dis.Add('Full GC は並行マーキングサイクルの記録区間内に発生しています。直前のヒープ使用率と Full GC の原因を照合してください。')
         }
-        $fi = Get-GcFullGcSummary $Jvm
         $causeParts = @($fi.ByCause.Keys | ForEach-Object { '{0} {1} 回' -f $_, $fi.ByCause[$_] })
         if ($causeParts.Length -gt 0) { $ev.Add(('原因: {0}' -f ($causeParts -join '、'))) }
         if ($dis.Count -eq 0) {
-            if ($fi.ExplicitOnly) { $dis.Add('明示的または診断操作による Full GC が発生しています。実施時刻と原因を確認してください。') }
-            elseif ($Jvm.FullIsNormal) { $dis.Add(('{0} で Full GC が発生しています。停止時間・頻度および前後のヒープ使用量を GC一覧シートで確認してください。' -f $Jvm.Gc)) }
+            if ($Jvm.FullIsNormal) { $dis.Add(('{0} で Full GC が発生しています。停止時間・頻度および前後のヒープ使用量を GC一覧シートで確認してください。' -f $Jvm.Gc)) }
             else { $dis.Add('Full GC が発生しています。GC一覧・GC原因別シートで発生時刻・原因・前後のヒープ使用量を確認してください。') }
         }
         # (起動オプションは GC 方式に合わせて示す)
@@ -8443,6 +8621,7 @@ function Get-GcInsights {
         if ($isG1) { $gcTune = ' -XX:InitiatingHeapOccupancyPercent を下げる・-XX:G1ReservePercent を増やす・' }
         elseif ($Jvm.Gc.StartsWith('CMS', [System.StringComparison]::Ordinal)) { $gcTune = ' -XX:CMSInitiatingOccupancyFraction を下げる・' }
         $act = '原因・時刻は GC停止上位・GC一覧シートを参照してください。Full GC 後のヒープが高い・増加している場合はヒープダンプ (jcmd <pid> GC.heap_dump) で保持しているオブジェクトを確認し、そうでない場合は{0}ヒープを増やすことを検討してください。' -f $gcTune
+        if ($fi.ExplicitOnly) { $act = 'GC停止上位・GC一覧シートの発生時刻が、診断操作や System.gc() の実行時刻と一致するか確認してください。System.gc() が業務処理中に呼ばれている場合は、-XX:+ExplicitGCInvokesConcurrent または -XX:+DisableExplicitGC を検討してください。' }
         & $add 'full' 'Full GC と Full GC 後のヒープ' $lv ($ev -join ' ／ ') $thr ($dis -join ' ') $act
     }
 
@@ -8794,7 +8973,7 @@ function Get-GcInsights {
             if ($d.NonGcMax -ge $R.NonGcSafepointNoteMs) { $lv = [Math]::Max($lv, 1); $dis.Add(('GC 以外の安全点 ({0}) で {1} ms 停止しています。スレッドダンプ・クラスの再定義・コードの最適化の解除などによる停止です。' -f $d.NonGcMaxOp, (& $fmt $d.NonGcMax 1))) }
         }
         if ($d.Ops.Count -gt 0) {
-            $opArr = @($d.Ops.GetEnumerator() | Sort-Object { $_.Value[1] } -Descending | Select-Object -First 3 | ForEach-Object { '{0} {1:N0} 回 {2} ms' -f $_.Key, [int]$_.Value[0], (Format-GcNum $_.Value[1] 1) })
+            $opArr = @($d.Ops.GetEnumerator() | Sort-Object @{ Expression = { $_.Value[1] }; Descending = $true }, @{ Expression = { $_.Key } } | Select-Object -First 3 | ForEach-Object { '{0} {1:N0} 回 {2} ms' -f $_.Key, [int]$_.Value[0], (Format-GcNum $_.Value[1] 1) })
             $ev.Add(('停止時間の多い操作: {0}' -f ($opArr -join '、')))
         }
         if ($dis.Count -eq 0) {
@@ -8809,7 +8988,7 @@ function Get-GcInsights {
     if ($Jvm.Restarts.Count -gt 0) {
         $rt = @($Jvm.Restarts | Select-Object -First 3 | ForEach-Object { Format-GcTime $_ })
         $rMore = if ($Jvm.Restarts.Count -gt 3) { ' ほか' } else { '' }
-        & $add 'restart' 'JVM の再起動' 2 ('再起動 {0:N0} 回 ({1}{2})' -f $Jvm.Restarts.Count, ($rt -join '、'), $rMore) $thr '対象期間内に JVM が再起動しています。OutOfMemoryError やヘルスチェック失敗による ECS タスクの入れ替えが疑われます。再起動の前後で生存データ量・増加傾向は別々に扱っています。' '再起動の直前の server.log (OutOfMemoryError) と ECS タスクの停止理由を確認してください。'
+        & $add 'restart' 'JVM の再起動' 2 ('再起動 {0:N0} 回 ({1}{2})' -f $Jvm.Restarts.Count, ($rt -join '、'), $rMore) $thr '対象期間内に JVM が再起動しています。OutOfMemoryError などによる JVM の異常終了、コンテナの再起動、デプロイが考えられます。生存データ量と増加傾向は、再起動の前後で分けて判定しています。' '再起動の直前の server.log (OutOfMemoryError など) と、コンテナ・ECS タスクの停止理由を確認してください。'
     }
     elseif (-not $Jvm.HasMeasure) {
         & $add 'restart' 'JVM の再起動' -1 '対象期間内の測定記録なし' $thr '対象期間内に GC の測定記録がないため、JVM の再起動有無は評価できません。' '-'
@@ -9061,6 +9240,11 @@ function Write-XlsxRow {
     # Values: セル値 (string / DateTime / 数値 / $null / 数式 @{ F = 数式; V = 計算結果の文字列 })、Styles: セルごとのスタイル番号 (-1 はセルを出力しない)
     param($Sheet, [int]$Row, [object[]]$Values, [int[]]$Styles, [double]$Height = 0)
     if ($Row -gt $script:MaxSheetRows) { throw ('「{0}」が Excel の行数上限を超えます。解析対象を絞り込んでください。' -f $Sheet.Def.Name) }
+    if ($script:Fast) {
+        # 高速化の処理 (C#): 以下と同じ処理
+        $script:FastSheet::WriteRow($Sheet.Writer, $script:RowSb, $Row, $Values, $Styles, $Height, $script:ColNames, $script:ExcelMaxCellChars, $script:XmlSpecialChars, $script:XmlInvalidChars, $script:ReXmlInvalid, $script:TruncSuffix)
+        return
+    }
 
     $sb = $script:RowSb
     $colNames = $script:ColNames
@@ -10264,7 +10448,7 @@ function Get-TaskPeakInfo {
         if ($t.LifeFirst -lt $to -and $t.LifeLast -ge $From) {
             $act++
             if ($null -eq $maxTask -or $c -gt $maxV) { $maxV = $c; $maxTask = $t }
-            if ($null -eq $minTask -or $c -lt $minV) { $minV = $c; $minTask = $t }
+            if ($null -eq $minTask -or $c -le $minV) { $minV = $c; $minTask = $t }      # (全タスクが同数のときに、最大のタスクと同じ名前にならないよう後ろのタスクを選ぶ)
         }
     }
     $avg = [double]::NaN
@@ -10352,7 +10536,14 @@ function New-TaskGroup {
         $tf = [long]::MaxValue; $tz = [long]0; $pk = [long]0; $pv = [long]0
         $hours = New-Object 'System.Collections.Generic.Dictionary[long,long]'
         $err5 = New-Object 'System.Collections.Generic.Dictionary[long,long]'
-        foreach ($p in $t.Min.GetEnumerator()) {
+        $minutes = $t.Min
+        if ($script:Fast) {
+            # 高速化の処理 (C#): 下のループと同じ集計
+            $tt = $script:FastTaskTotals::Sum($minutes, $basis, ($src -eq 'ACCESS'), $hourT, $hours, $err5, $totalMin, $totalHour)
+            $total = $tt.Total; $c4 = $tt.C4xx; $c5 = $tt.C5xx; $ch = $tt.Health; $tf = $tt.First; $tz = $tt.Last; $pk = $tt.PeakMinute; $pv = $tt.PeakCount
+            $minutes = @{}      # (下のループで集計するものはない)
+        }
+        foreach ($p in $minutes.GetEnumerator()) {
             $mk = $p.Key
             $arr = $p.Value
             $hk = $mk - ($mk % $hourT)
@@ -10581,7 +10772,7 @@ function Set-TaskSeries {
     $tasks = $G.Tasks
     $shown = $tasks
     if ($tasks.Length -gt $max) {
-        $top = @($tasks | Sort-Object { $_.Total } -Descending | Select-Object -First ($max - 1))
+        $top = @($tasks | Sort-Object @{ Expression = { $_.Total }; Descending = $true }, @{ Expression = { $_.Key } } | Select-Object -First ($max - 1))
         $shown = @($tasks | Where-Object { $top -contains $_ })
     }
     foreach ($t in $tasks) { $t.SeriesIdx = -1; $t.Color = $script:TaskOtherColor }
@@ -10745,7 +10936,7 @@ function Resolve-TaskIpMap {
             if (-not [double]::IsNaN($v) -and $v -ge $script:TaskMatchMin) { $pairs.Add(@($v, $i, $j)) }
         }
     }
-    foreach ($p in @($pairs.ToArray() | Sort-Object { $_[0] } -Descending)) {
+    foreach ($p in @($pairs.ToArray() | Sort-Object @{ Expression = { $_[0] }; Descending = $true }, @{ Expression = { $_[1] } }, @{ Expression = { $_[2] } })) {
         $v = [double]$p[0]; $i = [int]$p[1]; $j = [int]$p[2]
         if ($usedT[$i] -or $usedA[$j]) { continue }
         # 次点 (同じ IP の他のタスクID・同じタスクID の他の IP の最大値) との差で信頼度を決める
@@ -11389,7 +11580,7 @@ function Write-TaskHourlySheet {
         $shown = $tasks
         $others = @()
         if ($tasks.Length -gt $script:TaskMaxHourlyCols) {
-            $top = @($tasks | Sort-Object { $_.Total } -Descending | Select-Object -First ($script:TaskMaxHourlyCols - 1))
+            $top = @($tasks | Sort-Object @{ Expression = { $_.Total }; Descending = $true }, @{ Expression = { $_.Key } } | Select-Object -First ($script:TaskMaxHourlyCols - 1))
             $shown = @($tasks | Where-Object { $top -contains $_ })
             $others = @($tasks | Where-Object { $top -notcontains $_ })
         }
@@ -12132,6 +12323,55 @@ function Select-MwDetailTopRows {
     return , $res
 }
 
+function Get-MwStatusStats {
+    # 区分 (0 JMeter / 1 ヘルスチェック / 2 通常リクエスト) ごとの、ステータスコード別の集計 (件数・送信元 IP ごとの件数・最初と最後の時刻)
+    param($Records)
+    if ($script:Fast) { return $script:FastMwAccess::ByStatus($Records) }
+    $byCat = @(
+        (New-Object 'System.Collections.Generic.Dictionary[string,object]' ([System.StringComparer]::Ordinal)),
+        (New-Object 'System.Collections.Generic.Dictionary[string,object]' ([System.StringComparer]::Ordinal)),
+        (New-Object 'System.Collections.Generic.Dictionary[string,object]' ([System.StringComparer]::Ordinal))
+    )
+    foreach ($rec in $Records) {
+        $dict = $byCat[$rec.Cat]
+        $entry = $null
+        if (-not $dict.TryGetValue($rec.Status, [ref]$entry)) {
+            $entry = @{ Status = $rec.Status; Count = [long]0; Ips = (New-Object 'System.Collections.Generic.Dictionary[string,long]' ([System.StringComparer]::OrdinalIgnoreCase)); First = [long]::MaxValue; Last = [long]0 }
+            $dict.Add($rec.Status, $entry)
+        }
+        $entry.Count += $rec.Count
+        $prevIp = [long]0
+        [void]$entry.Ips.TryGetValue($rec.Ip, [ref]$prevIp)
+        $entry.Ips[$rec.Ip] = $prevIp + $rec.Count
+        if ($rec.First -gt 0 -and $rec.First -lt $entry.First) { $entry.First = $rec.First }
+        if ($rec.Last -gt $entry.Last) { $entry.Last = $rec.Last }
+    }
+    return $byCat
+}
+
+function Get-MwDetailRows {
+    # MWアクセス_詳細集計シートの行。Statuses: 出力するステータスコードの一覧 (分類の表示名を先に求めておくため)
+    param([object[]]$Records, $Statuses)
+    $classes = @{}
+    foreach ($st in $Statuses) { $classes[$st] = Get-HttpStatusClass $st }
+    if ($script:Fast) { return , $script:FastMwAccess::DetailRows($Records, [string[]]$script:MwAccessCatLabels, $classes, [int[]]@($script:S_ALERT_C, $script:S_SEV_CRIT, $script:S_CENTER)) }
+    $rows = New-Object 'System.Collections.Generic.List[object[]]'
+    $noTicks = [long]::MaxValue
+    foreach ($rec in $Records) {
+        $st = $rec.Status
+        $stStyle = $script:S_CENTER
+        if ($st.Length -gt 0) { if ($st[0] -eq '5') { $stStyle = $script:S_SEV_CRIT } elseif ($st[0] -eq '4') { $stStyle = $script:S_ALERT_C } }
+        $hourDt = $null; if ($rec.Hour -gt 0 -and $rec.Hour -ne $noTicks) { $hourDt = [datetime]::new($rec.Hour) }
+        $firstDt = $null; if ($rec.First -gt 0 -and $rec.First -ne $noTicks) { $firstDt = [datetime]::new($rec.First) }
+        $lastDt = $null; if ($rec.Last -gt 0 -and $rec.Last -ne $noTicks) { $lastDt = [datetime]::new($rec.Last) }
+        $rows.Add(@(
+                $script:MwAccessCatLabels[$rec.Cat], $hourDt, $rec.Container, $rec.Service, $rec.Task,
+                $rec.Ip, $st, $classes[$st], $rec.Count, $firstDt, $lastDt, $stStyle
+            ))
+    }
+    return , $rows
+}
+
 function Write-MwAccessSheets {
     # MW アクセスログ (access_log) の 4 シートを出力する:
     #   MWアクセス集計 / MWアクセス_IP別 / MWアクセス_時間帯別 / MWアクセス_詳細集計
@@ -12231,25 +12471,7 @@ function Write-MwAccessSheets {
     }
 
     # ■ 区分別 ステータスコード集計 (JMeter / ヘルスチェック / 通常リクエスト をそれぞれ独立して出力)
-    $stByCat = @(
-        (New-Object 'System.Collections.Generic.Dictionary[string,object]' ([System.StringComparer]::Ordinal)),
-        (New-Object 'System.Collections.Generic.Dictionary[string,object]' ([System.StringComparer]::Ordinal)),
-        (New-Object 'System.Collections.Generic.Dictionary[string,object]' ([System.StringComparer]::Ordinal))
-    )
-    foreach ($rec in $allRecs) {
-        $dict = $stByCat[$rec.Cat]
-        $entry = $null
-        if (-not $dict.TryGetValue($rec.Status, [ref]$entry)) {
-            $entry = @{ Status = $rec.Status; Count = [long]0; Ips = (New-Object 'System.Collections.Generic.Dictionary[string,long]' ([System.StringComparer]::OrdinalIgnoreCase)); First = [long]::MaxValue; Last = [long]0 }
-            $dict.Add($rec.Status, $entry)
-        }
-        $entry.Count += $rec.Count
-        $prevIp = [long]0
-        [void]$entry.Ips.TryGetValue($rec.Ip, [ref]$prevIp)
-        $entry.Ips[$rec.Ip] = $prevIp + $rec.Count
-        if ($rec.First -gt 0 -and $rec.First -lt $entry.First) { $entry.First = $rec.First }
-        if ($rec.Last -gt $entry.Last) { $entry.Last = $rec.Last }
-    }
+    $stByCat = Get-MwStatusStats $allRecs
     $stCols = @(
         @{ H = 'ステータスコード'; S = $script:S_CENTER }, @{ H = 'ステータス分類'; S = $script:S_TEXT },
         @{ H = 'リクエスト数'; S = $script:S_INT }, @{ H = '区分内割合 (%)'; S = $script:S_DEC2 },
@@ -12399,26 +12621,8 @@ function Write-MwAccessSheets {
     # ===== 4. MWアクセス_詳細集計 (区分 × 時間帯 × コンテナ × サービス × タスクID × 送信元IP × ステータスコード) =====
     $detTotal = $allRecs.Length
     $sortedDet = Select-MwDetailTopRows $allRecs $script:MaxMwAccessRows
-    $detRows = New-Object 'System.Collections.Generic.List[object[]]'
     $detLimit = $sortedDet.Length
-    $clsCache = @{}
-    $noTicks = [long]::MaxValue
-    for ($di = 0; $di -lt $detLimit; $di++) {
-        $rec = $sortedDet[$di]
-        $st = $rec.Status
-        $stStyle = $script:S_CENTER
-        if ($st.StartsWith('5')) { $stStyle = $script:S_SEV_CRIT }
-        elseif ($st.StartsWith('4')) { $stStyle = $script:S_ALERT_C }
-        $cls = $clsCache[$st]
-        if ($null -eq $cls) { $cls = Get-HttpStatusClass $st; $clsCache[$st] = $cls }
-        $hourDt = $null; if ($rec.Hour -gt 0 -and $rec.Hour -ne $noTicks) { $hourDt = [datetime]::new($rec.Hour) }
-        $firstDt = $null; if ($rec.First -gt 0 -and $rec.First -ne $noTicks) { $firstDt = [datetime]::new($rec.First) }
-        $lastDt = $null; if ($rec.Last -gt 0 -and $rec.Last -ne $noTicks) { $lastDt = [datetime]::new($rec.Last) }
-        $detRows.Add(@(
-                $script:MwAccessCatLabels[$rec.Cat], $hourDt, $rec.Container, $rec.Service, $rec.Task,
-                $rec.Ip, $st, $cls, $rec.Count, $firstDt, $lastDt, $stStyle
-            ))
-    }
+    $detRows = Get-MwDetailRows $sortedDet $allBucket.Status.Keys
     $detCols = @(
         @{ H = 'No'; W = 8; S = $script:S_INT; I = -1 },
         @{ H = 'リクエスト区分'; W = 16; S = $script:S_CENTER; I = 0 },
@@ -12602,6 +12806,25 @@ namespace LogAnalysisFast
             }
             if (sb.Length > 0) { writer.Write(sb.ToString()); }
             return r;
+        }
+
+        // 1 行だけの書き出し (Write-XlsxRow と同じ)
+        public static void WriteRow(TextWriter writer, StringBuilder sb, int row, object[] values, int[] rowStyles, double height, string[] colNames,
+            int maxChars, char[] xmlSpec, char[] xmlInv, Regex reXmlInv, string truncSuffix)
+        {
+            string r = row.ToString(Inv);
+            sb.Length = 0;
+            sb.Append("<row r=\"").Append(r).Append('"');
+            if (height > 0) { sb.Append(" ht=\"").Append(height.ToString(Inv)).Append("\" customHeight=\"1\""); }
+            sb.Append('>');
+            for (int i = 0; i < values.Length; i++)
+            {
+                if (rowStyles[i] < 0) { continue; }
+                sb.Append("<c r=\"").Append(colNames[i]).Append(r).Append("\" s=\"").Append(rowStyles[i].ToString(Inv)).Append('"');
+                AppendValue(sb, Ps.Unwrap(values[i]), maxChars, xmlSpec, xmlInv, reXmlInv, truncSuffix);
+            }
+            sb.Append("</row>");
+            writer.Write(sb.ToString());
         }
 
         // 異常 XML 一覧 (Write-XmlListSheet): 一時ファイル (Spill) から時刻順に 1 行ずつ読み出してシート XML を直接書き出す
@@ -12828,6 +13051,13 @@ namespace LogAnalysisFast
         public int MaxPairs;
         public int MaxCellChars;
         public Texts T;
+        public FlagRule Rule;
+
+        // Quick の作業領域 (開いている要素ごと)
+        private const int MaxQuickDepth = 64;
+        private readonly int[] qStart = new int[MaxQuickDepth], qLen = new int[MaxQuickDepth], qKind = new int[MaxQuickDepth];
+        private readonly bool[] qChild = new bool[MaxQuickDepth];
+        private readonly string[] qText = new string[MaxQuickDepth];
 
         private readonly List<string> lvPath = new List<string>();
         private readonly List<bool> lvChild = new List<bool>();
@@ -12937,6 +13167,95 @@ namespace LogAnalysisFast
             if (occ != limit) { return null; }
             if (count == 1) { return first; }
             return sb.ToString();
+        }
+
+        private static bool IsNameStart(char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'; }
+
+        // 単純な XML (要素とテキストだけで、属性・コメント・CDATA・処理命令・実体参照などを含まないもの) を 1 回の走査で読み、フラグの値と HTTP ステータスを求める
+        // (Convert が求める値と同じ)。単純でない場合と、XML として正しくない可能性がある場合は false (Convert で読む)
+        public bool Quick(string text, bool checkStatus, string flagNeedle, out string flag, out int status)
+        {
+            flag = ""; status = 0;
+            int i = text.IndexOf('<');
+            if (i < 0) { return false; }
+            int end = text.LastIndexOf('>');
+            int level = -1, top = 0, flags = 0, http = 0;
+            while (i <= end)
+            {
+                int j;
+                if (text[i] != '<')
+                {
+                    // 要素のテキスト (空白だけの部分は値に含めない)
+                    j = text.IndexOf('<', i, end - i + 1);
+                    if (j < 0) { j = end + 1; }
+                    bool blank = true;
+                    for (int k = i; k < j; k++)
+                    {
+                        char c = text[k];
+                        if (c == ' ' || c == '\t' || c == '\n') { continue; }
+                        blank = false;
+                        if (c < ' ' || c == '&' || c >= '\uFFFE' || (c >= '\uD800' && c <= '\uDFFF')) { return false; }
+                        if (c == '>' && k > i + 1 && text[k - 1] == ']' && text[k - 2] == ']') { return false; }
+                    }
+                    if (!blank && level >= 0 && qKind[level] != 0) { qText[level] = qText[level] + text.Substring(i, j - i); }
+                    i = j;
+                    continue;
+                }
+                j = i + 1;
+                bool close = j <= end && text[j] == '/';
+                if (close) { j++; }
+                int name = j;
+                if (j > end || !IsNameStart(text[j])) { return false; }
+                while (j <= end && (IsNameStart(text[j]) || (text[j] >= '0' && text[j] <= '9') || text[j] == '-' || text[j] == '.')) { j++; }
+                int len = j - name;
+                if (close)
+                {
+                    if (j > end || text[j] != '>' || level < 0 || len != qLen[level] || string.CompareOrdinal(text, name, text, qStart[level], len) != 0) { return false; }
+                    int kind = qKind[level];
+                    if (kind != 0)
+                    {
+                        string value = qText[level].Trim();
+                        if (!qChild[level] || value.Length > 0)
+                        {
+                            if ((kind & 1) != 0) { flag = flags == 0 ? value : flag + "\n" + value; flags++; }
+                            if ((kind & 2) != 0 && http >= 0) { http = StatusOf(value, http); }
+                        }
+                    }
+                    level--;
+                }
+                else
+                {
+                    bool empty = j <= end && text[j] == '/';
+                    if (empty) { j++; }
+                    if (j > end || text[j] != '>') { return false; }
+                    if (level >= 0) { qChild[level] = true; } else { top++; }
+                    int kind = 0;
+                    if (len == flagNeedle.Length && string.Compare(text, name, flagNeedle, 0, len, StringComparison.OrdinalIgnoreCase) == 0) { kind = 1; }
+                    // HTTP ステータスとみなす位置: 最上位・その直下・最上位の直下の response の直下 ($ReAccessStatus と同じ)
+                    if (checkStatus && IsStatusName(text, name, len) &&
+                        (level < 1 || (level == 1 && qLen[1] == 8 && string.Compare(text, qStart[1], "response", 0, 8, StringComparison.OrdinalIgnoreCase) == 0)))
+                    {
+                        kind |= 2;
+                    }
+                    if (empty) { if ((kind & 2) != 0) { http = -1; } }
+                    else
+                    {
+                        if (++level >= MaxQuickDepth) { return false; }
+                        qStart[level] = name; qLen[level] = len; qKind[level] = kind; qChild[level] = false; qText[level] = "";
+                    }
+                }
+                i = j + 1;
+            }
+            if (level >= 0 || top == 0) { return false; }
+            if (top == 1 && http > 0) { status = http; }
+            return true;
+        }
+
+        private static bool IsStatusName(string s, int i, int len)
+        {
+            return (len == 6 && string.Compare(s, i, "status", 0, 6, StringComparison.OrdinalIgnoreCase) == 0)
+                || (len == 10 && (string.Compare(s, i, "statusCode", 0, 10, StringComparison.OrdinalIgnoreCase) == 0 || string.Compare(s, i, "httpStatus", 0, 10, StringComparison.OrdinalIgnoreCase) == 0))
+                || (len == 14 && string.Compare(s, i, "httpStatusCode", 0, 14, StringComparison.OrdinalIgnoreCase) == 0);
         }
 
         // XML を含まない場合は null。axIndex / axNames / axValues に項目を設定する
@@ -13288,7 +13607,7 @@ namespace LogAnalysisFast
         public bool Expand;
         public Regex FlagRegex;
         public string FlagNeedle;
-        public Regex ReXmlTagStart, ReStackFrame, ReXmlOpen, ReXmlClose, ReXmlSelfClose;
+        public Regex ReXmlTagStart, ReStackFrame;
         public int MaxChars, MaxLines;
         public Dictionary<string, int> AxIndex;
         public List<string> AxNames, AxValues;
@@ -13296,17 +13615,19 @@ namespace LogAnalysisFast
         // 結果: 記録した件数
         public int Written;
 
-        private readonly StringBuilder sb = new StringBuilder();
+        private static readonly char[] Angles = new char[] { '<', '>' };
+        private readonly StringBuilder sb = new StringBuilder();     // 2 行以上にわたる 1 件の本文 (1 行だけの場合は first をそのまま使う)
+        private string first;
         private bool active;
         private long entryTicks;
-        private int entryLineNo, lines, depth;
+        private int entryLineNo, lines, depth, chars;
         private bool seenTag;
 
         public XmlEntryReader Clone(BinaryWriter writer)
         {
             XmlEntryReader r = new XmlEntryReader();
             r.IsAccess = IsAccess; r.Conv = Conv; r.Expand = Expand; r.FlagRegex = FlagRegex; r.FlagNeedle = FlagNeedle;
-            r.ReXmlTagStart = ReXmlTagStart; r.ReStackFrame = ReStackFrame; r.ReXmlOpen = ReXmlOpen; r.ReXmlClose = ReXmlClose; r.ReXmlSelfClose = ReXmlSelfClose;
+            r.ReXmlTagStart = ReXmlTagStart; r.ReStackFrame = ReStackFrame;
             r.MaxChars = MaxChars; r.MaxLines = MaxLines; r.AxIndex = AxIndex; r.AxNames = AxNames; r.AxValues = AxValues;
             r.Writer = writer;
             return r;
@@ -13338,27 +13659,42 @@ namespace LogAnalysisFast
             {
                 active = true;
                 entryTicks = lastTicks;
-                entryLineNo = lineNo; lines = 0; depth = 0; seenTag = false;
-                sb.Length = 0;
+                entryLineNo = lineNo; lines = 0; depth = 0; chars = 0; seenTag = false;
             }
             if (!active) { return; }
-            if (lines > 0) { sb.Append('\n'); }
-            sb.Append(line);
-            lines++;
-            if (line.IndexOf('<') >= 0)
+            if (lines == 0) { first = line; chars = line.Length; }
+            else
             {
-                int xo = ReXmlOpen.Matches(line).Count;
-                int xc = ReXmlClose.Matches(line).Count;
-                if ((xo + xc) > 0 || ReXmlSelfClose.IsMatch(line))
-                {
-                    seenTag = true;
-                    depth += xo - xc;
-                }
+                if (lines == 1) { sb.Length = 0; sb.Append(first); }
+                sb.Append('\n').Append(line);
+                chars = sb.Length;
             }
-            if ((seenTag && depth <= 0) || sb.Length > MaxChars || lines >= MaxLines)
+            lines++;
+            CountTags(line);
+            if ((seenTag && depth <= 0) || chars > MaxChars || lines >= MaxLines)
             {
                 Emit();
                 active = false;
+            }
+        }
+
+        // 行の中の開始タグ・終了タグ・空要素タグを数える ($ReXmlOpen / $ReXmlClose / $ReXmlSelfClose で数えた場合と同じ)
+        private void CountTags(string line)
+        {
+            int i = line.IndexOf('<');
+            while (i >= 0)
+            {
+                int e = line.IndexOfAny(Angles, i + 1);
+                if (e < 0) { return; }
+                if (line[e] == '<') { i = e; continue; }
+                bool close = line[i + 1] == '/';
+                char c = line[close ? i + 2 : i + 1];
+                if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_')
+                {
+                    seenTag = true;
+                    if (close) { depth--; } else if (line[e - 1] != '/') { depth++; }
+                }
+                i = line.IndexOf('<', e + 1);
             }
         }
 
@@ -13370,8 +13706,23 @@ namespace LogAnalysisFast
 
         private void Emit()
         {
-            XmlRecord rec = Conv.Convert(sb.ToString(), Expand, IsAccess, FlagRegex, FlagNeedle, AxIndex, AxNames, AxValues);
-            if (rec == null) { return; }
+            string text = lines == 1 ? first : sb.ToString();
+            string flag;
+            int status;
+            XmlRecord rec = null;
+            if (Conv.Quick(text, IsAccess, FlagNeedle, out flag, out status) && !Conv.Rule.IsError(flag))
+            {
+                rec = new XmlRecord();
+                rec.Flag = flag; rec.HttpStatus = status;
+                AxNames.Clear();
+            }
+            else
+            {
+                rec = Conv.Convert(text, Expand, IsAccess, FlagRegex, FlagNeedle, AxIndex, AxNames, AxValues);
+                if (rec == null) { return; }
+                // 一覧に出力するのは異常の行だけのため、正常の行は件数の集計に使う値だけを残す
+                if (!Conv.Rule.IsError(rec.Flag)) { rec.Root = ""; rec.Note = ""; rec.Other = ""; rec.Raw = ""; AxNames.Clear(); }
+            }
             XmlConverter.Write(Writer, IsAccess ? (byte)5 : (byte)13, entryTicks, entryLineNo, rec, AxNames, AxValues, IsAccess);
             Written++;
         }
@@ -14335,21 +14686,684 @@ namespace LogAnalysisFast
         }
     }
 
+    // SQL の手がかりがある行か ($ReSqlHint.IsMatch と同じ結果)。この正規表現は 1 文字ごとに候補の語を調べるため時間がかかる
+    // (Windows PowerShell 5.1 では 1 行に 10 µs 以上)。必要な語を 1 回の走査で探し、どれもない行には正規表現を使わない
+    public static class SqlHint
+    {
+        public static Regex Re;
+
+        public static bool IsMatch(string s) { return HasWord(s) && Re.IsMatch(s); }
+
+        private static bool HasWord(string s)
+        {
+            int last = s.Length - 3;        // 最も短い語は 3 文字 (sql)
+            for (int i = 0; i <= last; i++)
+            {
+                int c = s[i];
+                if (c >= 128)
+                {
+                    // 大文字・小文字を区別しない照合で ASCII の文字と一致し得る文字 (トルコ語の I など) は、正規表現で確認する
+                    if (c == 0x130 || c == 0x131 || c == 0x17F || c == 0x212A) { return true; }
+                    continue;
+                }
+                switch (c | 32)
+                {
+                    case 's': if (At(s, i, "sql") || At(s, i, "select") || At(s, i, "statement")) { return true; } break;
+                    case 'i': if (At(s, i, "insert")) { return true; } break;
+                    case 'u': if (At(s, i, "update")) { return true; } break;
+                    case 'd': if (At(s, i, "delete")) { return true; } break;
+                    case 'm': if (At(s, i, "merge")) { return true; } break;
+                    case 'c': if (At(s, i, "call")) { return true; } break;
+                    case 'j': if (At(s, i, "jdbc.s")) { return true; } break;
+                    case 'p': if (At(s, i, "preparing:")) { return true; } break;
+                    case 'h': if (At(s, i, "hibernate")) { return true; } break;
+                    case 'q': if (At(s, i, "query")) { return true; } break;
+                }
+            }
+            return false;
+        }
+
+        // s の i 文字目からが word (小文字) か (先頭の文字は確認済み)
+        private static bool At(string s, int i, string word)
+        {
+            if (i + word.Length > s.Length) { return false; }
+            for (int k = 1; k < word.Length; k++) { if ((s[i + k] | 32) != word[k]) { return false; } }
+            return true;
+        }
+    }
+
+    // SQL 文の抽出・実値の埋め込み・整形・集約キー (Get-SqlFromText / Merge-SqlBindValue / Format-LogSql / ConvertTo-SqlNormKey と、
+    // その中で使う関数と同じ処理。SQL を出力するログでは件数に比例して時間がかかるため、C# でまとめて処理する)
+    public sealed class SqlExtractor
+    {
+        // 設定 (Initialize-FastPath で設定する)
+        public Regex ReMarker, ReStart, ReGeneric, ReSelectList, ReListOk, ReEnd, ReType, ReLex, ReNoInline, ReBindLabel, ReBindTailHead;
+        public Regex ReIncomplete, ReLeadComma, ReStructure, ReOrderGroup, ReNumContext, ReBindTyped, ReQuoted, ReInteger, ReNumber;
+        public Regex ReNormLex, ReNormNum, ReNormIn, ReWs;
+        public Hashtable NumericTypes;
+        public string TruncSuffix;
+
+        // Extract の結果
+        public string Sql;          // SQL 文 (実値を取り出せた場合は埋め込んだ後)
+        public string Template;     // 実値を埋め込む前の SQL 文 (埋め込まなかった場合は空文字)
+        public int State;           // パラメーター (?) の置換の状態 (0: ? なし / 1: 置換済 / 2: 未置換)
+
+        private const int MaxChars = 8000;
+        private static readonly char[] Brackets = new char[] { '[', ']' };
+        private static readonly char[] EndMarks = new char[] { '\n', ';', '{' };     // ReEnd が一致するために必要な文字
+        private int sqlEnd;         // Bind: SQL 文の終わり (この位置より後ろが実値)
+        private string lastLogger;  // 直前のロガー名と、実値を SQL 文のあとに続けて出力するロガーか (同じロガーの SQL が続くことが多いため)
+        private bool lastInline;
+
+        private static bool Has(string s, string word) { return s.IndexOf(word, StringComparison.OrdinalIgnoreCase) >= 0; }
+
+        // 1 エントリ分のテキストから SQL 文を抽出する。見つからない場合は false
+        public bool Extract(string text, string logger)
+        {
+            int start = -1;
+            Match m = ReMarker.Match(text);
+            while (m.Success && start < 0)
+            {
+                Match k = ReStart.Match(text, m.Index + m.Length);
+                if (k.Success) { start = k.Groups["kw"].Index; }
+                else { m = m.NextMatch(); }
+            }
+            if (start < 0)
+            {
+                Match g = ReGeneric.Match(text);
+                while (g.Success && start < 0)
+                {
+                    start = g.Index;
+                    Match lm = ReSelectList.Match(text, g.Index);
+                    if (lm.Success)
+                    {
+                        // 選択リストが「単一の項目」でも「SQL らしい記号を含む」でもなければ文章とみなす
+                        string list = lm.Groups["list"].Value.Trim();
+                        if (list.IndexOf(' ') >= 0 && !ReListOk.IsMatch(list)) { start = -1; g = g.NextMatch(); }
+                    }
+                }
+                if (start < 0) { return false; }
+            }
+            if (lastLogger == null || !string.Equals(logger, lastLogger, StringComparison.Ordinal))
+            {
+                lastLogger = logger;
+                lastInline = !ReNoInline.IsMatch(logger);
+            }
+            bool inline = lastInline;
+            if (inline && start > 0 && ReNoInline.Match(text, 0, start).Success) { inline = false; }
+
+            string sql = text.Substring(start);
+            string tail = null;
+            if (start > 0)
+            {
+                char prev = text[start - 1];
+                string cut = null;
+                if (prev == '[') { cut = BalancedCut(sql, '[', ']'); }
+                else if (prev == '(') { cut = BalancedCut(sql, '(', ')'); }
+                if (cut != null)
+                {
+                    if (cut.Length < sql.Length)
+                    {
+                        // 閉じ括弧より後ろ (同じ行のみ): "[SQL], 値, 値" の形式の実値
+                        tail = sql.Substring(cut.Length + 1);
+                        int nl = tail.IndexOf('\n');
+                        if (nl >= 0) { tail = tail.Substring(0, nl); }
+                    }
+                    sql = cut;
+                }
+            }
+            Match e = sql.IndexOfAny(EndMarks) >= 0 ? ReEnd.Match(sql) : Match.Empty;
+            if (e.Success)
+            {
+                Match token = ReLex.Match(sql);
+                while (e.Success)
+                {
+                    while (token.Success && token.Index + token.Length <= e.Index) { token = token.NextMatch(); }
+                    if (!token.Success || e.Index < token.Index) { sql = sql.Substring(0, e.Index); break; }
+                    e = ReEnd.Match(sql, token.Index + token.Length);
+                }
+            }
+
+            string template = "";
+            int state = 0;
+            if (sql.IndexOf('?') >= 0)
+            {
+                try
+                {
+                    MatchCollection lex = ReLex.Matches(sql);
+                    List<int> ph = Placeholders(sql, lex);
+                    if (ph.Count > 0)
+                    {
+                        IList<string> values = inline ? Bind(sql, tail, lex, ph) : null;
+                        if (values == null) { state = 2; }
+                        else
+                        {
+                            template = Format(sql, lex, sqlEnd, null).Trim().TrimEnd(';');
+                            sql = Format(sql, lex, sqlEnd, values);
+                            state = 1;
+                        }
+                    }
+                }
+                catch (Exception)
+                {
+                    // 想定外の形式で置き換えに失敗した場合も、ログの解析は続ける (置き換えずに出力する)
+                    template = "";
+                    state = 2;
+                }
+            }
+            if (state != 1) { sql = Format(sql, ReLex.Matches(sql), sql.Length, null); }
+            sql = sql.Trim().TrimEnd(';');
+            if (ReType.Match(sql).Length >= sql.Length) { return false; }
+            Sql = Cut(sql);
+            Template = Cut(template);
+            State = state;
+            return true;
+        }
+
+        private string Cut(string s) { return s.Length > MaxChars ? s.Substring(0, MaxChars) + TruncSuffix : s; }
+
+        // プレースホルダー (?) の位置 (昇順)
+        private static List<int> Placeholders(string text, MatchCollection lex)
+        {
+            List<int> ph = new List<int>();
+            foreach (Match x in lex) { if (x.Length == 1 && text[x.Index] == '?') { ph.Add(x.Index); } }
+            return ph;
+        }
+
+        // 開き括弧の直後から始まる文字列を、対応する閉じ括弧の手前で切り出す
+        private string BalancedCut(string text, char open, char close)
+        {
+            int depth = 1;
+            Match token = ReLex.Match(text);
+            for (int i = 0; i < text.Length; i++)
+            {
+                if (token.Success && i == token.Index) { i += token.Length - 1; token = token.NextMatch(); continue; }
+                char ch = text[i];
+                if (ch == open) { depth++; }
+                else if (ch == close && --depth == 0) { return text.Substring(0, i); }
+            }
+            return text;
+        }
+
+        // index にある [ に対応する ] の位置、または ] に対応する [ の位置 (見つからない場合は -1)
+        private static int FindBracket(string text, int index)
+        {
+            bool forward = text[index] == '[';
+            int depth = 0;
+            int i = index;
+            while (i >= 0 && i < text.Length)
+            {
+                i = forward ? text.IndexOfAny(Brackets, i) : text.LastIndexOfAny(Brackets, i);
+                if (i < 0) { return -1; }
+                if (text[i] == '[') { depth++; } else { depth--; }
+                if (depth == 0) { return i; }
+                if (forward) { i++; } else { i--; }
+            }
+            return -1;
+        }
+
+        // text の lo～hi を末尾から順にカンマで区切り、値を取り出す (最大 max 個。末尾の値から順)。
+        // seps は値の前の区切りのカンマの位置 (範囲の先頭の値は lo - 1)。単一引用符で囲まれた値の中のカンマでは区切らない
+        private static void BindTokens(string text, int lo, int hi, int max, List<int> seps, List<string> values)
+        {
+            int end = hi;
+            while (values.Count < max)
+            {
+                int e = end;
+                while (e > lo && char.IsWhiteSpace(text[e - 1])) { e--; }
+                int vs = -1;
+                int sep = lo - 1;
+                if (e > lo + 1 && text[e - 1] == '\'')
+                {
+                    // 単一引用符で囲まれた値: 対応する開きの引用符を探す ('' は引用符を重ねたもの)
+                    int q = e - 2;
+                    while (q >= lo)
+                    {
+                        q = text.LastIndexOf('\'', q, q - lo + 1);
+                        if (q < 0) { break; }
+                        if (q > lo && text[q - 1] == '\'') { q -= 2; } else { break; }
+                    }
+                    if (q >= lo)
+                    {
+                        int p = q;
+                        while (p > lo && char.IsWhiteSpace(text[p - 1])) { p--; }
+                        if (p == lo) { vs = q; }
+                        else if (text[p - 1] == ',') { vs = q; sep = p - 1; }
+                    }
+                }
+                if (vs < 0)
+                {
+                    if (end > lo) { sep = text.LastIndexOf(',', end - 1, end - lo); }
+                    if (sep < lo) { sep = lo - 1; }
+                    vs = sep + 1;
+                }
+                seps.Add(sep);
+                values.Add(text.Substring(vs, e - vs));
+                if (sep < lo) { break; }
+                end = sep;
+            }
+        }
+
+        // 実値の並び ("値, 値" または "[値, 値]") を値ごとに分割する (並びとみなせない場合は null)
+        private static List<string> SplitList(string text)
+        {
+            string t = text.Trim();
+            if (t.Length > 0 && t[0] == '[')
+            {
+                int c = FindBracket(t, 0);
+                if (c < 0) { return null; }
+                t = t.Substring(1, c - 1).Trim();
+            }
+            else if (t.IndexOf('\n') >= 0) { return null; }      // 括弧で囲まれていない並びは 1 行に限る
+            List<string> values = new List<string>();
+            if (t.Length > 0)
+            {
+                BindTokens(t, 0, t.Length, int.MaxValue, new List<int>(), values);
+                values.Reverse();
+            }
+            return values;
+        }
+
+        // text の pos より前を SQL 文、後ろを count 個の実値とみなせるか
+        private bool IsBoundary(string text, MatchCollection lex, List<int> ph, int pos, int count, bool bareComma)
+        {
+            // pos より前のプレースホルダーの個数が、実値の個数と一致する
+            int n = 0;
+            int last = -1;
+            foreach (int i in ph)
+            {
+                if (i >= pos) { break; }
+                n++;
+                last = i;
+            }
+            if (n == 0 || n != count) { return false; }
+
+            // 文字列リテラル・コメントの途中で区切っておらず、括弧の対応がとれている
+            StringBuilder sb = new StringBuilder();
+            int at = 0;
+            foreach (Match x in lex)
+            {
+                int xi = x.Index;
+                if (xi >= pos) { break; }
+                if (x.Length == 1 && text[xi] == '?') { continue; }
+                if (xi + x.Length > pos) { return false; }
+                sb.Append(text, at, xi - at);
+                at = xi + x.Length;
+            }
+            sb.Append(text, at, pos - at);
+            string plain = sb.ToString();
+            int open = 0, close = 0;
+            foreach (char c in plain)
+            {
+                if (c == '(' || c == '[' || c == '{') { open++; }
+                else if (c == ')' || c == ']' || c == '}') { close++; }
+            }
+            if (open != close) { return false; }
+            // ORDER BY a, b や GROUP BY a, b の末尾は、ラベルのない実値の並びと区別できない
+            if (bareComma && Has(plain, "by") && ReOrderGroup.IsMatch(plain)) { return false; }
+
+            // SQL 文が演算子・キーワードで終わっていない (最後の文字が ? や ) などなら、確かめるまでもない)
+            int he = pos;
+            while (he > 0 && char.IsWhiteSpace(text[he - 1])) { he--; }
+            if (he == 0) { return false; }
+            char lc = text[he - 1];
+            if (char.IsLetter(lc) || "=<>!+-,(.|*/".IndexOf(lc) >= 0)
+            {
+                int hs = Math.Max(0, he - 40);
+                if (ReIncomplete.IsMatch(text.Substring(hs, he - hs))) { return false; }
+            }
+
+            // 最後のプレースホルダーのあとが「, 値」だけになっていない (区切りのカンマを含む値で、区切り位置を誤っていない)
+            string after = text.Substring(last + 1, pos - last - 1);
+            return !ReLeadComma.IsMatch(after) || ReStructure.IsMatch(after);
+        }
+
+        // SQL 文のあとに続く実値を取り出す (取り出せない場合は null)。SQL 文の終わりを sqlEnd に設定する。
+        // 対応する形式は Merge-SqlBindValue を参照
+        private IList<string> Bind(string text, string tail, MatchCollection lex, List<int> ph)
+        {
+            sqlEnd = text.Length;
+            if (tail != null)
+            {
+                // 括弧で囲まれた SQL 文: 閉じ括弧のあとの「, 値, 値」「, params=[値, 値]」
+                Match hm = ReBindTailHead.Match(tail);
+                if (!hm.Success) { return null; }
+                List<string> tl = SplitList(tail.Substring(hm.Length));
+                return tl != null && IsBoundary(text, lex, ph, sqlEnd, tl.Count, false) ? tl : null;
+            }
+            // (1) 見出し (params= など) のあとの実値 (後ろの見出しから順に試す)
+            MatchCollection labels = HasLabelWord(text) ? ReBindLabel.Matches(text) : null;
+            for (int i = labels == null ? -1 : labels.Count - 1; i >= 0; i--)
+            {
+                Match lm = labels[i];
+                List<string> list = SplitList(text.Substring(lm.Index + lm.Length));
+                if (list == null) { continue; }
+                int p = lm.Index;
+                while (p > 0 && (char.IsWhiteSpace(text[p - 1]) || text[p - 1] == ',' || text[p - 1] == '/' || text[p - 1] == '|')) { p--; }
+                if (IsBoundary(text, lex, ph, p, list.Count, false)) { sqlEnd = p; return list; }
+            }
+            // (2) 末尾の [値, 値]
+            int e = text.Length;
+            while (e > 0 && char.IsWhiteSpace(text[e - 1])) { e--; }
+            if (e > 0 && text[e - 1] == ']')
+            {
+                int o = FindBracket(text, e - 1);
+                if (o > 0)
+                {
+                    int p = o;
+                    while (p > 0 && char.IsWhiteSpace(text[p - 1])) { p--; }
+                    bool sepOk = p < o;
+                    if (p > 0 && text[p - 1] == ',')
+                    {
+                        sepOk = true;
+                        p--;
+                        while (p > 0 && char.IsWhiteSpace(text[p - 1])) { p--; }
+                    }
+                    if (sepOk)
+                    {
+                        List<string> list = SplitList(text.Substring(o, e - o));
+                        if (list != null && IsBoundary(text, lex, ph, p, list.Count, false)) { sqlEnd = p; return list; }
+                    }
+                }
+            }
+            // (3) 末尾のカンマ区切りの実値。末尾から値を 1 つずつ増やし、区切りより前のプレースホルダーの個数と値の個数が一致する位置で区切る
+            List<int> seps = new List<int>();
+            List<string> toks = new List<string>();
+            BindTokens(text, 0, text.Length, ph.Count + 1, seps, toks);
+            int n = ph.Count;
+            for (int k = 1; k <= toks.Count; k++)
+            {
+                int sep = seps[k - 1];
+                if (sep < 0) { break; }
+                while (n > 0 && ph[n - 1] > sep) { n--; }
+                if (n < k) { break; }
+                if (n == k)
+                {
+                    // 実値は、SQL 文の最後に続けて 1 行で出力されているものに限る
+                    if (text.IndexOf('\n', sep) >= 0 || !IsBoundary(text, lex, ph, sep, k, true)) { return null; }
+                    string[] values = new string[k];
+                    for (int j = 0; j < k; j++) { values[j] = toks[k - 1 - j]; }
+                    sqlEnd = sep;
+                    return values;
+                }
+            }
+            return null;
+        }
+
+        // 見出し (ReBindLabel) に必要な語があるか
+        private static bool HasLabelWord(string s)
+        {
+            foreach (char c in s)
+            {
+                if (c == 'バ' || c == 'パ' || c == '引' || c == '値' || c == '\u0130' || c == '\u0131') { return true; }
+            }
+            return Has(s, "bind") || Has(s, "param") || Has(s, "arg") || Has(s, "value");
+        }
+
+        // 整数を数値のまま埋め込む位置か (ReNumContext と同じ。末尾の空白と開き括弧を除いた最後の文字で、一致し得る場合だけ正規表現で確認する)
+        private bool IsNumContext(string before)
+        {
+            int n = before.Length;
+            while (n > 0 && char.IsWhiteSpace(before[n - 1])) { n--; }
+            if (n > 0 && before[n - 1] == '(') { n--; while (n > 0 && char.IsWhiteSpace(before[n - 1])) { n--; } }
+            if (n == 0) { return false; }
+            char c = before[n - 1];
+            if (c == '=' || c == '<') { if (!Has(before, "rownum")) { return false; } }
+            else if (c == ',') { if (!Has(before, "limit")) { return false; } }
+            else if (!char.IsLetter(c)) { return false; }
+            return ReNumContext.IsMatch(before);
+        }
+
+        // パラメーターの実値 1 つを、SQL 文に埋め込むリテラルに変換する (ConvertTo-SqlLiteral と同じ)
+        private string Literal(string value, string before)
+        {
+            string v = value.Trim();
+            string type = "";
+            if (v.EndsWith(")", StringComparison.Ordinal))
+            {
+                Match tm = ReBindTyped.Match(v);
+                if (tm.Success) { v = tm.Groups["v"].Value; type = tm.Groups["t"].Value; }
+            }
+            if (type.Length == 0)
+            {
+                if (Ps.Ieq(v, "null")) { return "NULL"; }
+                if (v.Length > 0 && v[0] == '\'' && ReQuoted.IsMatch(v)) { return v; }
+                if (v.Length >= 2 && v[0] == '"' && v[v.Length - 1] == '"') { v = v.Substring(1, v.Length - 2); }
+                else if (ReInteger.IsMatch(v) && IsNumContext(before)) { return v; }
+            }
+            else if (NumericTypes.ContainsKey(type)) { if (ReNumber.IsMatch(v)) { return v; } }
+            else if (type == "Boolean" && (Ps.Ieq(v, "true") || Ps.Ieq(v, "false"))) { return v.ToLowerInvariant(); }
+            return "'" + v.Replace("'", "''") + "'";
+        }
+
+        // SQL 本体の空白を整え、引用符内の値と改行コメントの意味を保つ (values: ? に埋め込む実値。null の場合は ? のまま)
+        private string Format(string text, MatchCollection tokens, int end, IList<string> values)
+        {
+            StringBuilder sb = new StringBuilder(end + 16);
+            int at = 0;
+            int k = 0;
+            foreach (Match x in tokens)
+            {
+                int xi = x.Index;
+                if (xi >= end) { break; }
+                if (xi > at) { AppendCompact(sb, text.Substring(at, xi - at)); }
+                char c = text[xi];
+                if (values != null && x.Length == 1 && c == '?')
+                {
+                    int c0 = Math.Max(0, xi - 40);
+                    sb.Append(Literal(values[k], text.Substring(c0, xi - c0)));
+                    k++;
+                }
+                else if (c == '-')
+                {
+                    // 行コメントは、1 行にまとめても後ろの SQL を打ち消さないようブロックコメントにする
+                    sb.Append("/*").Append(ReWs.Replace(x.Value.Substring(2).Replace("/*", "/ *").Replace("*/", "* /"), " ")).Append(" */");
+                }
+                else if (c == '/') { sb.Append(ReWs.Replace(x.Value, " ")); }
+                else { sb.Append(x.Value); }
+                at = xi + x.Length;
+            }
+            if (at < end) { AppendCompact(sb, text.Substring(at, end - at)); }
+            return sb.ToString();
+        }
+
+        // 連続する空白を 1 つにする (1 文字の空白だけなら置き換えは不要なため、正規表現を使わない)
+        private void AppendCompact(StringBuilder sb, string s)
+        {
+            bool plain = true;
+            for (int i = 0; i < s.Length && plain; i++)
+            {
+                char c = s[i];
+                if (c == ' ') { plain = i + 1 >= s.Length || !char.IsWhiteSpace(s[i + 1]); }
+                else if (char.IsWhiteSpace(c)) { plain = false; }
+            }
+            sb.Append(plain ? s : ReWs.Replace(s, " "));
+        }
+
+        // SQL の種別 (先頭の語。大文字)
+        public string TypeOf(string sql)
+        {
+            Match m = ReType.Match(sql);
+            return m.Success ? m.Groups["t"].Value.ToUpperInvariant() : "";
+        }
+
+        // 集約キー: 文字列リテラルと、引用符・コメントの外側の数値だけを ? に置き換えて (?, ...) をたたむ (ConvertTo-SqlNormKey と同じ)
+        public string NormKey(string text)
+        {
+            if (string.IsNullOrEmpty(text)) { return ""; }
+            Match m = ReNormLex.Match(text);
+            if (!m.Success) { return ReNormIn.Replace(ReNormNum.Replace(text, "?"), "(?, ...)"); }
+            StringBuilder sb = new StringBuilder(text.Length);
+            StringBuilder plain = new StringBuilder();
+            int pos = 0;
+            for (; m.Success; m = m.NextMatch())
+            {
+                if (m.Index > pos) { plain.Append(ReNormNum.Replace(text.Substring(pos, m.Index - pos), "?")); }
+                if (text[m.Index] == '\'') { plain.Append('?'); }
+                else
+                {
+                    if (plain.Length > 0) { sb.Append(ReNormIn.Replace(plain.ToString(), "(?, ...)")); plain.Length = 0; }
+                    sb.Append(m.Value);
+                }
+                pos = m.Index + m.Length;
+            }
+            if (pos < text.Length) { plain.Append(ReNormNum.Replace(text.Substring(pos), "?")); }
+            if (plain.Length > 0) { sb.Append(ReNormIn.Replace(plain.ToString(), "(?, ...)")); }
+            return sb.ToString();
+        }
+    }
+
+    // 同じ SQL の集約グループ (Add-SqlRecord が作るものと同じ項目)
+    public sealed class SqlGroup
+    {
+        public string Type { get; set; }
+        public int Count { get; set; }
+        public DateTime First { get; set; }
+        public DateTime Last { get; set; }
+        public SortedDictionary<string, int> Scopes { get; set; }
+        public string SampleFile { get; set; }
+        public int SampleLine { get; set; }
+        public string SampleSql { get; set; }
+    }
+
+    // 再開用ファイルの SQL (タグ 2) を読み戻し、件数・一覧・集計に反映する (Read-Checkpoint のタグ 2 の処理・Add-SqlRecord と同じ)
+    public sealed class SqlReplay
+    {
+        public SqlExtractor Extractor;
+        public Dictionary<string, object> Groups;
+        public List<object[]> Rows;
+        public int MaxRows;
+        public string[] BindLabels;
+        public int[] BindCounts;
+        public bool WinOn;
+        public long WinStart, WinEnd;
+        // ファイルごとの結果
+        public int Count;
+        public long OutWin;
+
+        private const int MaxCache = 5000;
+        private string kindLabel, container, service, task, relPath, scope;
+        // 集約する前の SQL 文 → グループ (同じ SQL 文が繰り返し出力されることが多いため、集約キーの計算を省く)
+        private readonly Dictionary<string, SqlGroup> cache = new Dictionary<string, SqlGroup>(StringComparer.Ordinal);
+
+        public void BeginFile(string fileKindLabel, string fileContainer, string fileService, string fileTask, string filePath)
+        {
+            kindLabel = fileKindLabel; container = fileContainer; service = fileService; task = fileTask; relPath = filePath;
+            scope = fileContainer + "/" + fileService;
+            Count = 0; OutWin = 0;
+        }
+
+        // 続いているエラー・警告 (タグ 1) と SQL (タグ 2) の記録をすべて読み、次の記録のタグを返す (最初の記録のタグ tag は読み込み済み)
+        public int RunWith(EventReplay events, BinaryReader br, int tag)
+        {
+            while (tag == 1 || tag == 2) { tag = tag == 1 ? events.Run(br) : Run(br); }
+            return tag;
+        }
+
+        private int Run(BinaryReader br)
+        {
+            while (true)
+            {
+                long ticks = br.ReadInt64();
+                int lineNo = br.ReadInt32();
+                string sql = br.ReadString();
+                string template = br.ReadString();
+                int bind = br.ReadByte();
+                if (WinOn && ticks > 0 && (ticks < WinStart || ticks > WinEnd)) { OutWin++; }
+                else { Add(new DateTime(ticks < 0 ? -ticks : ticks), lineNo, sql, template, bind); }
+                int tag = br.ReadByte();
+                if (tag != 2) { return tag; }
+            }
+        }
+
+        private void Add(DateTime time, int lineNo, string sql, string template, int bind)
+        {
+            Count++;
+            BindCounts[bind]++;
+            string type = null;
+            if (Rows.Count < MaxRows)
+            {
+                type = Extractor.TypeOf(sql);
+                Rows.Add(new object[] { time, kindLabel, container, service, task, relPath, lineNo, type, sql, BindLabels[bind] });
+            }
+            string source = template.Length > 0 ? template : sql;
+            SqlGroup g;
+            if (!cache.TryGetValue(source, out g))
+            {
+                string key = Extractor.NormKey(source);
+                object o;
+                if (Groups.TryGetValue(key, out o)) { g = (SqlGroup)Ps.Unwrap(o); }
+                else
+                {
+                    g = new SqlGroup();
+                    g.Type = type ?? Extractor.TypeOf(sql);
+                    g.First = time; g.Last = time;
+                    g.Scopes = new SortedDictionary<string, int>();
+                    g.SampleFile = container + "/" + service + "/" + relPath; g.SampleLine = lineNo; g.SampleSql = sql;
+                    Groups.Add(key, g);
+                }
+                if (cache.Count < MaxCache) { cache.Add(source, g); }
+            }
+            g.Count++;
+            if (time < g.First) { g.First = time; }
+            if (time > g.Last) { g.Last = time; }
+            if (!g.Scopes.ContainsKey(scope)) { g.Scopes[scope] = 1; }
+        }
+    }
+
+    // JSON の文字列エスケープ (\" \\ \/ \b \f \n \r \t \uXXXX) の復元 (ConvertFrom-JsonEscaped と同じ。不正なエスケープでも例外を出さない)
+    public static class JsonText
+    {
+        public static string Unescape(string text)
+        {
+            if (string.IsNullOrEmpty(text)) { return ""; }
+            int bs = text.IndexOf('\\');
+            if (bs < 0) { return text; }
+            int len = text.Length;
+            StringBuilder sb = new StringBuilder(len);
+            int i = 0;
+            while (bs >= 0)
+            {
+                if (bs > i) { sb.Append(text, i, bs - i); }
+                if (bs + 1 >= len) { sb.Append('\\'); i = len; break; }
+                char nx = text[bs + 1];
+                int code;
+                i = bs + 2;
+                if (nx == 'n') { sb.Append('\n'); }
+                else if (nx == 'r') { sb.Append('\r'); }
+                else if (nx == 't') { sb.Append('\t'); }
+                else if (nx == '"' || nx == '\\' || nx == '/') { sb.Append(nx); }
+                else if (nx == 'b') { sb.Append('\b'); }
+                else if (nx == 'f') { sb.Append('\f'); }
+                else if (nx == 'u' && bs + 5 < len && int.TryParse(text.Substring(bs + 2, 4), NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out code))
+                {
+                    sb.Append((char)code);
+                    i = bs + 6;
+                }
+                else { sb.Append('\\'); i = bs + 1; }
+                if (i >= len) { break; }
+                bs = text.IndexOf('\\', i);
+            }
+            if (i < len) { sb.Append(text, i, len - i); }
+            return sb.ToString();
+        }
+    }
+
     // 解析対象のファイルの行の読み込み。スクリプトの行ごとのループと同じ判定で、時刻の取り出し、検索語・tracelog・XML の抽出、
-    // エラー・警告のエントリの記録までを行い、PowerShell の処理が必要なもの (SQL の取り出し、JSON 形式のエントリ、統合ログ以外の GC の行) だけを返す
+    // エラー・警告と SQL の記録までを行い、PowerShell の処理が必要なもの (統合ログ以外の GC の行と、進捗の表示) だけを返す
     public sealed class LineScanner
     {
         // Next / NextSearchOnly の戻り値
         public const int End = 0;       // ファイルの終わり、または読み込みエラー (ReadError)
-        public const int Json = 1;      // エラー・警告・SQL を含む JSON 形式の行 (Line, HasTime, TimeTicks)
         public const int Tick = 2;      // 進捗の表示 (20 万行ごと)
         public const int GcLine = 3;    // 統合ログではない GC の行 (Read-GcLine で解析し、結果を GcUnified・GcTicks に設定してから Next を呼ぶ)
-        public const int Sql = 4;       // SQL の手がかりがあるエントリ (SqlText から SQL を取り出して記録してから Next を呼ぶ)
 
         private const int TickLines = 200000;
 
         // 設定 (Initialize-FastPath で設定し、ファイルごとに Clone で引き継ぐ)
-        public Regex ReTs, ReJsonTs, ReJsonLevel, ReLevel, ReLevelLower, ReSqlHint, ReStackCont, ReGcLevelWord;
+        public Regex ReTs, ReJsonTs, ReJsonLevel, ReLevel, ReLevelLower, ReStackCont, ReGcLevelWord;
+        public Regex ReJsonMsg, ReJsonLogger, ReJsonThread, ReJsonStack;
+        public SqlExtractor SqlText;                // SQL の取り出し
         public Hashtable LevelClass;
         public string ApErrorText, TraceRequired, TruncSuffix;
         public string[] TraceKeywords;
@@ -14377,23 +15391,16 @@ namespace LogAnalysisFast
 
         // 結果
         public Exception ReadError;
-        public int LineNo, HitCount, TraceCount, Errors, Warns;
+        public int LineNo, HitCount, TraceCount, Errors, Warns, SqlCount;
         public long Chars, LastTicks, FirstTicks = long.MaxValue, MaxTicks;
         public bool HasLast;                        // 時刻を読み取れた行があるか (LastTicks が有効か)
-        public string Line;
-        public bool HasTime;
-        public long TimeTicks;
-        public string SqlText, SqlLogger;           // SQL を探す文と、そのエントリのロガー・時刻・行番号
-        public bool SqlTimeUnknown;
-        public long SqlTicks;
-        public int SqlLineNo;
+        public string Line;                         // GcLine で返した行
         public bool GcUnified;                      // GcLine で返した行の解析結果 (統合ログの行か、行の時刻)
         public long GcTicks;
 
         private readonly AccessLogScanner times = new AccessLogScanner();   // 時刻の解釈 (Get-MatchTime と同じ)
-        private int si, ticked, tsKind, stage;     // stage: 次の Next で続きから行う処理 (1 = エントリの処理 / 2 = Hibernate: の行 / 3 = GC の行)
-        private Match cur;                          // 処理中の行のヘッダー
-        private bool known, header;
+        private int si, ticked, tsKind;
+        private bool gcWait;                        // GC の行を返し、解析の結果を待っているか
         // 読み込み中のエントリ
         private bool active, entUnknown;
         private long entTicks;
@@ -14409,7 +15416,8 @@ namespace LogAnalysisFast
         {
             LineScanner s = new LineScanner();
             s.ReTs = ReTs; s.ReJsonTs = ReJsonTs; s.ReJsonLevel = ReJsonLevel; s.ReLevel = ReLevel; s.ReLevelLower = ReLevelLower;
-            s.ReSqlHint = ReSqlHint; s.ReStackCont = ReStackCont; s.ReGcLevelWord = ReGcLevelWord;
+            s.ReStackCont = ReStackCont; s.ReGcLevelWord = ReGcLevelWord;
+            s.ReJsonMsg = ReJsonMsg; s.ReJsonLogger = ReJsonLogger; s.ReJsonThread = ReJsonThread; s.ReJsonStack = ReJsonStack; s.SqlText = SqlText;
             s.LevelClass = LevelClass; s.ApErrorText = ApErrorText; s.TraceRequired = TraceRequired; s.TruncSuffix = TruncSuffix;
             s.TraceKeywords = TraceKeywords; s.TraceCmp = TraceCmp; s.MaxContEvent = MaxContEvent; s.MaxContSql = MaxContSql; s.MaxCellChars = MaxCellChars;
             s.MinuteTicks = MinuteTicks;
@@ -14419,23 +15427,16 @@ namespace LogAnalysisFast
         // 次に PowerShell の処理が必要な行まで読み進める
         public int Next()
         {
-            int r = 0;
-            if (stage == 1 || stage == 2) { r = Entry(); }
-            else if (stage == 3)
+            if (gcWait)
             {
-                stage = 0;
-                if (!GcOnly(Line, GcUnified, GcTicks)) { r = Parse(Line); }
+                gcWait = false;
+                if (!GcOnly(Line, GcUnified, GcTicks)) { Parse(Line); }
             }
-            return r != 0 ? r : Loop();
-        }
-
-        private int Loop()
-        {
             while (true)
             {
                 if (LineNo != ticked && LineNo % TickLines == 0) { ticked = LineNo; return Tick; }
                 string line = Read();
-                if (line == null) { return active && Flush(LineNo) ? Sql : End; }
+                if (line == null) { Flush(LineNo); return End; }
                 if (Access != null)
                 {
                     // access_log: 1 行を 1 リクエストとして集計する (エラー・警告・SQL の解析は行わない)
@@ -14444,15 +15445,56 @@ namespace LogAnalysisFast
                     Search(line);
                     continue;
                 }
-                int r = 0;
                 if (Gc != null)
                 {
-                    if (!Gc.ParseLine(line, LineNo)) { Line = line; stage = 3; return GcLine; }
+                    if (!Gc.ParseLine(line, LineNo)) { Line = line; gcWait = true; return GcLine; }
                     if (GcOnly(line, true, Gc.LineTicks)) { continue; }
                 }
-                r = Parse(line);
-                if (r != 0) { return r; }
+                Parse(line);
             }
+        }
+
+        // 時刻だけのログの、ファイル内で時刻が 12 時間以上戻った回数 (Get-TimeOnlyRolloverCount の access_log 以外の処理と同じ)
+        public int CountTimeOnlyRollovers(TextReader reader)
+        {
+            DateTime baseDate = new DateTime(2000, 1, 1);
+            int rolls = 0;
+            long prevTod = -1;
+            try
+            {
+                string line;
+                while ((line = reader.ReadLine()) != null)
+                {
+                    int len = line.Length;
+                    if (len < 8) { continue; }
+                    if (len >= 19 && line[4] == '-' && line[7] == '-' && Num(line, 0, 4) >= 0 && Num(line, 5, 2) >= 0)
+                    {
+                        if (prevTod < 0) { break; }     // 最初の時刻が日付付き: 時刻だけの行は解析でも継続行として扱うため数えない
+                        continue;
+                    }
+                    char ch0 = line[0];
+                    Match m = Match.Empty;
+                    if (ch0 == '{')
+                    {
+                        Match jt = ReJsonTs.Match(line);
+                        if (jt.Success) { m = ReTs.Match(jt.Groups["v"].Value); }
+                    }
+                    else if (ch0 != '<' && !(ch0 >= 'a' && ch0 <= 'z')) { m = ReTs.Match(line); }
+                    if (!m.Success) { continue; }
+                    if (m.Groups["y"].Success)
+                    {
+                        if (prevTod < 0) { break; }
+                        continue;
+                    }
+                    long t = times.MatchTicks(m, baseDate);
+                    if (t <= 0) { continue; }
+                    long tod = t % TimeSpan.TicksPerDay;
+                    if (prevTod >= 0 && prevTod - tod >= TimeSpan.TicksPerHour * 12) { rolls++; }
+                    prevTod = tod;
+                }
+            }
+            catch (Exception) { }   // 読み込みエラー: 解析ループと同じく、エラーまでに読めた行のまたぎ回数を使う
+            return rolls;
         }
 
         // 検索のみのファイル: 時刻と検索語だけを処理する
@@ -14511,11 +15553,11 @@ namespace LogAnalysisFast
             return true;
         }
 
-        private int Parse(string line)
+        private void Parse(string line)
         {
             int len = line.Length;
             Match m = (FormatRegex != null) ? FormatRegex.Match(line) : null;
-            known = m != null && m.Success;
+            bool known = m != null && m.Success;
             if (!known)
             {
                 if (len < 8) { m = Match.Empty; }
@@ -14536,7 +15578,7 @@ namespace LogAnalysisFast
                     }
                 }
             }
-            header = m.Success;
+            bool header = m.Success;
             bool hasTime = false;
             long t = 0;
             if (header)
@@ -14557,90 +15599,77 @@ namespace LogAnalysisFast
             }
             if (TraceXml != null) { TraceXml.Feed(line, header, LineNo, LastTicks); }
             if (AccessXml != null) { AccessXml.Feed(line, header, LineNo, LastTicks); }
-            if (!NeedEvents && !NeedSql) { return 0; }
+            if (!NeedEvents && !NeedSql) { return; }
             if (len < 8)
             {
                 if (active && cont.Count < contMax) { cont.Add(line); }
-                return 0;
+                return;
             }
-            Line = line; cur = m; HasTime = hasTime; TimeTicks = t;
-            return Entry();
-        }
 
-        // 行をエントリの始まり、または継続行として処理する。直前のエントリの確定で SQL の処理が必要な場合は Sql を返し、続きは次の Next で行う
-        private int Entry()
-        {
-            int from = stage;
-            stage = 0;
-            string line = Line;
-            if (from != 2)
+            // 行をエントリの始まり、または継続行として処理する
+            if (known)
             {
-                if (known)
+                Flush(LineNo - 1);
+                string lv = m.Groups["lv"].Value;
+                string cls = ClassOf(lv, line);
+                if (cls != null || (NeedSql && SqlHint.IsMatch(line)))
                 {
-                    if (active && Flush(LineNo - 1)) { stage = 1; return Sql; }
-                    string lv = cur.Groups["lv"].Value;
-                    string cls = ClassOf(lv, line);
-                    if (cls != null || (NeedSql && ReSqlHint.IsMatch(line)))
-                    {
-                        Begin(cls, lv.ToUpperInvariant(), HasTime, TimeTicks, cur.Groups["lg"].Value.Trim(), cur.Groups["th"].Value.Trim(), cur.Groups["msg"].Value);
-                    }
-                    return 0;
+                    Begin(cls, lv.ToUpperInvariant(), hasTime, t, m.Groups["lg"].Value.Trim(), m.Groups["th"].Value.Trim(), m.Groups["msg"].Value);
                 }
-                // 判定済みの形式に一致しない行も、汎用処理で解釈を試みる
-                if (line[0] == '{')
+                return;
+            }
+            // 判定済みの形式に一致しない行も、汎用処理で解釈を試みる
+            if (line[0] == '{')
+            {
+                // JSON 形式 (1 行 1 エントリ)
+                Match jm = ReJsonLevel.Match(line);
+                if (jm.Success)
                 {
-                    // JSON 形式 (1 行 1 エントリ)
-                    Match jm = ReJsonLevel.Match(line);
-                    if (jm.Success)
-                    {
-                        if (active && Flush(LineNo - 1)) { stage = 1; return Sql; }
-                        if (ClassOf(jm.Groups["lv"].Value, line) != null || (NeedSql && ReSqlHint.IsMatch(line))) { return Json; }
-                        // (日本語が \uXXXX 形式の場合の「例外が発生しました」の判定は PowerShell の処理で行う)
-                        return NeedEvents && IsAp && line.IndexOf("\\u", StringComparison.Ordinal) >= 0 ? Json : 0;
-                    }
+                    Flush(LineNo - 1);
+                    JsonEntry(line, jm.Groups["lv"].Value.ToUpperInvariant(), !hasTime, hasTime ? t : BaseDate.Ticks);
+                    return;
                 }
-                else if (header)
+            }
+            else if (header)
+            {
+                // テキスト形式のヘッダー行
+                Flush(LineNo - 1);
+                int start = m.Length;
+                string lv = null, cls = null;
+                if (NeedEvents)
                 {
-                    // テキスト形式のヘッダー行
-                    if (active && Flush(LineNo - 1)) { stage = 1; return Sql; }
-                    int start = cur.Length;
-                    string lv = null, cls = null;
-                    if (NeedEvents)
+                    Group g = m.Groups["plv"];
+                    if (g.Success) { lv = g.Value; }
+                    else
                     {
-                        Group g = cur.Groups["plv"];
-                        if (g.Success) { lv = g.Value; }
+                        Match lm = ReLevel.Match(line, start, Math.Min(line.Length - start, 120));
+                        if (lm.Success) { lv = lm.Value; start = lm.Index + lm.Length; }
                         else
                         {
-                            Match lm = ReLevel.Match(line, start, Math.Min(line.Length - start, 120));
-                            if (lm.Success) { lv = lm.Value; start = lm.Index + lm.Length; }
-                            else
-                            {
-                                lm = ReLevelLower.Match(line, start);
-                                if (lm.Success) { lv = lm.Groups["lv"].Value.ToUpperInvariant(); start = lm.Index + lm.Length; }
-                            }
+                            lm = ReLevelLower.Match(line, start);
+                            if (lm.Success) { lv = lm.Groups["lv"].Value.ToUpperInvariant(); start = lm.Index + lm.Length; }
                         }
-                        cls = ClassOf(lv, line);
                     }
-                    if (cls != null || (NeedSql && ReSqlHint.IsMatch(line))) { Begin(cls, lv, HasTime, TimeTicks, null, null, line.Substring(start)); }
-                    return 0;
+                    cls = ClassOf(lv, line);
                 }
-                // 継続行 (スタックトレース、複数行 SQL など)
-                if (NeedEvents && IsAp && !(active && entClass == "ERROR") && line.IndexOf(ApErrorText, StringComparison.Ordinal) >= 0)
-                {
-                    if (active)
-                    {
-                        // 警告 / SQL 抽出のみのエントリの継続行: そのエントリをエラーに変更する (警告の本文として上限なしに集めていた場合は、エラーの保持行数に戻す)
-                        if (contMax == int.MaxValue) { contMax = Math.Max(MaxContEvent, cont.Count + 1); }
-                        entClass = "ERROR";
-                        if (cont.Count < contMax) { cont.Add(line); }
-                    }
-                    else { Begin("ERROR", null, HasLast, LastTicks, null, null, line); }      // 集計対象外のレベルのエントリの継続行: この行を先頭とするエラーとして扱う
-                    return 0;
-                }
+                if (cls != null || (NeedSql && SqlHint.IsMatch(line))) { Begin(cls, lv, hasTime, t, null, null, line.Substring(start)); }
+                return;
             }
-            if (NeedSql && line.StartsWith("Hibernate:", StringComparison.Ordinal))
+            // 継続行 (スタックトレース、複数行 SQL など)
+            if (NeedEvents && IsAp && !(active && entClass == "ERROR") && line.IndexOf(ApErrorText, StringComparison.Ordinal) >= 0)
             {
-                if (active && Flush(LineNo - 1)) { stage = 2; return Sql; }
+                if (active)
+                {
+                    // 警告 / SQL 抽出のみのエントリの継続行: そのエントリをエラーに変更する (警告の本文として上限なしに集めていた場合は、エラーの保持行数に戻す)
+                    if (contMax == int.MaxValue) { contMax = Math.Max(MaxContEvent, cont.Count + 1); }
+                    entClass = "ERROR";
+                    if (cont.Count < contMax) { cont.Add(line); }
+                }
+                else { Begin("ERROR", null, HasLast, LastTicks, null, null, line); }      // 集計対象外のレベルのエントリの継続行: この行を先頭とするエラーとして扱う
+            }
+            else if (NeedSql && line.StartsWith("Hibernate:", StringComparison.Ordinal))
+            {
+                Flush(LineNo - 1);
                 Begin(null, null, HasLast, LastTicks, null, null, line);
             }
             else if (active)
@@ -14649,7 +15678,63 @@ namespace LogAnalysisFast
                 if (cont.Count < contMax) { cont.Add(line); }
                 else if (entClass != null && cont.Count < (long)contMax + 10 && line.StartsWith("Caused by:", StringComparison.Ordinal)) { cont.Add(line); }
             }
-            return 0;
+        }
+
+        // JSON 形式 (1 行 1 エントリ) の行のエラー・警告と SQL を記録する (Write-JsonEntry と同じ)
+        private void JsonEntry(string line, string level, bool timeUnknown, long ticks)
+        {
+            string cls = ClassOf(level, line);
+            if (NeedEvents && IsAp && cls != "ERROR" && line.IndexOf("\\u", StringComparison.Ordinal) >= 0 &&
+                JsonText.Unescape(line).IndexOf(ApErrorText, StringComparison.Ordinal) >= 0)
+            {
+                cls = "ERROR";      // 日本語が \uXXXX 形式でエスケープされている場合
+            }
+            bool sqlHint = NeedSql && SqlHint.IsMatch(line);
+            if (cls == null && !sqlHint) { return; }
+            Match x = ReJsonMsg.Match(line);
+            string msg = x.Success ? JsonText.Unescape(x.Groups["v"].Value) : "";
+            x = ReJsonLogger.Match(line);
+            string logger = x.Success ? x.Groups["v"].Value : "";
+            if (cls != null)
+            {
+                x = ReJsonThread.Match(line);
+                string thread = x.Success ? x.Groups["v"].Value : "";
+                x = ReJsonStack.Match(line);
+                string stack = x.Success ? JsonText.Unescape(x.Groups["v"].Value).Replace("\r", "") : "";
+                string head;
+                if (cls == "WARN")
+                {
+                    // 警告は message の全文 (改行を含む) を本文にする。前後の空白・空行はテキスト形式と同じく除く
+                    head = msg.Replace("\r\n", "\n").Replace("\r", "\n").Trim();
+                }
+                else
+                {
+                    string body = msg.Replace("\r", "");
+                    int nl = body.IndexOf('\n');
+                    head = (nl < 0 ? body : body.Substring(0, nl)).Trim();
+                    if (nl >= 0)
+                    {
+                        string rest = body.Substring(nl + 1);
+                        stack = stack.Length > 0 ? rest + "\n" + stack : rest;
+                    }
+                }
+                TextEntry.WriteEvent(Writer, timeUnknown, ticks, level, cls, LineNo, logger, head, stack, LineNo, thread, "");
+                if (cls == "ERROR") { Errors++; } else { Warns++; }
+            }
+            if (sqlHint) { WriteSql(msg, logger, timeUnknown, ticks, LineNo); }
+        }
+
+        // SQL を取り出して記録する (Get-SqlFromText と Write-SqlRecord と同じ)
+        private void WriteSql(string text, string logger, bool timeUnknown, long ticks, int lineNo)
+        {
+            if (!SqlText.Extract(text, logger)) { return; }
+            Writer.Write((byte)2);
+            Writer.Write(timeUnknown ? -ticks : ticks);
+            Writer.Write(lineNo);
+            Writer.Write(SqlText.Sql);
+            Writer.Write(SqlText.Template);
+            Writer.Write((byte)SqlText.State);
+            SqlCount++;
         }
 
         // エントリの読み込みを始める (logger / thread: 判定済みの形式で取り出した値。null の場合は本文から推定する)
@@ -14663,9 +15748,10 @@ namespace LogAnalysisFast
             cont.Clear();
         }
 
-        // 読み込み中のエントリを確定して記録する。SQL の取り出しが必要な場合は、その対象を設定して true を返す
-        private bool Flush(int endLine)
+        // 読み込み中のエントリがあれば、確定して記録する
+        private void Flush(int endLine)
         {
+            if (!active) { return; }
             active = false;
             string text, logger;
             if (entClass == null)
@@ -14680,9 +15766,7 @@ namespace LogAnalysisFast
                 if (entClass == "ERROR") { Errors++; } else { Warns++; }
                 logger = TextEntry.Logger;
             }
-            if (text == null) { return false; }
-            SqlText = text; SqlLogger = logger; SqlTimeUnknown = entUnknown; SqlTicks = entTicks; SqlLineNo = entLineNo;
-            return true;
+            if (text != null) { WriteSql(text, logger, entUnknown, entTicks, entLineNo); }
         }
 
         // エラー・警告として集計する行の区分 (アプリケーションログの「例外が発生しました」を含む行は、レベルにかかわらずエラー)。対象外は null
@@ -15342,7 +16426,7 @@ namespace LogAnalysisFast
             if (x.Success)
             {
                 Rec e = NewRec(ticks, up, line, id);
-                e.Cat = CatConc; e.Type = "Garbage Collection"; e.Cause = x.Groups["cause"].Value;
+                e.Cat = CatConc; e.Type = x.Groups["t"].Value; e.Cause = x.Groups["cause"].Value;
                 e.N[HB] = P(x.Groups["b"].Value);
                 e.N[HA] = P(x.Groups["a"].Value);
                 e.Raw = m;
@@ -15456,6 +16540,12 @@ namespace LogAnalysisFast
             }
             string m = line.Substring(dm.Length).Trim();
             if (m.Length == 0) return true;
+            if (m.Length > 3 && m[1] == ':' && (m[0] == 'Y' || m[0] == 'y' || m[0] == 'O') && m[2] == ' ')
+            {
+                // 世代別 ZGC (JDK 21 以降): Y: / y: = Young 世代 (Major / Minor Collection)、O: = Old 世代。停止の行だけを読む
+                m = m.Substring(3).Trim();
+                if (!m.StartsWith("Pause ", Ord)) return true;
+            }
             int id = int.Parse(gid.Value, Inv);
             char ch0 = m[0];
             Rec p;
@@ -15567,6 +16657,7 @@ namespace LogAnalysisFast
                     }
                     return true;
                 case 'M':
+                    if (m.StartsWith("Major Collection", Ord) || m.StartsWith("Minor Collection", Ord)) { ReadConcurrent(id, m, ticks, up, lineNo); return true; }
                     if (m.StartsWith("Metaspace: ", Ord))
                     {
                         x = ReMeta.Match(m);
@@ -15944,6 +17035,62 @@ namespace LogAnalysisFast
             }
         }
 
+        // 並行サイクル (Add-GcDeepConc と同じ)。ended = 記録の時刻が終了時刻 / mark・rebuild = Concurrent Mark・Rebuild Remembered Sets の時間
+        public static void AddConc(Hashtable d, long ticks, string type, bool ended, double dur, double mark, double rebuild)
+        {
+            if (!double.IsNaN(dur))
+            {
+                ((List<double>)Ps.Unwrap(d["ConcDur"])).Add(dur);
+                bool oldStyle = type == "concurrent-mark";
+                if (dur > 0 && (oldStyle || type == "Concurrent Mark Cycle" || type == "Concurrent Cycle"))
+                {
+                    long span = (long)Math.Round(dur * 10000, MidpointRounding.ToEven);
+                    bool back = ended || oldStyle;
+                    long from = back ? ticks - span : ticks, until = back ? ticks : ticks + span, stored;
+                    SortedDictionary<long, long> ends = (SortedDictionary<long, long>)Ps.Unwrap(d["MarkingEnds"]);
+                    if (!ends.TryGetValue(from, out stored) || until > stored) { ends[from] = until; }
+                }
+                double max = D(d, "ConcMax");
+                if (double.IsNaN(max) || dur > max) { d["ConcMax"] = dur; d["ConcMaxTicks"] = ticks; }
+            }
+            if (!double.IsNaN(mark)) { ((List<double>)Ps.Unwrap(d["ConcMark"])).Add(mark); }
+            if (!double.IsNaN(rebuild)) { ((List<double>)Ps.Unwrap(d["ConcRebuild"])).Add(rebuild); }
+            if (type.IndexOf("Undo", StringComparison.Ordinal) >= 0) { Inc(d, "ConcUndo"); }
+        }
+
+        // 安全点の停止 (Add-GcDeepSafepoint と同じ。1 分ごとの TTSP の最大は GcJvmScan で集計する)
+        public static void AddSafepoint(Hashtable d, long ticks, double total, double reach, string op, double noteMs, Regex gcOp)
+        {
+            if (!double.IsNaN(reach))
+            {
+                ((List<double>)Ps.Unwrap(d["Ttsp"])).Add(reach);
+                double max = D(d, "TtspMax");
+                if (double.IsNaN(max) || reach > max) { d["TtspMax"] = reach; d["TtspMaxTicks"] = ticks; d["TtspMaxOp"] = op; }
+                if (reach >= noteMs) { Inc(d, "TtspGe"); }
+            }
+            if (op.Length == 0) { return; }       // (JDK 8 の形式は安全点の操作名がない)
+            Dictionary<string, object[]> ops = (Dictionary<string, object[]>)Ps.Unwrap(d["Ops"]);
+            object[] o;
+            if (!ops.TryGetValue(op, out o)) { o = new object[] { 0, 0.0, double.NaN, 0L }; ops.Add(op, o); }
+            o[0] = (int)o[0] + 1; o[1] = (double)o[1] + total;
+            if (double.IsNaN((double)o[2]) || total > (double)o[2]) { o[2] = total; o[3] = ticks; }
+            if (!gcOp.IsMatch(op))
+            {
+                Inc(d, "NonGcCnt"); Add(d, "NonGcSum", total);
+                double max = D(d, "NonGcMax");
+                if (double.IsNaN(max) || total > max) { d["NonGcMax"] = total; d["NonGcMaxTicks"] = ticks; d["NonGcMaxOp"] = op; }
+            }
+        }
+
+        // JVM の起動・再起動: 直前の JVM の Mixed GC の連続・ヒープ容量の比較を引き継がない (Reset-GcDeepRun と同じ)
+        public static void ResetRun(Hashtable d)
+        {
+            CompleteMixedPhase(d, true);
+            d["HcPrev"] = double.NaN;
+            d["FullPrevHa"] = double.NaN;
+            d["FullRising"] = 0;
+        }
+
         private static double TopPause(List<object> top, int i) { return (double)((object[])Ps.Unwrap(top[i]))[0]; }
 
         // Mixed GC の連続が終わった時点のヒープを記録する (Complete-GcMixedPhase と同じ)
@@ -15960,10 +17107,561 @@ namespace LogAnalysisFast
         }
     }
 
+    // 1 つの JVM の GC イベントを時刻順に集計する (Complete-GcJvm の、イベントごとのループと安全点のループと同じ処理。GC の回数に比例して時間がかかり、
+    // 特に PowerShell 7 では 1 回だけ呼ばれる関数の中の長いループが最適化されないため、C# で行う)。
+    // 区分・フラグ・項目の位置のフィールドは、スクリプトの変数と同じ名前にしている (Initialize-FastPath で同じ名前の変数の値を設定する)
+    public sealed class GcJvmScan
+    {
+        public int GcCatYoung, GcCatMixed, GcCatFull, GcCatConc, GcCatStart, GcCatExit;
+        public int GF_EVACFAIL, GF_PROMOFAIL, GF_CMFAIL, GF_CONCSTART, GF_MARKABORT, GF_CONCEND;
+        public int GN_PAUSE, GN_DUR, GN_HB, GN_HA, GN_HC, GN_YB, GN_YA, GN_OB, GN_OA, GN_HUA, GN_MA, GN_MC, GN_USER, GN_SYS, GN_REAL, GN_CMARK, GN_CREBUILD;
+        public int GA_CNT, GA_YOUNG, GA_CONC, GA_PSUM, GA_PMAX, GA_HBMAX, GA_HAMIN, GA_HAMAX, GA_HASUM, GA_HACNT, GA_HCMAX, GA_HCLAST;
+        public int GA_YALAST, GA_OALAST, GA_HUMLAST, GA_METALAST, GA_METACLAST, GA_ALLOC, GA_ALLOCMS, GA_PROMO, GA_PROMOMS, GA_PROMOMEASURED;
+        public int GA_USER, GA_SYS, GA_REAL, GA_EVAC, GA_HUMGC, GA_SYSGC, GA_SPSUM, GA_SPMAX, GA_SPCNT, GA_TTSPMAX, GA_RESTART;
+        // 設定
+        public double RestartUptimeMs, TtspNoteMs;
+        public long MinuteTicks, WindowTicks;
+        public double[] Template;
+        public int[] LastFields, MapDst, MapSrc;
+        public string[] CatNames;
+        public Regex DiagCause, SafepointGcOp;
+        // GC一覧の行
+        public List<object[]> ListRows;
+        public bool[] Used;
+        public int MaxRows, ListWidth, ListTotal;
+        public long ListSeq;
+        // 集計する JVM
+        public string Container, Service, Task;
+        public double HeapMax;
+        public Hashtable Deep;                                  // 詳細分析の集計 (New-GcDeep)
+        public SortedDictionary<long, double[]> Minutes;        // 1 分ごとの集計
+        public SortedDictionary<long, double> HeapMins;
+        public Dictionary<string, object> Causes;
+        // 結果 (Complete-GcJvm の同じ名前の変数)
+        public int[] Cnt;
+        public List<double> Pauses, PausesNF;
+        public List<object> Fulls;
+        public List<long> SysTimes, Starts, Restarts, Exits;
+        public double PauseSum, HaSum, AllocSum, AllocMs, PromoSum, PromoAllocSum, PromoMs, YoungIntSum, UserSum, SysSum, RealSum, CpuPauseMs, ConcDurSum, SpSum;
+        public int PauseGe200, PauseGe500, PauseGe1000, HaCnt, AllocCnt, PromoCnt, YoungIntCnt, ConcCnt, NoTime, OldReclaim, SpCnt;
+        public int Evac, PromoFail, CmFail, MarkAbort, HumGc, SysGc, MetaGc, LastDitch, DiagGc;
+        public double MaxP = double.NaN, MaxNF = double.NaN, HaMin = double.NaN, HaMax = double.NaN, HbMax = double.NaN, HcMax = double.NaN, HumMax = double.NaN;
+        public double MetaFirst = double.NaN, MetaLast = double.NaN, MetaMax = double.NaN, MetaCMax = double.NaN, ConcDurMax = double.NaN, SpMax = double.NaN;
+        public long MaxPTicks, MaxNFTicks, EvacFirst, EvacOnlyFirst, First, Last, SpMaxTicks;
+        public string MaxPType = "", MaxPCause = "", MaxNFType = "", MaxNFCause = "";
+        public bool HasCpu, HasAlloc, HasPromo, HasMeta, HasGen, HasHum;
+
+        // 設定を引き継いだ、JVM 1 つ分の集計を作る
+        public GcJvmScan Clone()
+        {
+            GcJvmScan s = (GcJvmScan)MemberwiseClone();
+            s.Cnt = new int[8];
+            s.Pauses = new List<double>(); s.PausesNF = new List<double>(); s.Fulls = new List<object>();
+            s.SysTimes = new List<long>(); s.Starts = new List<long>(); s.Restarts = new List<long>(); s.Exits = new List<long>();
+            return s;
+        }
+
+        private static long L(object o) { return o is long ? (long)o : System.Convert.ToInt64(Ps.Unwrap(o), CultureInfo.InvariantCulture); }
+        private static int I(object o) { return o is int ? (int)o : System.Convert.ToInt32(Ps.Unwrap(o), CultureInfo.InvariantCulture); }
+        private static double D(object o) { return o is double ? (double)o : System.Convert.ToDouble(Ps.Unwrap(o), CultureInfo.InvariantCulture); }
+        private static string S(object o) { return (Ps.Unwrap(o) as string) ?? ""; }
+        private static bool NaN(double v) { return double.IsNaN(v); }
+        private static void Max(double[] a, int i, double v) { if (double.IsNaN(a[i]) || v > a[i]) { a[i] = v; } }
+
+        private double[] MinuteOf(long minute)
+        {
+            double[] agg;
+            if (!Minutes.TryGetValue(minute, out agg)) { agg = (double[])Template.Clone(); Minutes.Add(minute, agg); }
+            return agg;
+        }
+
+        // 対象期間の外の時刻のもの (GC イベント・安全点の停止。先頭の要素が時刻) を一覧から取り除いて返す。時刻が不明なものは残す
+        public List<object> TakeOutside(List<object> list, long start, long end)
+        {
+            List<object> outside = new List<object>();
+            int n = 0;
+            for (int i = 0; i < list.Count; i++)
+            {
+                object o = list[i];
+                long t = L(((object[])Ps.Unwrap(o))[0]);
+                if (t > 0 && (t < start || t > end)) { outside.Add(o); }
+                else { list[n++] = o; }
+            }
+            list.RemoveRange(n, list.Count - n);
+            return outside;
+        }
+
+        // イベントの番号を時刻順に並べる (同時刻は記録順。時刻が不明なイベントは最後)
+        private static int[] TimeOrder(List<object> events)
+        {
+            int n = events.Count;
+            long[] keys = new long[n];
+            int[] order = new int[n];
+            bool sorted = true;
+            for (int i = 0; i < n; i++)
+            {
+                long t = L(((object[])Ps.Unwrap(events[i]))[0]);
+                keys[i] = t > 0 ? t : long.MaxValue;
+                order[i] = i;
+                if (i > 0 && keys[i] < keys[i - 1]) { sorted = false; }
+            }
+            if (sorted) { return order; }
+            Array.Sort(keys, order);
+            for (int a = 0, b; a < n; a = b)
+            {
+                for (b = a + 1; b < n && keys[b] == keys[a]; b++) { }
+                if (b - a > 1) { Array.Sort(order, a, b - a); }
+            }
+            return order;
+        }
+
+        // GC イベント (GC・並行サイクル・JVM の起動と停止)
+        public void Run(List<object> events)
+        {
+            double prevHa = double.NaN, prevUp = -1;
+            long prevPauseTicks = 0, prevTicks = 0, lastYoungTicks = 0;
+            foreach (int idx in TimeOrder(events))
+            {
+                object[] ev = (object[])Ps.Unwrap(events[idx]);
+                long ticks = L(ev[0]);
+                if (ticks <= 0) { NoTime++; continue; }
+                double up = D(ev[1]);
+                int cat = I(ev[2]), flags = I(ev[8]);
+                double[] nn = (double[])Ps.Unwrap(ev[11]);
+                if (First == 0) { First = ticks; }
+                Last = ticks;
+
+                // JVM の起動・再起動 (Using … の行 / 稼働時間の巻き戻り) と停止
+                string mark = "";
+                bool isStart = cat == GcCatStart;
+                bool rewound = up >= 0 && prevUp >= 0 && up <= prevUp - RestartUptimeMs;
+                bool restarted = prevTicks > 0 && (isStart || rewound);
+                if (isStart || rewound)
+                {
+                    mark = "JVM 起動";
+                    if (restarted)
+                    {
+                        Restarts.Add(ticks);
+                        mark = isStart ? "JVM 再起動" : "JVM 再起動 (稼働時間の巻き戻り)";
+                    }
+                    Starts.Add(ticks);
+                    prevUp = -1;
+                    prevHa = double.NaN; prevPauseTicks = 0; lastYoungTicks = 0;
+                    HeapMins.Clear(); OldReclaim = 0;
+                    GcStats.ResetRun(Deep);
+                }
+                else if (prevTicks == 0 && up >= 0 && up < 120000)
+                {
+                    Starts.Add(ticks - (long)Math.Round(up * 10000, MidpointRounding.ToEven));      // ログの期間内に起動した JVM (起動時刻は稼働時間から推定)
+                }
+                if (up >= 0) { prevUp = up; }
+                prevTicks = ticks;
+                if (cat == GcCatExit) { Exits.Add(ticks); mark = "JVM 停止"; }
+
+                string type = S(ev[3]), cause = S(ev[4]);
+                object[] row = null;
+                ListTotal++;
+                if (ListRows.Count < MaxRows)
+                {
+                    row = new object[ListWidth];
+                    row[0] = new DateTime(ticks);
+                    if (up >= 0) { row[1] = up / 1000; Used[1] = true; }
+                    row[2] = Container; row[3] = Service; row[4] = Task; row[5] = S(ev[6]); row[6] = I(ev[7]);
+                    int id = I(ev[5]);
+                    if (id >= 0) { row[7] = id; Used[7] = true; }
+                    row[8] = CatNames[cat]; row[9] = type;
+                    if (cause.Length > 0) { row[10] = cause; Used[10] = true; }
+                    Rows.CopyGcNums(row, Used, nn, MapDst, MapSrc);
+                    string note = S(ev[9]);
+                    if (mark.Length > 0) { note = note.Length > 0 ? mark + " / " + note : mark; }
+                    if (note.Length > 0) { row[45] = note; Used[45] = true; }
+                    row[46] = S(ev[10]);
+                    row[47] = ++ListSeq;
+                    ListRows.Add(row);
+                }
+                if (cat >= GcCatStart && !restarted) { continue; }
+
+                long minute = ticks - ticks % MinuteTicks;
+                double[] agg = MinuteOf(minute);
+                if (restarted)
+                {
+                    // 同じ分に再起動前の GC があれば、回数・合計を残し、状態の引き継ぎだけを切る
+                    agg[GA_RESTART] = 1;
+                    foreach (int i in LastFields) { agg[i] = double.NaN; }
+                    if (cat >= GcCatStart) { continue; }
+                }
+
+                if (cat == GcCatConc)
+                {
+                    // 並行サイクル (停止しない)
+                    ConcCnt++;
+                    agg[GA_CONC]++;
+                    double d = nn[GN_DUR];
+                    if (!NaN(d))
+                    {
+                        ConcDurSum += d;
+                        if (NaN(ConcDurMax) || d > ConcDurMax) { ConcDurMax = d; }
+                    }
+                    bool abort = (flags & GF_MARKABORT) != 0;
+                    if (abort)
+                    {
+                        MarkAbort++;
+                        if (EvacFirst == 0) { EvacFirst = ticks; }
+                        if (row != null) { row[44] = "並行マーキング中止"; Used[44] = true; }
+                    }
+                    else if (HeapMins.Count > 0 && type.IndexOf("Undo", StringComparison.Ordinal) < 0) { OldReclaim++; }
+                    GcStats.AddConc(Deep, ticks, type, (flags & GF_CONCEND) != 0, d, nn[GN_CMARK], nn[GN_CREBUILD]);
+                    GcStats.AddCause(Causes, cat, type, cause, double.NaN, ticks);
+                    continue;
+                }
+
+                // ----- 停止 (Young / Mixed / Full / 並行サイクルの停止 / その他) -----
+                Cnt[cat]++;
+                if ((cat == GcCatFull || cat == GcCatMixed) && HeapMins.Count > 0) { OldReclaim++; }
+                agg[GA_CNT]++;
+                agg[GA_YOUNG + cat]++;
+                double p = nn[GN_PAUSE];
+                if (!NaN(p))
+                {
+                    Pauses.Add(p);
+                    PauseSum += p;
+                    if (p >= 200.0) { PauseGe200++; }
+                    if (p >= 500.0) { PauseGe500++; }
+                    if (p >= 1000.0) { PauseGe1000++; }
+                    agg[GA_PSUM] += p;
+                    Max(agg, GA_PMAX, p);
+                    if (NaN(MaxP) || p > MaxP) { MaxP = p; MaxPTicks = ticks; MaxPType = type; MaxPCause = cause; }
+                    if (cat != GcCatFull)
+                    {
+                        PausesNF.Add(p);
+                        if (NaN(MaxNF) || p > MaxNF) { MaxNF = p; MaxNFTicks = ticks; MaxNFType = type; MaxNFCause = cause; }
+                    }
+                }
+                // ヒープ全体
+                double hb = nn[GN_HB], ha = nn[GN_HA], hc = nn[GN_HC];
+                if (!NaN(hb))
+                {
+                    if (NaN(HbMax) || hb > HbMax) { HbMax = hb; }
+                    Max(agg, GA_HBMAX, hb);
+                }
+                if (!NaN(ha))
+                {
+                    if (NaN(HaMin) || ha < HaMin) { HaMin = ha; }
+                    if (NaN(HaMax) || ha > HaMax) { HaMax = ha; }
+                    HaSum += ha; HaCnt++;
+                    if (NaN(agg[GA_HAMIN]) || ha < agg[GA_HAMIN]) { agg[GA_HAMIN] = ha; }
+                    Max(agg, GA_HAMAX, ha);
+                    agg[GA_HASUM] += ha; agg[GA_HACNT]++;
+                    // 同じ 10 分区間内で再起動しても、直前の JVM のヒープを混ぜない
+                    long window = ticks - ticks % WindowTicks;
+                    double min;
+                    if (!HeapMins.TryGetValue(window, out min) || ha < min) { HeapMins[window] = ha; }
+                }
+                if (!NaN(hc))
+                {
+                    if (NaN(HcMax) || hc > HcMax) { HcMax = hc; }
+                    Max(agg, GA_HCMAX, hc);
+                    agg[GA_HCLAST] = hc;
+                }
+                // 世代・領域 (GC 後)
+                double v = nn[GN_YA];
+                if (!NaN(v)) { agg[GA_YALAST] = v; HasGen = true; }
+                v = nn[GN_OA];
+                if (!NaN(v)) { agg[GA_OALAST] = v; HasGen = true; }
+                v = nn[GN_HUA];
+                if (!NaN(v))
+                {
+                    agg[GA_HUMLAST] = v; HasHum = true;
+                    if (NaN(HumMax) || v > HumMax) { HumMax = v; }
+                }
+                // メタスペース
+                v = nn[GN_MA];
+                if (!NaN(v))
+                {
+                    if (NaN(MetaFirst)) { MetaFirst = v; }
+                    MetaLast = v;
+                    if (NaN(MetaMax) || v > MetaMax) { MetaMax = v; }
+                    agg[GA_METALAST] = v; HasMeta = true;
+                }
+                v = nn[GN_MC];
+                if (!NaN(v))
+                {
+                    if (NaN(MetaCMax) || v > MetaCMax) { MetaCMax = v; }
+                    agg[GA_METACLAST] = v;
+                }
+                // 割り当て量: 前回の GC 後のヒープ → 今回の GC 前のヒープ の増加分
+                double alloc = double.NaN, interval = double.NaN, deltaMs = 0.0;
+                if (prevPauseTicks > 0) { interval = (ticks - prevPauseTicks) / 10000000.0; }
+                if (!NaN(hb) && !NaN(prevHa) && interval > 0)
+                {
+                    alloc = hb - prevHa;
+                    if (alloc < 0) { alloc = 0; }
+                    AllocSum += alloc;
+                    deltaMs = (ticks - prevPauseTicks) / 10000.0;
+                    AllocMs += deltaMs;
+                    AllocCnt++;
+                    // 測定した間隔を、その間隔が終わった分に載せる。速度は後で間隔の実長で割る
+                    agg[GA_ALLOC] += alloc;
+                    agg[GA_ALLOCMS] += deltaMs;
+                    HasAlloc = true;
+                }
+                // 昇格量: Young GC で Old 世代へ移動した量 (Old 世代の増加分。Old の値がない場合は Young の減少分 - ヒープ全体の減少分)
+                double promo = double.NaN;
+                if (cat == GcCatYoung)
+                {
+                    double ob = nn[GN_OB], oa = nn[GN_OA], yb = nn[GN_YB], ya = nn[GN_YA];
+                    if (!NaN(ob) && !NaN(oa)) { promo = Math.Max(0.0, oa - ob); }
+                    else if (!NaN(yb) && !NaN(ya) && !NaN(hb) && !NaN(ha)) { promo = Math.Max(0.0, (yb - ya) - (hb - ha)); }
+                    if (!NaN(promo))
+                    {
+                        agg[GA_PROMO] += promo;
+                        HasPromo = true;
+                        if (!NaN(alloc))
+                        {
+                            PromoSum += promo; PromoAllocSum += alloc; PromoMs += deltaMs; PromoCnt++;
+                            agg[GA_PROMOMS] += deltaMs;
+                            agg[GA_PROMOMEASURED] += promo;
+                        }
+                    }
+                }
+                if (cat == GcCatYoung || cat == GcCatMixed)
+                {
+                    if (lastYoungTicks > 0) { YoungIntSum += (ticks - lastYoungTicks) / 10000000.0; YoungIntCnt++; }
+                    lastYoungTicks = ticks;
+                }
+                // CPU 時間
+                double ru = nn[GN_USER], rs = nn[GN_SYS], rr = nn[GN_REAL];
+                if (!NaN(rr))
+                {
+                    HasCpu = true;
+                    if (!NaN(ru)) { UserSum += ru; agg[GA_USER] += ru; }
+                    if (!NaN(rs)) { SysSum += rs; agg[GA_SYS] += rs; }
+                    RealSum += rr; agg[GA_REAL] += rr;
+                    if (!NaN(p)) { CpuPauseMs += p; }
+                }
+                // フラグ・原因
+                string flagText = "";
+                if (flags != 0)
+                {
+                    bool evacFail = (flags & GF_EVACFAIL) != 0, promoFail = (flags & GF_PROMOFAIL) != 0, cmFail = (flags & GF_CMFAIL) != 0;
+                    if (evacFail) { Evac++; agg[GA_EVAC]++; flagText = "退避失敗"; }
+                    if (promoFail) { PromoFail++; flagText = Join(flagText, "昇格失敗"); }
+                    if (cmFail) { CmFail++; flagText = Join(flagText, "concurrent mode failure"); }
+                    if (evacFail || promoFail || cmFail)
+                    {
+                        if (EvacFirst == 0) { EvacFirst = ticks; }
+                        if (EvacOnlyFirst == 0) { EvacOnlyFirst = ticks; }
+                    }
+                    if ((flags & GF_CONCSTART) != 0) { flagText = Join(flagText, "並行マーキング開始"); }
+                }
+                if (cause.Length > 0)
+                {
+                    if (cause.IndexOf("Humongous", StringComparison.Ordinal) >= 0) { HumGc++; agg[GA_HUMGC]++; }
+                    if (cause.IndexOf("System.gc()", StringComparison.Ordinal) >= 0) { SysGc++; agg[GA_SYSGC]++; SysTimes.Add(ticks); }
+                    if (cause.IndexOf("Metadata GC Threshold", StringComparison.Ordinal) >= 0) { MetaGc++; }
+                    if (cause.IndexOf("Last ditch", StringComparison.OrdinalIgnoreCase) >= 0) { LastDitch++; }
+                    if (DiagCause.IsMatch(cause)) { DiagGc++; }
+                }
+                if (cat == GcCatFull) { Fulls.Add(new object[] { ticks, p, cause, type, ha }); }
+                // ヒープ値のない停止をまたぐと、前回値と経過時間の起点がずれる
+                prevHa = ha;
+                prevPauseTicks = ticks;
+                GcStats.AddCause(Causes, cat, type, cause, p, ticks);
+                GcStats.AddPause(Deep, ticks, up, cat, type, cause, flags, nn, S(ev[6]), I(ev[7]), minute, agg);
+
+                if (row != null)
+                {
+                    if (!NaN(hb) && !NaN(ha)) { row[15] = hb - ha; Used[15] = true; }
+                    if (!NaN(hb) && !NaN(HeapMax) && HeapMax > 0) { row[17] = hb / HeapMax * 100; Used[17] = true; }
+                    if (!NaN(interval)) { row[40] = interval; Used[40] = true; }
+                    if (!NaN(alloc))
+                    {
+                        row[41] = alloc; Used[41] = true;
+                        if (interval > 0) { row[42] = alloc / interval; Used[42] = true; }
+                    }
+                    if (!NaN(promo)) { row[43] = promo; Used[43] = true; }
+                    if (flagText.Length > 0) { row[44] = flagText; Used[44] = true; }
+                }
+            }
+        }
+
+        private static string Join(string a, string b) { return a.Length > 0 ? a + " / " + b : b; }
+
+        // 安全点の停止 (GC 以外を含む JVM の停止)
+        public void RunSafepoints(List<object> safepoints)
+        {
+            foreach (object o in safepoints)
+            {
+                object[] sp = (object[])Ps.Unwrap(o);
+                long t = L(sp[0]);
+                if (t <= 0) { continue; }
+                double total = D(sp[2]);
+                SpCnt++; SpSum += total;
+                if (NaN(SpMax) || total > SpMax) { SpMax = total; SpMaxTicks = t; }
+                if (First == 0 || t < First) { First = t; }
+                if (t > Last) { Last = t; }
+                double[] agg = MinuteOf(t - t % MinuteTicks);
+                agg[GA_SPSUM] += total; agg[GA_SPCNT]++;
+                Max(agg, GA_SPMAX, total);
+                double reach = D(sp[3]);
+                if (!NaN(reach)) { Max(agg, GA_TTSPMAX, reach); }
+                GcStats.AddSafepoint(Deep, t, total, reach, S(sp[4]), TtspNoteMs, SafepointGcOp);
+            }
+        }
+    }
+
+    // GC時系列シート・GCグラフの元データの行を作る (Get-GcSeriesRows の JVM ごとの処理・Merge-GcAgg と同じ)。
+    // 集計項目の位置のフィールドは、スクリプトの変数と同じ名前にしている (Initialize-FastPath で設定する)
+    public sealed class GcSeries
+    {
+        public int GA_CNT, GA_YOUNG, GA_MIXED, GA_FULL, GA_CONCP, GA_OTHER, GA_CONC, GA_PSUM, GA_HAMIN, GA_HASUM, GA_HACNT, GA_HCLAST, GA_ALLOC, GA_ALLOCMS;
+        public int GA_PROMO, GA_PROMOMS, GA_PROMOMEASURED, GA_USER, GA_SYS, GA_REAL, GA_EVAC, GA_HUMGC, GA_SYSGC, GA_SPSUM, GA_SPMAX, GA_TGTX, GA_TTSPMAX, GA_RESTART;
+        public int GcSeriesWidth;
+        public int[] SumFields, MaxFields, LastFields, MapCol, MapField;
+        public double[] Template;
+        public long UnitTicks, Offset;
+        // JVM ごとの設定
+        public bool HasAlloc, HasPromo, HasCpu, HasSp;
+
+        public GcSeries Clone() { return (GcSeries)MemberwiseClone(); }
+
+        private static object Cell(double v) { return double.IsNaN(v) ? null : (object)v; }
+        private long Bucket(long t) { return t - (t - Offset) % UnitTicks; }
+
+        private void Merge(double[] dst, double[] src)
+        {
+            foreach (int i in SumFields) { dst[i] += src[i]; }
+            foreach (int i in MaxFields) { if (!double.IsNaN(src[i]) && (double.IsNaN(dst[i]) || src[i] > dst[i])) { dst[i] = src[i]; } }
+            double min = src[GA_HAMIN];
+            if (!double.IsNaN(min) && (double.IsNaN(dst[GA_HAMIN]) || min < dst[GA_HAMIN])) { dst[GA_HAMIN] = min; }
+            foreach (int i in LastFields) { if (src[GA_RESTART] > 0 || !double.IsNaN(src[i])) { dst[i] = src[i]; } }    // 時刻順に加えるため、後の値で上書きする
+        }
+
+        private static void Mark(Dictionary<long, string> marks, long bucket, string text)
+        {
+            string s;
+            marks[bucket] = marks.TryGetValue(bucket, out s) ? s + " / " + text : text;
+        }
+
+        // 戻り値: 追加した行数。pauses = 1 分ごとの停止時間の一覧 / access = 同じ ECS タスクの access_log の 1 分ごとの件数 (ない場合は null)
+        public int AddRows(List<object[]> rows, int no, string container, string service, string task, long first, long last, SortedDictionary<long, double[]> minutes,
+            List<long> restarts, List<long> exits, Dictionary<long, List<double>> pauses, Dictionary<long, int[]> access, double heapMax, double target)
+        {
+            Dictionary<long, double[]> buckets = new Dictionary<long, double[]>();
+            foreach (KeyValuePair<long, double[]> kv in minutes)
+            {
+                long bk = Bucket(kv.Key);
+                double[] acc;
+                if (!buckets.TryGetValue(bk, out acc)) { acc = (double[])Template.Clone(); buckets.Add(bk, acc); }
+                Merge(acc, kv.Value);
+            }
+            // 区間ごとの備考 (JVM の再起動・停止)・停止時間の一覧 (P50 / P90 / P99 用)・リクエスト数と 5xx
+            Dictionary<long, string> marks = new Dictionary<long, string>();
+            foreach (long t in restarts) { Mark(marks, Bucket(t), "JVM 再起動"); }
+            foreach (long t in exits) { Mark(marks, Bucket(t), "JVM 停止"); }
+            Dictionary<long, List<double>> bPauses = new Dictionary<long, List<double>>();
+            if (pauses != null)
+            {
+                foreach (KeyValuePair<long, List<double>> kv in pauses)
+                {
+                    long bk = Bucket(kv.Key);
+                    List<double> l;
+                    if (!bPauses.TryGetValue(bk, out l)) { l = new List<double>(); bPauses.Add(bk, l); }
+                    l.AddRange(kv.Value);
+                }
+            }
+            Dictionary<long, long[]> bAccess = null;
+            if (access != null)
+            {
+                bAccess = new Dictionary<long, long[]>();
+                foreach (KeyValuePair<long, int[]> kv in access)
+                {
+                    long bk = Bucket(kv.Key);
+                    long[] a;
+                    if (!bAccess.TryGetValue(bk, out a)) { a = new long[2]; bAccess.Add(bk, a); }
+                    a[0] += kv.Value[0]; a[1] += kv.Value[2];
+                }
+            }
+            object heapMaxCell = Cell(heapMax);
+            // 区間の GC スループットを求める最小の稼働時間 (理由は Get-GcSeriesRows を参照)
+            double minAliveMs = Math.Min(UnitTicks / 20000.0, 300000.0);
+            // GC 後の状態は、区間内に GC がない場合は直前の GC の値を引き継ぐ (JVM の再起動で引き継ぎをやめる)
+            double[] carry = (double[])Template.Clone();
+            long b1 = Bucket(last);
+            int n = 0;
+            for (long bs = Bucket(first); bs <= b1; bs += UnitTicks)
+            {
+                double[] acc;
+                if (!buckets.TryGetValue(bs, out acc)) { acc = (double[])Template.Clone(); }
+                if (acc[GA_RESTART] > 0) { carry = (double[])Template.Clone(); }
+                foreach (int i in LastFields) { if (double.IsNaN(acc[i])) { acc[i] = carry[i]; } else { carry[i] = acc[i]; } }
+                double aliveMs = (Math.Min(bs + UnitTicks, last) - Math.Max(bs, first)) / 10000.0;
+                object[] r = new object[GcSeriesWidth];
+                r[0] = no; r[1] = container; r[2] = service; r[3] = task; r[4] = new DateTime(bs);
+                r[5] = (int)acc[GA_CNT]; r[6] = (int)acc[GA_YOUNG]; r[7] = (int)acc[GA_MIXED]; r[8] = (int)acc[GA_FULL];
+                r[9] = (int)acc[GA_CONCP]; r[10] = (int)acc[GA_OTHER]; r[11] = (int)acc[GA_CONC];
+                double pSum = acc[GA_PSUM];
+                r[12] = pSum;
+                for (int i = 0; i < MapCol.Length; i++) { r[MapCol[i]] = Cell(acc[MapField[i]]); }
+                List<double> list;
+                bPauses.TryGetValue(bs, out list);
+                if (list != null && list.Count > 0) { r[14] = pSum / list.Count; }
+                if (aliveMs > 0 && aliveMs >= minAliveMs) { r[15] = Math.Max(0.0, 100 * (1 - pSum / Math.Max(aliveMs, pSum))); }
+                if (acc[GA_HACNT] > 0) { r[18] = acc[GA_HASUM] / acc[GA_HACNT]; }
+                if (r[20] == null) { r[20] = Cell(acc[GA_HCLAST]); }        // 観測区間には区間内の最大容量、未観測区間には直前の実測値
+                r[21] = heapMaxCell;
+                if (HasAlloc)
+                {
+                    r[27] = acc[GA_ALLOC];
+                    if (acc[GA_ALLOCMS] > 0) { r[28] = acc[GA_ALLOC] / (acc[GA_ALLOCMS] / 1000); }
+                }
+                if (HasPromo)
+                {
+                    r[29] = acc[GA_PROMO];
+                    if (acc[GA_PROMOMS] > 0) { r[30] = acc[GA_PROMOMEASURED] / (acc[GA_PROMOMS] / 1000); }
+                }
+                if (HasCpu) { r[31] = acc[GA_USER]; r[32] = acc[GA_SYS]; r[33] = acc[GA_REAL]; }
+                r[34] = (int)acc[GA_EVAC]; r[35] = (int)acc[GA_HUMGC]; r[36] = (int)acc[GA_SYSGC];
+                if (HasSp) { r[37] = acc[GA_SPSUM]; r[38] = Cell(acc[GA_SPMAX]); }
+                string note;
+                if (!marks.TryGetValue(bs, out note)) { note = null; }
+                if (acc[GA_FULL] > 0) { note = Join(note, "Full GC " + ((int)acc[GA_FULL]).ToString(CultureInfo.InvariantCulture) + " 回"); }
+                if (acc[GA_EVAC] > 0) { note = Join(note, "退避失敗 " + ((int)acc[GA_EVAC]).ToString(CultureInfo.InvariantCulture) + " 回"); }
+                r[39] = note;
+                if (list != null && list.Count > 0)
+                {
+                    double[] sorted = list.ToArray();
+                    Array.Sort(sorted);
+                    r[40] = Percentile(sorted, 50); r[41] = Percentile(sorted, 90); r[42] = Percentile(sorted, 99);
+                }
+                r[43] = (int)acc[GA_TGTX];
+                if (HasSp) { r[44] = Cell(acc[GA_TTSPMAX]); }
+                if (bAccess != null)
+                {
+                    long[] a;
+                    if (bAccess.TryGetValue(bs, out a)) { r[45] = a[0]; r[46] = a[1]; }
+                }
+                r[47] = Cell(target);
+                rows.Add(r);
+                n++;
+            }
+            return n;
+        }
+
+        private static string Join(string a, string b) { return a == null ? b : a + " / " + b; }
+
+        // 並べ替え済みの配列のパーセンタイル (nearest-rank。Get-GcPercentile と同じ)
+        private static double Percentile(double[] sorted, double p)
+        {
+            int k = (int)Math.Ceiling(p * sorted.Length / 100) - 1;
+            return sorted[k < 0 ? 0 : (k >= sorted.Length ? sorted.Length - 1 : k)];
+        }
+    }
+
     // エラー・警告の 1 エントリを再開用ファイルに記録する (Complete-TextEntry の、クラスが ERROR / WARN のエントリの処理と Write-EventRecord と同じ処理)
     public static class TextEntry
     {
-        public static Regex ReHdrJboss, ReHdrSpring, ReHdrLogback, ReHdrBracket, ReStackCont, ReSqlHint;
+        public static Regex ReHdrJboss, ReHdrSpring, ReHdrLogback, ReHdrBracket, ReStackCont;
         public static string Logger = "";         // 直前に記録したエントリのロガー名 (本文から推定した場合を含む)
         private const string Omit = " …(省略)";
 
@@ -16023,7 +17721,16 @@ namespace LogAnalysisFast
                     if (t.Length > 0) { evMsg = t; break; }
                 }
             }
-            if (isError && evMsg.Length > 8000) { evMsg = evMsg.Substring(0, 8000) + Omit; }
+            WriteEvent(w, timeUnknown, ticks, level, cls, lineNo, logger, evMsg, detail, endLine, thread, indent);
+            if (!findSql) { return null; }
+            string full = contText.Length > 0 ? msg + "\n" + contText : msg;
+            return SqlHint.IsMatch(full) ? full : null;
+        }
+
+        // エラー・警告 1 件を記録する (Write-EventRecord と同じ)
+        public static void WriteEvent(BinaryWriter w, bool timeUnknown, long ticks, string level, string cls, int lineNo, string logger, string msg, string detail, int endLine, string thread, string indent)
+        {
+            if (cls == "ERROR" && msg.Length > 8000) { msg = msg.Substring(0, 8000) + Omit; }
             if (detail.Length > 16000) { detail = detail.Substring(0, 16000) + "\n…(省略)"; }
             if (thread.Length > 200) { thread = thread.Substring(0, 200); }
             w.Write((byte)1);
@@ -16032,14 +17739,11 @@ namespace LogAnalysisFast
             w.Write(cls);
             w.Write(lineNo);
             w.Write(logger);
-            w.Write(evMsg);
+            w.Write(msg);
             w.Write(detail);
             w.Write(endLine);
             w.Write(thread);
             w.Write(indent);
-            if (!findSql) { return null; }
-            string full = contText.Length > 0 ? msg + "\n" + contText : msg;
-            return ReSqlHint.IsMatch(full) ? full : null;
         }
     }
 
@@ -16067,12 +17771,156 @@ namespace LogAnalysisFast
         public string CauseText { get; set; }     // 原因の推定に使う文 (推定が済んだら空にする)
     }
 
+    // 正規表現の一覧との照合 (1 本ずつ PowerShell から呼び出すと、特に PowerShell 7 では呼び出しだけで時間がかかるため)
+    public static class RegexList
+    {
+        // 最初に一致する正規表現の番号 (なければ -1)
+        public static int First(Regex[] list, string text)
+        {
+            for (int i = 0; i < list.Length; i++) { if (list[i].IsMatch(text)) { return i; } }
+            return -1;
+        }
+
+        // ログ形式の判定 (Get-LogFormat と同じ)。戻り値: 形式の番号 / -1 = 汎用 / -2 = JSON / -3 = ログとして認識できる行がない
+        public static int DetectFormat(List<string> sample, Regex[] formats, Regex reTs, Regex reJsonLevel)
+        {
+            int[] scores = new int[formats.Length];
+            int tsLines = 0, jsonLines = 0, best = 0;
+            foreach (string line in sample)
+            {
+                if (line.Length < 8) { continue; }
+                if (line[0] == '{') { if (reJsonLevel.IsMatch(line)) { jsonLines++; } continue; }
+                if (!reTs.IsMatch(line)) { continue; }
+                tsLines++;
+                int f = First(formats, line);
+                if (f >= 0) { scores[f]++; }
+            }
+            if (tsLines + jsonLines == 0) { return -3; }
+            if (jsonLines > tsLines) { return -2; }
+            for (int i = 1; i < scores.Length; i++) { if (scores[i] > scores[best]) { best = i; } }
+            return scores[best] > 0 && scores[best] * 10 >= tsLines * 8 ? best : -1;
+        }
+    }
+
+    // エラー・警告の集約に使う値 (例外クラス名、最後の Caused by、可変値を置き換えた本文) の取り出し。結果は Get-EventGroup の正規表現と同じ。
+    // Windows PowerShell 5.1 の正規表現は遅いため、必要な語を先に探し、正規表現で照合する範囲をその周りだけにする
+    public static class EventText
+    {
+        public static Regex ReException, ReCausedBy, ReNormUuid;
+        private static readonly Regex ReWordEdge = new Regex(@"^!\b");
+        private static readonly byte[] WordChars = new byte[65536];     // 0 = 未調査 / 1 = 単語の文字 (\b の判定) / 2 = それ以外
+
+        private static bool At(string s, int i, string word) { return string.CompareOrdinal(s, i, word, 0, word.Length) == 0; }
+
+        private static bool IsWord(char c)
+        {
+            byte b = WordChars[c];
+            if (b == 0) { b = (byte)(ReWordEdge.IsMatch("!" + c) ? 1 : 2); WordChars[c] = b; }
+            return b == 1;
+        }
+
+        // 例外クラス名を構成する文字か。ASCII 以外は、正規表現での照合に任せるため、すべて true とする
+        private static bool IsNameChar(char c)
+        {
+            return c > 127 || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '$';
+        }
+
+        // 最初の例外クラス名 (ない場合は空文字)。例外クラス名に必要な語 (Exception など) を含む、名前の文字が続く範囲だけを照合する
+        public static string ExceptionName(string s)
+        {
+            int n = s.Length;
+            for (int i = 0; i < n; i++)
+            {
+                char c = s[i];
+                if (c != 'E' && c != 'T' && c != 'F') { continue; }
+                if (!(c == 'E' ? At(s, i, "Exception") || At(s, i, "Error") : c == 'T' ? At(s, i, "Throwable") : At(s, i, "Failure") || At(s, i, "Fault"))) { continue; }
+                int from = i, to = i;
+                while (from > 0 && IsNameChar(s[from - 1])) { from--; }
+                while (to < n && IsNameChar(s[to])) { to++; }
+                Match m = ReException.Match(s, from, to - from);
+                if (m.Success) { return m.Value; }
+                i = to;
+            }
+            return "";
+        }
+
+        // 最後の Caused by: (ない場合は null)。後ろから順に、行の先頭 (空白を除く) にある Caused by: だけを照合する
+        public static Match LastCause(string cont)
+        {
+            int p = cont.Length;
+            while (p > 0)
+            {
+                p = cont.LastIndexOf("Caused by:", p - 1, StringComparison.Ordinal);
+                if (p < 0) { break; }
+                int from = p;
+                while (from > 0 && cont[from - 1] != '\n' && char.IsWhiteSpace(cont[from - 1])) { from--; }
+                if (from > 0 && cont[from - 1] != '\n') { continue; }
+                Match m = ReCausedBy.Match(cont, from);
+                if (m.Success) { return m; }
+            }
+            return null;
+        }
+
+        private static bool HasUuid(string s)
+        {
+            for (int p = s.Length < 36 ? -1 : s.IndexOf('-', 8); p >= 0 && p + 28 <= s.Length; p = s.IndexOf('-', p + 1))
+            {
+                if (s[p + 5] == '-' && s[p + 10] == '-' && s[p + 15] == '-') { return true; }
+            }
+            return false;
+        }
+
+        private static bool IsHex(char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'); }
+
+        // 単語 s[from..to) が 16 進数の値か: 0x で始まるもの、12 桁以上、または英字と数字を両方含む 4 桁以上
+        private static bool IsHexWord(string s, int from, int to)
+        {
+            int i = from, digits = 0;
+            bool prefix = to - from > 2 && s[from] == '0' && s[from + 1] == 'x';
+            if (prefix) { i += 2; }
+            for (; i < to; i++)
+            {
+                if (!IsHex(s[i])) { return false; }
+                if (s[i] <= '9') { digits++; }
+            }
+            int len = to - from;
+            return prefix || len >= 12 || (len >= 4 && digits > 0 && digits < len);
+        }
+
+        // 可変値 (UUID・16 進数の値・数字) を <ID>・<HEX>・<N> に置き換える
+        public static string Normalize(string s)
+        {
+            if (HasUuid(s)) { s = ReNormUuid.Replace(s, "<ID>"); }
+            StringBuilder sb = null;
+            int done = 0, n = s.Length;
+            for (int i = 0; i < n; )
+            {
+                if (!IsWord(s[i])) { i++; continue; }
+                int from = i;
+                bool digit = false;
+                for (; i < n && IsWord(s[i]); i++) { if (char.IsDigit(s[i])) { digit = true; } }
+                bool hex = IsHexWord(s, from, i);
+                if (!digit && !hex) { continue; }
+                if (sb == null) { sb = new StringBuilder(n + 16); }
+                if (hex) { sb.Append(s, done, from - done).Append("<HEX>"); done = i; continue; }
+                for (int k = from; k < i; )
+                {
+                    if (!char.IsDigit(s[k])) { k++; continue; }
+                    sb.Append(s, done, k - done).Append("<N>");
+                    while (k < i && char.IsDigit(s[k])) { k++; }
+                    done = k;
+                }
+            }
+            return sb == null ? s : sb.Append(s, done, n - done).ToString();
+        }
+    }
+
     // 再開用ファイルのエラー・警告 (タグ 1) を読み戻し、MW エラーの 1 行マージ・集約・件数・一覧に反映する
     // (Add-MergeEvent / Add-MergeRow / Add-MergeDetail / Complete-MergeGroup / Add-RawEvent / Add-LogEvent / Get-EventGroup と同じ処理)。
     // 新しい集約グループの原因は PowerShell のルール表で推定するため、ファイルの終わりにまとめて推定し、ApplyCauses で件数と一覧に反映する
     public sealed class EventReplay
     {
-        public Regex ReException, ReCausedBy, ReNormUuid, ReNormHex, ReNormNum, ReStackLine, ReStackCont, ReStackFrame, ReExHeader;
+        public Regex ReStackLine, ReStackCont, ReStackFrame, ReExHeader;
         public int MaxDetailRows, MaxContLines, MaxMergeExtraLines, MaxMergeDetailChars;
         public long MinuteTicks, MergeGapTicks, MergeMessageTicks;
         public Dictionary<string, object> Groups, RawGroups, SeriesMap;
@@ -16181,15 +18029,13 @@ namespace LogAnalysisFast
 
         private EventGroup FindGroup(Dictionary<string, object> dict, DateTime time, string level, string cls, int lineNo, string logger, string msg, string cont)
         {
-            string all = cont.Length > 0 ? msg + "\n" + cont : msg;
-            Match em = ReException.Match(all);
-            exClass = em.Success ? em.Value : "";
+            exClass = EventText.ExceptionName(msg);
+            if (exClass.Length == 0 && cont.Length > 0) { exClass = EventText.ExceptionName(cont); }
             root = "";
             string rootClass = "";
             if (cont.Length > 0)
             {
-                Match last = null;
-                for (Match m = ReCausedBy.Match(cont); m.Success; m = m.NextMatch()) { last = m; }
+                Match last = EventText.LastCause(cont);
                 if (last != null)
                 {
                     rootClass = last.Groups["ex"].Value;
@@ -16202,9 +18048,7 @@ namespace LogAnalysisFast
             int nl = norm.IndexOf('\n');
             if (nl >= 0) { norm = norm.Substring(0, nl); }
             if (norm.Length > 300) { norm = norm.Substring(0, 300); }
-            norm = ReNormUuid.Replace(norm, "<ID>");
-            norm = ReNormHex.Replace(norm, "<HEX>");
-            norm = ReNormNum.Replace(norm, "<N>");
+            norm = EventText.Normalize(norm);
             if (norm.Length > 160) { norm = norm.Substring(0, 160); }
             string key = kind + "|" + cls + "|" + container + "|" + service + "|" + logger + "|" + norm + "|" + exClass + "|" + rootClass;
             object o;
@@ -16422,8 +18266,61 @@ namespace LogAnalysisFast
         public MwStat Stat { get; set; }
     }
 
+    // 区分ごとの、ステータスコード 1 種類の集計 (Write-MwAccessSheets が作るものと同じ項目)
+    public sealed class MwStatusStat
+    {
+        public string Status { get; set; }
+        public long Count { get; set; }
+        public Dictionary<string, long> Ips { get; set; }
+        public long First { get; set; }
+        public long Last { get; set; }
+    }
+
     public static class MwAccess
     {
+        // 区分 (0 JMeter / 1 ヘルスチェック / 2 通常リクエスト) ごとの、ステータスコード別の集計 (Get-MwStatusStats と同じ処理)
+        public static Dictionary<string, object>[] ByStatus(IEnumerable records)
+        {
+            Dictionary<string, object>[] byCat = new Dictionary<string, object>[3];
+            for (int i = 0; i < 3; i++) { byCat[i] = new Dictionary<string, object>(StringComparer.Ordinal); }
+            foreach (object o in records)
+            {
+                MwAccessRec r = (MwAccessRec)Ps.Unwrap(o);
+                object so;
+                MwStatusStat s;
+                if (byCat[r.Cat].TryGetValue(r.Status, out so)) { s = (MwStatusStat)so; }
+                else
+                {
+                    s = new MwStatusStat();
+                    s.Status = r.Status; s.Ips = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase); s.First = long.MaxValue;
+                    byCat[r.Cat].Add(r.Status, s);
+                }
+                s.Count += r.Count;
+                long prev;
+                s.Ips.TryGetValue(r.Ip, out prev);
+                s.Ips[r.Ip] = prev + r.Count;
+                if (r.First > 0 && r.First < s.First) { s.First = r.First; }
+                if (r.Last > s.Last) { s.Last = r.Last; }
+            }
+            return byCat;
+        }
+
+        private static object Date(long ticks) { return ticks > 0 && ticks != long.MaxValue ? (object)new DateTime(ticks) : null; }
+
+        // MWアクセス_詳細集計シートの行 (Get-MwDetailRows と同じ処理)。styles: ステータスコードのセルのスタイル (4xx / 5xx / それ以外)
+        public static List<object[]> DetailRows(IEnumerable records, string[] catLabels, Hashtable classes, int[] styles)
+        {
+            List<object[]> rows = new List<object[]>();
+            foreach (object o in records)
+            {
+                MwAccessRec r = (MwAccessRec)Ps.Unwrap(o);
+                char c = r.Status.Length > 0 ? r.Status[0] : ' ';
+                rows.Add(new object[] { catLabels[r.Cat], Date(r.Hour), r.Container, r.Service, r.Task, r.Ip, r.Status, Ps.Unwrap(classes[r.Status]), r.Count,
+                    Date(r.First), Date(r.Last), styles[c == '4' ? 0 : (c == '5' ? 1 : 2)] });
+            }
+            return rows;
+        }
+
         // 再開用ファイルのタグ 14 (区分 × 時間帯 × 送信元IP × ステータス) を読み戻し、対象期間内の件数を集計に登録する (Add-MwAccessAgg と同じ処理)。
         // 戻り値: { 対象期間外の件数, 登録した件数 }
         public static long[] Replay(BinaryReader br, Dictionary<string, object> agg, string container, string service, string task, long[] fileCounts, long[] catTotals, bool winOn, long winStart, long winEnd, long minuteTicks)
@@ -16536,6 +18433,46 @@ namespace LogAnalysisFast
         }
     }
 
+    // 1 つのタスクの分ごとの件数の合計・ピーク (New-TaskGroup の分ごとのループと同じ処理)
+    public sealed class TaskTotals
+    {
+        public long Total, C4xx, C5xx, Health, First = long.MaxValue, Last, PeakMinute, PeakCount;
+
+        private static void Add(Dictionary<long, long> d, long key, long n)
+        {
+            long cur;
+            d.TryGetValue(key, out cur);
+            d[key] = cur + n;
+        }
+
+        // basis: リクエスト数とする列。hours・errHours はこのタスクの 1 時間ごとの件数と 5xx、totalMin・totalHour は全タスクの合計 (加算する)
+        public static TaskTotals Sum(Dictionary<long, int[]> minutes, int basis, bool isAccess, long hourTicks,
+            Dictionary<long, long> hours, Dictionary<long, long> errHours, Dictionary<long, long> totalMin, Dictionary<long, long> totalHour)
+        {
+            TaskTotals t = new TaskTotals();
+            foreach (KeyValuePair<long, int[]> p in minutes)
+            {
+                long minute = p.Key, hour = minute - minute % hourTicks;
+                int[] a = p.Value;
+                if (isAccess)
+                {
+                    t.C4xx += a[1]; t.C5xx += a[2]; t.Health += a[3];
+                    if (a[2] > 0) { Add(errHours, hour, a[2]); }
+                }
+                long n = a[basis];
+                if (n <= 0) { continue; }
+                t.Total += n;
+                if (minute < t.First) { t.First = minute; }
+                if (minute > t.Last) { t.Last = minute; }
+                if (n > t.PeakCount || (n == t.PeakCount && minute < t.PeakMinute)) { t.PeakMinute = minute; t.PeakCount = n; }
+                Add(totalMin, minute, n);
+                Add(hours, hour, n);
+                Add(totalHour, hour, n);
+            }
+            return t;
+        }
+    }
+
     // 再開用ファイルのタグ 12 の、access_log の分ごとの件数 (対象期間内の分だけを読み込んで合計する)
     public sealed class TaskMinutes
     {
@@ -16611,7 +18548,13 @@ function Initialize-FastPath {
             $src = $script:FastSource.Replace('namespace LogAnalysisFast', ('namespace ' + $ns))
             # (コンパイラーの警告はエラーとして扱わない。Windows PowerShell 5.1 は System.Xml の参照を明示する (PowerShell 7 は既定で参照済み))
             if ($PSVersionTable.PSVersion.Major -lt 6) { Add-Type -TypeDefinition $src -Language CSharp -ReferencedAssemblies 'System.Xml' -IgnoreWarnings -ErrorAction Stop }
-            else { Add-Type -TypeDefinition $src -Language CSharp -IgnoreWarnings -ErrorAction Stop }
+            else {
+                # PowerShell 7 の Add-Type は既定では最適化せずにコンパイルするため、/optimize+ を指定する。
+                # また、.NET は各メソッドを最適化なしで実行し始め、何度も呼び出されてから最適化し直す。短時間で終わる解析ではその間の遅さが目立つため、
+                # すべてのメソッドに、最初から最適化する属性を付ける (Windows PowerShell 5.1 の .NET Framework にはこの属性がなく、最初から最適化される)
+                $src = [regex]::Replace($src, '(?m)^( +)((?:public|private|internal) [^=;{}()\r\n]*\()', '$1[System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)] $2')
+                Add-Type -TypeDefinition $src -Language CSharp -CompilerOptions '/optimize+' -IgnoreWarnings -ErrorAction Stop
+            }
         }
         $script:FastSheet = [type]($ns + '.Sheet')
         $script:FastXml = [type]($ns + '.XmlConverter')
@@ -16628,11 +18571,41 @@ function Initialize-FastPath {
         $gs::CatConc = $script:GcCatConc; $gs::CatYoung = $script:GcCatYoung; $gs::CatMixed = $script:GcCatMixed; $gs::CatFull = $script:GcCatFull
         $gs::AggOverTarget = $script:GA_TGTX
         $script:FastGcStats = $gs
+        # 1 つの JVM の GC の集計 (Complete-GcJvm のループと同じ) と、GC時系列の行 (Get-GcSeriesRows と同じ)。JVM ごと・実行ごとに Clone する。
+        # 区分・フラグ・項目の位置のフィールドには、同じ名前のスクリプトの変数の値を設定する
+        $scan = New-Object ($ns + '.GcJvmScan')
+        $series = New-Object ($ns + '.GcSeries')
+        foreach ($o in @($scan, $series)) {
+            foreach ($f in $o.GetType().GetFields()) {
+                if ($f.Name -cmatch '^(?:GA_|GN_|GF_|GcCat|GcSeriesWidth$)') { $f.SetValue($o, [int](Get-Variable -Name $f.Name -Scope Script -ValueOnly -ErrorAction Stop)) }
+            }
+            $o.Template = $script:GaTemplate
+            $o.LastFields = [int[]]$script:GaLastFields
+        }
+        $scan.RestartUptimeMs = $script:GcRestartUptimeMs
+        $scan.MinuteTicks = $script:MinuteTicks
+        $scan.WindowTicks = [long]$script:GcBaselineMinutes * $script:MinuteTicks
+        $scan.MapDst = [int[]]@($script:GcListMap | ForEach-Object { $_[0] }); $scan.MapSrc = [int[]]@($script:GcListMap | ForEach-Object { $_[1] })
+        $scan.CatNames = [string[]]$script:GcCatNames
+        $scan.DiagCause = $script:ReGcDiagCause; $scan.SafepointGcOp = $script:ReGcSafepointGcOp
+        $scan.ListWidth = $script:GcListWidth
+        $script:FastGcScan = $scan
+        $series.SumFields = [int[]]$script:GaSumFields; $series.MaxFields = [int[]]$script:GaMaxFields
+        $series.MapCol = [int[]]@($script:GcSeriesMap | ForEach-Object { $_[0] }); $series.MapField = [int[]]@($script:GcSeriesMap | ForEach-Object { $_[1] })
+        $script:FastGcSeries = $series
         $te = [type]($ns + '.TextEntry')
         $te::ReHdrJboss = $script:ReHdrJboss; $te::ReHdrSpring = $script:ReHdrSpring; $te::ReHdrLogback = $script:ReHdrLogback; $te::ReHdrBracket = $script:ReHdrBracket
-        $te::ReStackCont = $script:ReStackCont; $te::ReSqlHint = $script:ReSqlHint
+        $te::ReStackCont = $script:ReStackCont
+        $script:FastRegexList = [type]($ns + '.RegexList')
+        $script:FastCauseRegexes = [regex[]]@($script:CauseRules | ForEach-Object { $_.Regex })
+        $script:FastFormatRegexes = [regex[]]@($script:LogFormats | ForEach-Object { $_.Regex })
+        $et = [type]($ns + '.EventText')
+        $et::ReException = $script:ReException; $et::ReCausedBy = $script:ReCausedBy; $et::ReNormUuid = $script:ReNormUuid
+        $sh = [type]($ns + '.SqlHint')
+        $sh::Re = $script:ReSqlHint
         $script:FastEventReplayType = [type]($ns + '.EventReplay')
         $script:FastTaskMinutes = [type]($ns + '.TaskMinutes')
+        $script:FastTaskTotals = [type]($ns + '.TaskTotals')
         $script:FastMwAccess = [type]($ns + '.MwAccess')
         $script:FastXmlReplay = [type]($ns + '.XmlReplay')
         $script:FastTraceReplay = [type]($ns + '.TraceReplay')
@@ -16660,7 +18633,7 @@ function Initialize-FastPath {
         $conv.MaxPairs = $script:MaxAccessPairs
         $conv.MaxCellChars = $script:MaxCellChars
         $conv.T = $texts
-        $script:FastConv = $conv
+        $conv.Rule = $flagRule
         # accesslog / tracelog XML の 1 件の取り出し (解析ループの処理と Write-AccessRecord / Write-TraceXmlRecord と同じ)。ファイルごとに Clone で書き込み先を指定する
         foreach ($isAccessEntry in @($true, $false)) {
             $er = New-Object ($ns + '.XmlEntryReader')
@@ -16670,9 +18643,6 @@ function Initialize-FastPath {
             else { $er.Expand = $script:TraceXmlExpand; $er.FlagRegex = $script:ReXmlErrorFlag; $er.FlagNeedle = $script:TraceXmlFlagTag }
             $er.ReXmlTagStart = $script:ReXmlTagStart
             $er.ReStackFrame = $script:ReStackFrame
-            $er.ReXmlOpen = $script:ReXmlOpen
-            $er.ReXmlClose = $script:ReXmlClose
-            $er.ReXmlSelfClose = $script:ReXmlSelfClose
             $er.MaxChars = $script:MaxAccessEntryChars
             $er.MaxLines = $script:MaxAccessEntryLines
             $er.AxIndex = $script:AxIndex
@@ -16696,11 +18666,26 @@ function Initialize-FastPath {
         $scan.IpSamplePerMin = $script:TaskIpSamplePerMin
         $scan.T = $texts
         $script:FastScanTemplate = $scan
-        # access_log 以外の行の読み込み (解析ループの、エントリの処理より前の部分と同じ)。ファイルごとに Clone する
+        # SQL の取り出し (Get-SqlFromText と同じ) と集計 (Add-SqlRecord と同じ)
+        $sx = New-Object ($ns + '.SqlExtractor')
+        $sx.ReMarker = $script:ReSqlMarker; $sx.ReStart = $script:ReSqlStart; $sx.ReGeneric = $script:ReSqlGeneric
+        $sx.ReSelectList = $script:ReSqlSelectList; $sx.ReListOk = $script:ReSqlListOk; $sx.ReEnd = $script:ReSqlEnd; $sx.ReType = $script:ReSqlType
+        $sx.ReLex = $script:ReSqlLex; $sx.ReNoInline = $script:ReSqlNoInline; $sx.ReBindLabel = $script:ReSqlBindLabel; $sx.ReBindTailHead = $script:ReSqlBindTailHead
+        $sx.ReIncomplete = $script:ReSqlIncomplete; $sx.ReLeadComma = $script:ReSqlLeadComma; $sx.ReStructure = $script:ReSqlStructure
+        $sx.ReOrderGroup = $script:ReSqlOrderGroup; $sx.ReNumContext = $script:ReSqlNumContext; $sx.ReBindTyped = $script:ReSqlBindTyped
+        $sx.ReQuoted = $script:ReSqlQuoted; $sx.ReInteger = $script:ReSqlInteger; $sx.ReNumber = $script:ReSqlNumber
+        $sx.ReNormLex = $script:ReSqlNormLex; $sx.ReNormNum = $script:ReSqlNormNum; $sx.ReNormIn = $script:ReSqlNormIn; $sx.ReWs = $script:ReWs
+        $sx.NumericTypes = $script:SqlNumericTypes
+        $sx.TruncSuffix = $script:TruncSuffix
+        $script:FastSql = $sx
+        $script:FastSqlReplayType = [type]($ns + '.SqlReplay')
+        # access_log 以外の行の読み込み (解析ループの 1 行ごとの処理と同じ)。ファイルごとに Clone する
         $ls = New-Object ($ns + '.LineScanner')
         $ls.ReTs = $script:ReTs; $ls.ReJsonTs = $script:ReJsonTs; $ls.ReJsonLevel = $script:ReJsonLevel
-        $ls.ReLevel = $script:ReLevel; $ls.ReLevelLower = $script:ReLevelLower; $ls.ReSqlHint = $script:ReSqlHint
+        $ls.ReLevel = $script:ReLevel; $ls.ReLevelLower = $script:ReLevelLower
         $ls.ReStackCont = $script:ReStackCont; $ls.ReGcLevelWord = $script:ReGcLevelWord
+        $ls.ReJsonMsg = $script:ReJsonMsg; $ls.ReJsonLogger = $script:ReJsonLogger; $ls.ReJsonThread = $script:ReJsonThread; $ls.ReJsonStack = $script:ReJsonStack
+        $ls.SqlText = $sx
         $ls.LevelClass = $script:LevelClass
         $ls.ApErrorText = $script:ApErrorText
         $ls.TraceRequired = $script:TraceRequired
@@ -17366,9 +19351,7 @@ try {
     if ($script:optHeapLeak -and $heapEntries.Count -gt 0) {
         . (Join-Path $PSScriptRoot 'HeapLeakAnalysis.ps1')
         . (Join-Path $PSScriptRoot 'LogHeapArchive.ps1')
-        if (-not ('JMeterLogHeap.PerfLeakAnalyzer' -as [type])) {
-            Add-Type -TypeDefinition ([IO.File]::ReadAllText($script:LogHeapAnalyzerPath, [Text.Encoding]::UTF8)) -ErrorAction Stop
-        }
+        Initialize-LogHeapAnalyzer
         $heapTaskKeys = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
         foreach ($he in $heapEntries) {
             [void]$heapTaskKeys.Add((Get-LogHeapGcKey $he.Service $he.Log.Container $he.Log.Task))
@@ -17398,7 +19381,7 @@ try {
         }
 
         # ----- 前回の実行で解析済みのファイルは読み飛ばす -----
-        if (Test-Path -LiteralPath $ckFinal) {
+        if ([IO.File]::Exists($ckFinal)) {
             $hd = Read-CheckpointHeader $ckFinal
             $span = Read-CheckpointSpan $ckFinal
             # 書き終えたときのバイト数と一致しない (停電・ディスク不足などで途中で切れた) 再開用ファイルは解析し直す
@@ -17490,7 +19473,9 @@ try {
                 if ($isGz) {
                     $stream = New-Object System.IO.Compression.GZipStream($stream, [System.IO.Compression.CompressionMode]::Decompress)
                 }
-                $reader = New-Object System.IO.StreamReader($stream, $encoding, $true, 1048576)
+                # (小さいファイルが多数ある場合に、大きなバッファーの確保に時間をかけない。.gz の Size は圧縮後のサイズ)
+                $bufferSize = if ($isGz) { 1048576 } else { [int][Math]::Min(1048576, [Math]::Max(65536, [long]$f.Size)) }
+                $reader = [System.IO.StreamReader]::new($stream, $encoding, $true, $bufferSize)
             }
             catch [IO.InvalidDataException], [IO.IOException] {
                 $readError = $_.Exception.GetBaseException()
@@ -17639,21 +19624,7 @@ try {
                         if ($null -ne $heapGcEv) { $scan.LineTap = [System.Delegate]::CreateDelegate([System.Action[string]], $heapGcEv, 'FeedLine') }
 
                         while (($scanState = $scan.Next()) -ne 0) {
-                            if ($scanState -eq 4) {
-                                # SQL の手がかりがあるエントリ
-                                $sql = Get-SqlFromText $scan.SqlText $scan.SqlLogger
-                                if ($null -ne $sql) {
-                                    $script:CkTimeUnknown = $scan.SqlTimeUnknown
-                                    Write-SqlRecord ([datetime]::new($scan.SqlTicks)) $scan.SqlLineNo $sql
-                                }
-                            }
-                            elseif ($scanState -eq 1) {
-                                # エラー・警告・SQL を含む JSON 形式の行
-                                $lineTime = $null
-                                if ($scan.HasTime) { $lineTime = [datetime]::new($scan.TimeTicks) }
-                                Write-JsonEntry $scan.Line $scan.LineNo $lineTime $baseDate $isAp $needEvents $needSql
-                            }
-                            elseif ($scanState -eq 2) {
+                            if ($scanState -eq 2) {
                                 $progress['Status'] = ('{0}/{1}  {2}  ({3:N0} 行)' -f $fileNo, $nAll, $f.ZipPath, $scan.LineNo)
                                 if (-not $isGz) { $progress['PercentComplete'] = [int][Math]::Min(100, [Math]::Floor((($doneBytes + [Math]::Min($scan.Chars, [long]$f.Size)) * 100) / $totalBytes)) }
                                 Write-Progress @progress
@@ -17673,7 +19644,7 @@ try {
                         $lastTicks = $scan.LastTicks; $firstTicks = $scan.FirstTicks; $maxTicks = $scan.MaxTicks
                         $readError = $scan.ReadError
                         $script:CkHit += $scan.HitCount; $script:CkTrace += $scan.TraceCount
-                        $script:CkErr += $scan.Errors; $script:CkWarn += $scan.Warns
+                        $script:CkErr += $scan.Errors; $script:CkWarn += $scan.Warns; $script:CkSql += $scan.SqlCount
                         if ($null -ne $gcFast) { Sync-GcLineState $gcFast }
                     }
 
@@ -18399,6 +20370,7 @@ $script:RawDetails = New-Object 'System.Collections.Generic.List[object[]]'
 $script:RawErrTotal = 0
 $script:MgOpen = New-Object 'System.Collections.Generic.Dictionary[string,object]'
 $script:EventReplay = $null
+$script:SqlReplay = $null
 $script:MgRunStart = -1
 $script:MgLastEnd = -1
 # GC ログ: JVM ごとの集計 (Complete-GcJvm で確定する) と GC一覧の行
@@ -18973,7 +20945,8 @@ function Get-LogReportNotes {
     elseif ($errTotal -gt 0) { $lead.Add(('エラーを {0:N0} 件検出しました。分析シートで、件数の多い原因分類から順に推奨対応を確認してください。' -f $errTotal)) }
     else { $lead.Add('抽出対象のログからエラーは検出されませんでした。') }
     if (-not $script:optGc) { $lead.Add('「GC 分析」は未選択のため、GC の停止時間やヒープ使用量の総合評価は行っていません。') }
-    elseif ($script:GcJvms.Count -eq 0) { $lead.Add('対象の gc.log から、時刻のある GC イベントは得られませんでした。') }
+    elseif ($gcFiles.Length -eq 0) { $lead.Add('出力対象に gc.log がないため、GC は評価していません。') }
+    elseif ($script:GcJvms.Count -eq 0) { $lead.Add('gc.log はありますが、GC の記録を読み取れなかったため、GC は評価していません。') }
     elseif ($gcCrit -eq 0 -and $gcWarn -gt 0) { $lead.Add(('GC の総合評価が「警告」の JVM が {0:N0} 個あります。' -f $gcWarn)) }
     if ($null -ne $mwHttpSum -and $mwHttpSum.All.B[3] -gt 0) {
         $mwCatsLead = $mwHttpSum.Cats
@@ -19033,13 +21006,22 @@ function Get-LogReportNotes {
     if (-not $script:optGc) {
         $gcText = 'GC の総合評価を行うには、画面の「GC 分析」または -GcLog / -Section gc を指定してください。JVM ごとの停止時間・スループット・ヒープ使用量を評価できます。'
     }
+    elseif ($gcFiles.Length -eq 0) {
+        $gcText = '出力対象のミドルウェアログ (mid フォルダー配下) に、ファイル名が gc.log で始まるファイルがありません。GC を評価するには、gc.log を zip に含めてください。'
+    }
     elseif ($script:GcJvms.Count -eq 0) {
-        $gcText = '出力対象に gc.log で始まるログファイルが存在しないか、時刻を認識できる GC イベントが記録されていません。'
+        $gcText = ('gc.log で始まるファイルは {0:N0} 個ありますが、GC の記録を読み取れませんでした。「対象ファイル」シートで行数と備考を確認してください。' -f $gcFiles.Length)
     }
     else {
         $gcUnkText = ''
         if ($gcUnk -gt 0) { $gcUnkText = ('、評価不可 {0:N0} 個 (対象期間内に測定記録なし)' -f $gcUnk) }
         $gcText = ('JVM {0:N0} 個の総合評価は、重大 {1:N0} 個、警告 {2:N0} 個、注意 {3:N0} 個、良好 {4:N0} 個{5}です。総合評価には、その JVM の所見のうち最も高い重要度を使います。判定の基準 (Full GC、停止時間 200 / 500 / 1,000 ms、スループット 95% / 90%、生存データ量 70% / 85% など) は「{6}」シートにあります。' -f $script:GcJvms.Count, $gcCrit, $gcWarn, $gcNote, $gcGood, $gcUnkText, $GcSheetGuide)
+        if ($gcCrit -gt 0) {
+            $critJvms = @($script:GcJvms | Where-Object { $_.Severity -ge $script:SevCrit })
+            $critText = @($critJvms | Select-Object -First 3 | ForEach-Object { $_.Label }) -join '、'
+            if ($critJvms.Length -gt 3) { $critText += (' ほか {0:N0} 個' -f ($critJvms.Length - 3)) }
+            $gcText += ("`n" + '重大の JVM (コンテナ / サービス / タスク): {0}。' -f $critText)
+        }
         # メモリリークの判定の内訳 (判定できなかった JVM・増加の兆候がある JVM を明記する。総合評価が良好でも、メモリリークがないとは言えないため)
         $lkLeak = 0; $lkSign = 0; $lkNg = 0
         foreach ($j in $script:GcJvms) {
@@ -19073,13 +21055,17 @@ function Get-LogReportNotes {
         $appHttpText = 'アプリケーションの accesslog (XML) は出力対象外のため集計していません。'
     }
     elseif ($null -eq $http) {
-        $appHttpText = 'ファイル名に accesslog を含むアプリケーションログもありません。'
+        $appHttpText = 'ファイル名に accesslog を含むアプリケーションログはありません。'
+    }
+    elseif ($http[0] -eq 0) {
+        $appHttpText = 'アプリケーションの accesslog に、XML の記録はありませんでした。'
     }
     elseif ($null -eq $http[5]) {
         $appHttpText = ('アプリケーションの accesslog (XML) は {0:N0} 件ありますが、HTTP ステータスを判定できたものはありません。' -f $http[0])
     }
     else {
-        $appHttpText = ('アプリケーションの accesslog (XML) では、判定できた {0:N0} 件のうち 4xx が {1:N0} 件、5xx が {2:N0} 件です (4xx と 5xx の合計は {3:N2}%。判定できない XML {4:N0} 件は分母に含めていません)。' -f $http[1], $http[2], $http[3], $http[5], $http[4])
+        $unknownText = if ($http[4] -gt 0) { '。判定できない XML {0:N0} 件は分母に含めていません' -f $http[4] } else { '' }
+        $appHttpText = ('アプリケーションの accesslog (XML) では、判定できた {0:N0} 件のうち 4xx が {1:N0} 件、5xx が {2:N0} 件です (4xx と 5xx の合計は {3:N2}%{4})。' -f $http[1], $http[2], $http[3], $http[5], $unknownText)
     }
     $httpAlert = $appHttpAlert
     if ($null -ne $mwHttpSum) {
@@ -19106,7 +21092,7 @@ function Get-LogReportNotes {
             if ($otherDetail.Length -gt 0) { $line += ('、その他・不明 {0:N0} 件 ({1})' -f $mb.B[4], $otherDetail) }
             else { $line += ('、その他・不明 {0:N0} 件' -f $mb.B[4]) }
         }
-        $line += ('。エラー率 (4xx + 5xx) は {0:N2}% です (分母はリクエスト数。3xx はエラーに含めない)。' -f (& $pct ($mb.B[2] + $mb.B[3])))
+        $line += ('。エラー率 (4xx + 5xx) は {0:N2}% です (分母はリクエスト数です。3xx はエラーに含めていません)。' -f (& $pct ($mb.B[2] + $mb.B[3])))
         $parts.Add($line)
         $others = New-Object System.Collections.Generic.List[string]
         for ($ci = 0; $ci -lt 3; $ci++) {
@@ -19117,7 +21103,7 @@ function Get-LogReportNotes {
         }
         if ($others.Count -gt 0) { $parts.Add(('そのほかは、' + ($others.ToArray() -join '、') + ' です。')) }
         if ($mb.B[3] -gt 0) {
-            $parts.Add('5xx はサーバー側 (ミドルウェア・アプリケーション) でリクエストを処理できなかった応答です。発生した時間帯は「MWアクセス_時間帯別」シート、エラー・警告のログはエラー一覧・グラフシートと突き合わせてください。')
+            $parts.Add('5xx はサーバー側 (ミドルウェア・アプリケーション) でリクエストを処理できなかった応答です。発生した時間帯を「MWアクセス_時間帯別」シートで確認し、同じ時間帯のエラー・警告を、一覧シートとグラフシートで調べてください。')
         }
         elseif ($mb.B[2] -gt 0) {
             $parts.Add('この区分で確認できた応答に 5xx はありません。4xx については、試験シナリオの URL・パラメーター・認証情報と、サーバー側の設定を確認してください。')
@@ -19181,7 +21167,7 @@ function Get-LogReportNotes {
             $taskText += ("`n" + '偏りあり: {0}。' -f ($names -join '、'))
         }
         $taskText += ("`n" + $script:RoutingSentence)
-        if (-not $script:IsRoundRobin) { $taskText += (' ' + $script:NotRoundRobinNote) }
+        if (-not $script:IsRoundRobin) { $taskText += $script:NotRoundRobinNote }
     }
     $overview.Add(@('タスク負荷', $taskText, ($taskSkew.Length -gt 0)))
 
@@ -19210,14 +21196,13 @@ function Get-LogReportNotes {
     foreach ($f in $files) { if ($f.NeedRead -and $null -ne $f.First) { $timed++ } }
     $untimedRead = $readFileCount - $timed
     if ($script:WinOn) {
-        $periodNote = ('通常ログの集計期間は {0} です。{1}。時刻不明の記録も集計に含めています。対象期間外として除いた件数: {2}。ログの全期間 (参考) は {3}、時刻を特定できたファイルは {4:N0} / {5:N0} です。' -f $winRangeText, $winEndText, $winOutText, $logFullText, $timed, $readFileCount)
+        $periodNote = ('通常ログの集計期間は {0} です。{1}。対象期間外として除いた件数: {2}。ログの全期間 (参考) は {3} です。時刻を特定できたファイルは {4:N0} / {5:N0} です。時刻不明の記録も集計に含めています (補った日付は、集計期間の決定には使いません)。' -f $winRangeText, $winEndText, $winOutText, $logFullText, $timed, $readFileCount)
     }
     elseif ($readFileCount -gt 0) { $periodNote = '読み込んだ通常ログの時刻を特定できなかったため、期間で絞り込まずに集計しました。' }
     else { $periodNote = '読み込み対象の通常ログがないため、集計期間は設定していません。' }
-    if ($script:HeapLeakRows.Count -gt 0) { $periodNote += ' 「メモリリーク調査」では、この期間にかかわらず採取ファイルと同じタスクの GC 記録を照合します。' }
-    if ($untimedRead -gt 0) { $periodNote += (' 読み込んだうち時刻のない {0:N0} ファイルはログ期間に含まれません。' -f $untimedRead) }
-    if ($skipFileCount -gt 0) { $periodNote += (' このほか、選択したカテゴリの対象外のため読み込みを省略した {0:N0} ファイル (処理区分「スキップ」) があり、未読のため時刻判定の対象外です。' -f $skipFileCount) }
-    if ($eventFiles -gt 0) { $periodNote += ' 時刻不明のエラーも件数に含めますが、補った日付は集計期間の決定に使いません。' }
+    if ($script:HeapLeakRows.Count -gt 0) { $periodNote += '「メモリリーク調査」では、この期間にかかわらず採取ファイルと同じタスクの GC 記録を照合します。' }
+    if ($untimedRead -gt 0) { $periodNote += ('読み込んだうち時刻のない {0:N0} ファイルはログ期間に含まれません。' -f $untimedRead) }
+    if ($skipFileCount -gt 0) { $periodNote += ('このほか、選択したカテゴリの対象外のため読み込みを省略した {0:N0} ファイル (処理区分「スキップ」) は、時刻を確認していません。' -f $skipFileCount) }
     $quality.Add(@('時刻の範囲', $periodNote, $false))
     $partialTarget = @($partialFiles | Where-Object { $_.Analyze }).Length
     $partialSearch = $partialFiles.Length - $partialTarget
@@ -19235,7 +21220,7 @@ function Get-LogReportNotes {
         else {
             $readNote = ('読み込みエラーはありません。読み込み対象の {0:N0} ファイルは最後まで読んでいます (選択したカテゴリの対象外のため読み込みを省略した {1:N0} ファイルは未読です)。' -f $readFileCount, $skipFileCount)
         }
-        if ($searchFiles.Length -gt 0) { $readNote += (' 検索のみの {0:N0} ファイルも最後まで読んでいます。' -f $searchFiles.Length) }
+        if ($searchFiles.Length -gt 0) { $readNote += ('検索のみの {0:N0} ファイルも最後まで読んでいます。' -f $searchFiles.Length) }
         $quality.Add(@('読み込み', $readNote, $false))
     }
     else { $quality.Add(@('読み込み', '読み込みエラーはありません。対象ファイルは最後まで読んでいます。', $false)) }
@@ -19249,7 +21234,7 @@ function Get-LogReportNotes {
     if ($script:optTask -and $taskAccessFiles.Length -gt 0) {
         $accessNote = ('時刻を認識できない行は {0:N0} 行で、リクエスト数に含めていません。HTTP ステータスを読み取れない行は {1:N0} 行です。ステータスがなくても、時刻がある行はリクエスト数に含めています。' -f $unparsed, $noStatus)
         if ($leadingUnparsed -gt 0) {
-            $accessNote += (' このほか、ファイル先頭で時刻がない {0:N0} 行は、対象期間の未解析件数に含めていません。' -f $leadingUnparsed)
+            $accessNote += ('このほか、ファイル先頭で時刻がない {0:N0} 行は、対象期間の未解析件数に含めていません。' -f $leadingUnparsed)
         }
         $quality.Add(@('access_log', $accessNote, ($unparsed -gt 0 -or $leadingUnparsed -gt 0)))
     }
@@ -19678,7 +21663,7 @@ function Write-LogWorkbook {
         @('accesslog 一覧', $accessCondLine),
         @('タスク負荷分散', $taskCondLine),
         @('MW アクセスログ集計', $mwAccessCondLine),
-        @('MW エラーの 1 行マージ', ('JBoss の標準エラー出力 ([stderr]) などで 1 行ずつ出力されたスタックトレースを、1 件にまとめて集計しています ({0:N0} 行 → {1:N0} 件)。まとめるのは、ログファイル・レベル・ロガー・スレッド・発生時刻が同じで行番号が連続し、Java のスタックトレースの形式 (at で始まる行、Caused by: など) に合う行です。まとめる前の行は {2} / {3} シート (グレー表示の参考シート) にあります。' -f $script:RawErrTotal, (Get-KindTotal 'MW|ERROR'), $MwErrRawAnalysis, $MwErrRawList))
+        @('MW エラーの 1 行マージ', ('JBoss の標準エラー出力 ([stderr]) などで 1 行ずつ出力されたスタックトレースを、1 件にまとめて集計しています ({0:N0} 行 → {1:N0} 件)。まとめるのは、同じログファイル・レベル・ロガー・スレッドで続けて出力された行のうち、時刻が同じ行と、スタックトレースや例外メッセージの続きの行 (at で始まる行、Caused by: など) です。まとめる前の行は {2} / {3} シート (グレー表示の参考シート) にあります。' -f $script:RawErrTotal, (Get-KindTotal 'MW|ERROR'), $MwErrRawAnalysis, $MwErrRawList))
     )
     if ($script:optGc) {
         $gcCond = ('出力する: mid フォルダー配下の gc.log で始まるファイル {0:N0} ファイル / JVM (ECS タスク) {1:N0} 個 / GC {2:N0} 回' -f $gcFiles.Length, $script:GcJvms.Count, $script:GcEventTotal)
@@ -20123,7 +22108,8 @@ function Write-LogWorkbook {
     Write-XlsxRow $sheet 1 @('エラー・警告 発生件数グラフ') @($S_TITLE) 27
     Write-XlsxRow $sheet 2 @(('{0} ／ ログ期間: {1} (元データは「{2}」シート)' -f $scopeNote, $logPeriodText, $dataSheetName)) @($S_NOTE)
     # 3 行目: 集計単位 (C3。選択肢が 1 つの場合は表示のみ) と表示期間 (F3:G3 を結合) のプルダウン
-    $hint = ('← ▼ から選ぶと集計単位が切り替わります。{0}' -f $periodRuleText)
+    $hint = $periodRuleText
+    if ($graphSwitchable) { $hint = '← ▼ から選ぶと集計単位が切り替わります。' + $periodRuleText }
     if ($graphOutside -gt 0) { $hint += (' ／ 表示の開始時刻より前のエラー・警告 {0:N0} 件はグラフの対象外です' -f $graphOutside) }
     $unitStyle = $S_UNIT_INPUT
     if (-not $graphSwitchable) {
@@ -20207,7 +22193,7 @@ function Write-LogWorkbook {
         # 分析シートの行 (同種メッセージの集約グループを件数の多い順に並べる)
         param($Groups)
         $rows = New-Object 'System.Collections.Generic.List[object[]]'
-        $list = @($Groups | Sort-Object @{ Expression = 'Count'; Descending = $true }, @{ Expression = 'First' })
+        $list = @($Groups | Sort-Object @{ Expression = 'Count'; Descending = $true }, @{ Expression = 'First' }, @{ Expression = 'SampleFile' }, @{ Expression = 'SampleLine' })
         foreach ($g in $list) {
             $exText = $g.Exception
             if ($g.Root.Length -gt 0 -and $g.Root -ne $g.Exception) {
@@ -20278,7 +22264,7 @@ function Write-LogWorkbook {
         $cols.Add(@{ H = '推奨対応'; W = 55; S = $script:S_WRAP; I = 13 })
         return , $cols.ToArray()
     }
-    $mergeRuleText = 'JBoss の [stderr] などで 1 行ずつ出力されたスタックトレースを、1 件にまとめて表示しています。まとめるのは、ログファイル・レベル・ロガー・スレッド・発生時刻が同じで行番号が連続し、Java のスタックトレースの形式 (at で始まる行、Caused by: など) に合う行です'
+    $mergeRuleText = 'JBoss の [stderr] などで 1 行ずつ出力されたスタックトレースを、1 件にまとめて表示しています。まとめるのは、同じログファイル・レベル・ロガー・スレッドで続けて出力された行のうち、時刻が同じ行と、スタックトレースや例外メッセージの続きの行 (at で始まる行、Caused by: など) です'
 
     foreach ($kc in $kindClasses) {
         $total = Get-KindTotal $kc.Key
@@ -20339,7 +22325,7 @@ function Write-LogWorkbook {
             $c = $st.Cnt
             $sevCnt = @(0, 0, 0, 0)
             foreach ($fd in $j.Findings) { $sevCnt[[int]$fd[0]]++ }
-            $top = @($j.Findings | Where-Object { $_[0] -ge $SevNote } | Sort-Object @{ Expression = { $_[0] }; Descending = $true } | Select-Object -First 3 | ForEach-Object { '[' + $SevLabels[$_[0]] + '] ' + $_[1] })
+            $top = @(Get-GcTopFindings $j 3 | ForEach-Object { '[' + $SevLabels[$_[0]] + '] ' + $_[1] })
             $lifeText = ('起動 {0} 回 / 再起動 {1} 回 / 停止 {2} 回' -f $j.Starts.Count, $j.Restarts.Count, $j.Exits.Count)
             $heapNote = '設定値'
             if ($j.HeapMaxEstimated) { $heapNote = '推定 (確保済みの最大値)' } elseif ([double]::IsNaN($j.HeapMax)) { $heapNote = '不明' }
@@ -20355,7 +22341,7 @@ function Write-LogWorkbook {
             $sFull = $S_INT; if ($c[$GcCatFull] -gt 0) { $sFull = $S_INT_ALERT_B }
             $sTp = $S_DEC2; if (-not [double]::IsNaN($st.Throughput) -and [Math]::Round($st.Throughput, 12) -lt 95) { $sTp = $S_DEC2_ALERT }
             $sMax = $S_DEC1; if (-not [double]::IsNaN($st.MaxP) -and $st.MaxP -ge 1000) { $sMax = $S_DEC1_ALERT }
-            $sLive = $S_DEC1; if (-not [double]::IsNaN($liveRatio) -and $liveRatio -ge 70) { $sLive = $S_DEC1_ALERT }
+            $sLive = $S_DEC1; if (-not [double]::IsNaN($liveRatio) -and [Math]::Round($liveRatio, 12) -ge 70) { $sLive = $S_DEC1_ALERT }
             $sFail = $S_INT; if ($fail -gt 0) { $sFail = $S_INT_ALERT_B }
             # メモリリークの判定 (Get-GcLeakAssessment。判定できない場合もその旨を書く)
             $leakShort = ''; $sLeak = $S_WRAP
@@ -20368,7 +22354,7 @@ function Write-LogWorkbook {
                     (Get-GcCellValue $j.HeapMax), $heapNote, (& $fmtTime $j.First), (& $fmtTime $j.Last), (Get-GcCellValue $hours), $lifeText,
                     $st.PauseCount, $c[$GcCatYoung], $c[$GcCatMixed], $c[$GcCatFull], $c[$GcCatConcPause], $c[$GcCatOther], $st.ConcCnt,
                     ($st.PauseSum / 1000), (Get-GcCellValue $st.PauseAvg), (Get-GcCellValue $st.P95), (Get-GcCellValue $st.P99), (Get-GcCellValue $st.MaxP),
-                    (& $fmtTime $st.MaxPTicks), (($st.MaxPType + ' ' + $st.MaxPCause).Trim()),
+                    (& $fmtTime $st.MaxPTicks), (Format-GcPauseName $st.MaxPType $st.MaxPCause),
                     (Get-GcCellValue $st.Throughput), (Get-GcCellValue $st.WorstTp),
                     (Get-GcCellValue $st.AllocRate), (Get-GcCellValue $st.PromoRate),
                     (Get-GcCellValue $st.HaMin), (Get-GcCellValue $st.HaAvg), (Get-GcCellValue $st.HaMax),
@@ -20662,7 +22648,7 @@ function Write-LogWorkbook {
             $infoF = ('"GC 方式: "&INDEX({0},GcJvmNo)&"　最大ヒープ: "&INDEX({1},GcJvmNo)&"　ログ期間: "&INDEX({2},GcJvmNo)&"　総合評価: "&INDEX({3},GcJvmNo)&"　主な所見: "&INDEX({4},GcJvmNo)' -f ($lr -f 'I'), ($lr -f 'K'), ($lr -f 'M'), ($lr -f 'Q'), ($lr -f 'T'))
             $heapText = { param($j) if ([double]::IsNaN($j.HeapMax)) { '不明' } elseif ($j.HeapMaxEstimated) { '{0} MB (推定)' -f (Format-GcNum $j.HeapMax 0) } elseif ($j.HeapMaxConfigured) { '{0} MB (構成前提)' -f (Format-GcNum $j.HeapMax 0) } else { '{0} MB' -f (Format-GcNum $j.HeapMax 0) } }
             $periodText = { param($j) '{0} ～ {1}' -f ([datetime]::new($j.First)).ToString('yyyy/MM/dd HH:mm'), ([datetime]::new($j.Last)).ToString('yyyy/MM/dd HH:mm') }
-            $topText = { param($j) $t = @($j.Findings | Where-Object { $_[0] -ge $SevNote } | Sort-Object @{ Expression = { $_[0] }; Descending = $true } | Select-Object -First 2 | ForEach-Object { $_[1] }); if ($t.Length -eq 0) { 'なし' } else { $t -join ' / ' } }
+            $topText = { param($j) $t = @(Get-GcTopFindings $j 2 | ForEach-Object { $_[1] }); if ($t.Length -eq 0) { 'なし' } else { $t -join ' / ' } }
             $infoV = ('GC 方式: {0}　最大ヒープ: {1}　ログ期間: {2}　総合評価: {3}　主な所見: {4}' -f $initJvm.Gc, (& $heapText $initJvm), (& $periodText $initJvm), (Get-GcAssessText $initJvm), (& $topText $initJvm))
             Write-XlsxRow $sheet 4 @(@{ F = $infoF; V = $infoV }) @($S_UNIT_LABEL) 20
 
@@ -21055,7 +23041,7 @@ function Write-LogWorkbook {
             @('指標', '停止時間', 'GC のためにアプリケーションのすべてのスレッドが停止した時間 (ms) です。停止中に処理していたリクエストは、その分だけ応答が遅れます。', 'Full GC 以外の最大が 200 ms 以上で「注意」、500 ms 以上で「警告」、1,000 ms 以上で「重大」。'),
             @('指標', 'P95 / P99', '停止時間を短い順に並べ、データ数 × 0.95 / 0.99 を切り上げた順位の値です。停止が 100 回未満の P99 は最大値と同じです。', ''),
             @('指標', '目標超過の停止時間', '目標を超えた各停止の全時間を合計し、全停止時間に占める割合を算出します。回数の割合と合わせて、少数の長い停止へ時間が集中しているかを確認できます。', ''),
-            @('指標', 'Full GC の正味回収量', '同一イベントの GC 前後のヒープ使用量の差です。使用量の減少なしにはログ値の丸めも含まれます。回収後の使用量の連続増加は、再起動と測定欠落で区切ります。', '同程度の負荷で回収後も使用量が増え続ける場合は、クラス別の保持量を比較してください。'),
+            @('指標', 'Full GC の正味回収量', '同一イベントの GC 前後のヒープ使用量の差です。「使用量の減少なし」には、ログの値が丸められているために差が 0 になったものも含みます。回収後の使用量が続けて増えたかどうかは、JVM の再起動と測定値の欠落で区切って数えます。', '同程度の負荷で回収後も使用量が増え続ける場合は、クラス別の保持量を比較してください。'),
             @('指標', 'GC スループット', 'ログの期間 (または区間) のうち、GC で停止していない時間の割合 (%) です。100% - 停止時間の合計 ÷ 経過時間。', '全体で 95% 未満で「警告」、90% 未満で「重大」。10 分間の値が 90% 未満で「注意」、80% 未満で「警告」。'),
             @('指標', 'GC 前 / GC 後のヒープ', 'GC の直前・直後のヒープ全体の使用量 (MB) です。GC 後の値は、GC で回収できなかったデータ (生存オブジェクト) の量の目安です。', ''),
             @('指標', '生存データ量の推定', ('最後に JVM が起動してからの、{0} 分ごとの GC 後ヒープの最小値のうち最大の値です。その時点でアプリケーションが保持しているデータ量の目安です。' -f $GcBaselineMinutes), '最大ヒープの 70% 以上で「警告」、85% 以上で「重大」 (空きが少なく、GC の頻発・Full GC・OutOfMemoryError につながる)。'),
@@ -21068,7 +23054,7 @@ function Write-LogWorkbook {
             @('指標', 'メタスペース', 'クラスのメタデータを格納するヒープ外の領域 (MB) です。', 'Last ditch collection で「重大」、Metadata GC Threshold が 3 回以上、または 20% 以上 (32 MB 以上・再起動なし) の増加で「注意」。'),
             @('指標', 'User / Sys / Real', 'CPU 時間 (User: ユーザー、Sys: カーネル) と経過時間 (Real) です。並列度 (User + Sys) ÷ Real を実ワーカー数で割るには、各停止の gc+task と gc+cpu の記録を使います。', '50 ms 以上の停止の 10% 以上 (3 回以上) で User + Sys < Real × 0.9 の場合は「警告」 (CPU 不足・ECS の CPU 制限)。Sys が User の 30% 以上 (User + Sys が 1 秒以上) で「注意」。'),
             @('指標', '退避失敗・昇格失敗', 'GC で生き残ったオブジェクトを移す先の空き領域がなくなった状態です (G1 の to-space exhausted / Evacuation Failure、Parallel / CMS の promotion failed、CMS の concurrent mode failure)。停止時間が大幅に延び、Full GC につながります。', '1 回でも発生した場合は「重大」。'),
-            @('指標', 'JVM の再起動', 'Using G1 などの JVM の起動時の行、または JVM の稼働時間の巻き戻りから、JVM の再起動を検出します。', '再起動を検出した場合は「警告」 (OutOfMemoryError・ECS タスクの再起動の可能性)。'),
+            @('指標', 'JVM の再起動', 'Using G1 などの JVM の起動時の行、または JVM の稼働時間の巻き戻りから、JVM の再起動を検出します。', '再起動を検出した場合は「警告」 (OutOfMemoryError などによる異常終了・コンテナの再起動・デプロイの可能性)。'),
             @('指標', '安全点の停止', 'GC を含む、JVM のすべての停止の時間です (-Xlog:safepoint または -XX:+PrintGCApplicationStoppedTime を出力している場合のみ)。', '最大 1,000 ms 以上で「警告」。'),
             @('集計方法', 'access_log の 5xx 突合せ', '同じ ECS タスクの高負荷区間とその他の区間で、リクエスト数を分母とした 5xx 率と差を比較します。', 'どちらかのリクエスト数がゼロ、または ZIP 更新日時に基づく GC 時刻を含む場合は評価不可。タイムゾーンの一致を確認してください。'),
             @('集計方法', 'JVM の単位', 'ECS タスクID のフォルダー (mid/<ECS タスクID>/) ごとに、gc.log で始まるファイル (ローテーションされたファイルを含む) をまとめて 1 つの JVM として集計します。', ''),
@@ -21142,7 +23128,7 @@ function Write-LogWorkbook {
 
     # ===== SQL集計 =====
     $rows = New-Object 'System.Collections.Generic.List[object[]]'
-    foreach ($g in @($script:SqlGroups.Values | Sort-Object @{ Expression = 'Count'; Descending = $true }, @{ Expression = 'First' })) {
+    foreach ($g in @($script:SqlGroups.Values | Sort-Object @{ Expression = 'Count'; Descending = $true }, @{ Expression = 'First' }, @{ Expression = 'SampleFile' }, @{ Expression = 'SampleLine' })) {
         $rows.Add(@($g.Type, $g.Count, $g.First, $g.Last, ($g.Scopes.Keys -join "`n"), ('{0} ({1}行目)' -f $g.SampleFile, $g.SampleLine), $g.SampleSql))
     }
     $cols = @(

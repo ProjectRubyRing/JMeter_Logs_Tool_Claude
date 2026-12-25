@@ -4268,9 +4268,27 @@ Remote peer closed connection => クライアント切断
         }
         return $sb.ToString()
     }
+    # 同じ種類のメッセージの集約: 可変値 (UUID・16 進数・数字) だけが違うメッセージを 1 つにまとめ、例外クラス名と最後の Caused by を取り出す
+    $normLines = [Collections.Generic.List[string]]::new()
+    $normSec = 0
+    foreach ($normMsg in '注文 12345 (3f2504e0-4f89-11d3-9a0c-0305e82c3301) の登録に失敗 session=9f86d081884c addr=0x7ffd01 code=ab12',
+        '注文 7 (00000000-0000-0000-0000-000000000001) の登録に失敗 session=0123456789ab addr=0x1 code=9f00',
+        '注文 １２ (AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE) の登録に失敗 session=ffffffffffff addr=0xAB code=00ff') {
+        $normLines.Add(('2026-12-03 11:00:{0:00},000 ERROR [app.Norm] (t) {1}' -f $normSec++, $normMsg))
+    }
+    foreach ($normId in 1, 22) {
+        $normLines.Add(('2026-12-03 11:01:{0:00},000 ERROR [app.Cause] (t) Error in batch {1}: failed' -f $normSec++, $normId))
+        $normLines.Add('jp.example.Outer$InnerException: outer Caused by: not a cause')
+        $normLines.Add("`tat jp.example.Outer.run(Outer.java:1)")
+        $normLines.Add('Caused by: java.io.IOException: first')
+        $normLines.Add("`tat jp.example.Mid.run(Mid.java:2)")
+        $normLines.Add(('  Caused by: java.net.ConnectException: Connection refused: host-{0}' -f $normId))
+        $normLines.Add("`t... 12 more")
+    }
     $fixZip = Join-Path $caseDir 'review-fixes.zip'
     New-LogZip $fixZip ([ordered]@{
         'front/logs/api/application.log'       = $causeLog.ToString()
+        'front/logs/api/norm.log'              = ($normLines -join "`n") + "`n"
         'back/logs/api/wide.log'               = $wideLog
         'back/logs/api/mid/wide/access_log.log' = $wideAccess
         'front/logs/api/mid/mix08/gc.log'      = (New-MixedGcLog 2048 500 8 600)      # 24 時間以内に最大ヒープの 5% に達するペースでも、増加量が下限 (10.24 MB) 未満なら良好
@@ -4284,6 +4302,8 @@ Remote peer closed connection => クライアント切断
         'back/logs/skew/mid/skew1/access_log.log' = (New-StatusAccessLog (@('200') * 210 + @('500') * 30))
         'back/logs/skew/mid/skew2/access_log.log' = (New-StatusAccessLog (@('200') * 230 + @('500') * 10))
         'back/logs/codes/mid/code1/access_log.log' = (New-StatusAccessLog @(400..428))
+        'back/logs/same/mid/same1/access_log.log' = (New-StatusAccessLog @('200', '200', '200'))      # すべてのタスクが同じ件数
+        'back/logs/same/mid/same2/access_log.log' = (New-StatusAccessLog @('200', '200', '200'))
     })
     $fixArgs = @{ Section = @('core', 'gc', 'mwaccess', 'task') }
     Invoke-BothModes $fixZip '原因分類・全角数字・GC の修正' $fixArgs
@@ -4296,6 +4316,11 @@ Remote peer closed connection => クライアント切断
             if ($fixRows[$i]['原因分類'] -cne $causeCases[$i][1]) { '[{0}] 期待値 {1} / 実際 {2}' -f $causeCases[$i][0], $causeCases[$i][1], $fixRows[$i]['原因分類'] }
         })
     Assert-Equal '' ($causeBad -join "`n") '原因分類: 代表的なメッセージの分類'
+    $normRow = @((Get-TableRows $fix['AP_エラー分析']) | Where-Object { $_['ロガー'] -eq 'app.Norm' })
+    Assert-Equal '1:3' ('{0}:{1}' -f $normRow.Count, $normRow[0]['件数']) 'UUID・16 進数・数字だけが違うメッセージを 1 種類にまとめる'
+    $causeRow = @((Get-TableRows $fix['AP_エラー分析']) | Where-Object { $_['ロガー'] -eq 'app.Cause' })
+    Assert-Equal '1:2' ('{0}:{1}' -f $causeRow.Count, $causeRow[0]['件数']) '番号だけが違う例外を 1 種類にまとめる'
+    Assert-Equal $true ((@($causeRow[0].Values) -join '|').Contains(('jp.example.Outer$InnerException' + "`n" + '根本原因: java.net.ConnectException: Connection refused: host-1'))) '例外クラス名と、最後の Caused by の取り出し'
     $wideRows = @((Get-TableRows $fix['AP_エラー一覧']) | Where-Object { $_['ロガー'] -eq 'app.Wide' })
     Assert-Equal 2 $wideRows.Count '全角数字の日付の行は時刻のある行として扱わない'
     $fixIns = @{}
@@ -4320,9 +4345,58 @@ Remote peer closed connection => クライアント切断
         $err5Rows[1]['G'].Contains('(52 件、サービス全体の 5xx の 52.0%)。リクエスト数の割合 (50.0%) と大きな差はなく')) 'ECS突合せ: 5xx の割合とリクエスト数の割合を併記'
     $err5Text = $fix['タスク負荷分散'].InnerText
     Assert-Equal $true ($err5Text.Contains('5xx 応答 40 件 (リクエストの 8.33%) のうち 75% がタスク skew1') -and $err5Text.Contains('5xx 応答は 100 件 (リクエストの 20.83%) です。')) 'タスク負荷分散の所見: 均等な 5xx を「集中」と書かない'
+    $sameRow = @((Get-SheetRows $fix['ECS突合せ']).ToArray() | Where-Object { $_['D'] -eq 'same' -and $_['E'] -like 'access_log*' -and $_['B'] -eq '1' })[0]
+    Assert-Equal '3:same1,3:same2' ('{0}:{1},{2}:{3}' -f $sameRow['L'], $sameRow['M'], $sameRow['N'], $sameRow['O']) 'ECS突合せ: 全タスクが同じ件数のときも、最大と最小に同じタスクを表示しない'
+    # GC分析の「主な所見」は、GC所見シートのその JVM の行 (重要度の高い順) の先頭 3 件と同じ (Windows PowerShell 5.1 でも同じ重要度の順序が変わらない)
+    $fixFindings = Get-TableRows $fix['GC所見']
+    foreach ($jvmRow in (Get-TableRows $fix['GC分析'])) {
+        $top3 = @($fixFindings | Where-Object { $_['ECS タスクID'] -eq $jvmRow['ECS タスクID'] -and $_['重要度'] -ne '情報' } | Select-Object -First 3 | ForEach-Object { '[{0}] {1}' -f $_['重要度'], $_['項目'] })
+        Assert-Equal ($top3 -join "`n") ([string]$jvmRow['主な所見 (詳細は GC所見シート)']) ('主な所見の順序 ({0})' -f $jvmRow['ECS タスクID'])
+    }
     foreach ($mwSheet in 'MWアクセス_IP別', 'MWアクセス_時間帯別') {
         Assert-Equal $true (Get-CellText $fix[$mwSheet] 'A2').Contains('ステータスコードの列は件数の多い 25 種類です (全 31 種類の件数は「ステータスコード別内訳」列に出力)') "${mwSheet}: ステータスコードの列を省いた場合は注記する"
     }
+
+    # 世代別 ZGC (JDK 21 以降の Y: / O: と Major / Minor Collection) の停止とサイクル、Shenandoah の並行サイクル (marking roots を二重に数えない)、
+    # ZGC の統計表の行 (Memory: Page Cache …) を JVM の設定の Memory として扱わないこと、再起動で変わった設定の選び方、診断操作だけの Full GC の説明
+    $zgcZip = Join-Path $caseDir 'zgc-shenandoah.zip'
+    $gcAt = '[2026-11-11T10:00:0{0}.000+0900][{0}000ms] {1}'
+    New-LogZip $zgcZip ([ordered]@{
+            'front/logs/api/mid/restart/gc.log' = (@(($gcAt -f 1, 'Using G1'), ($gcAt -f 1, 'Heap Max Capacity: 4G'), ($gcAt -f 1, 'Parallel Workers: 4'),
+                    ($gcAt -f 5, 'GC(0) Pause Young (Normal) (G1 Evacuation Pause) 300M->100M(4096M) 10.000ms')) -join "`n")
+            # ローテーションした古いログ: 新しい gc.log より後に読み込まれるが、再起動前の JVM の設定なので使わない
+            'front/logs/api/mid/restart/gc.log.0' = (@(($gcAt -f 1, 'Using G1'), ($gcAt -f 1, 'Heap Max Capacity: 2G'), ($gcAt -f 1, 'Parallel Workers: 4'),
+                    ($gcAt -f 5, 'GC(0) Pause Young (Normal) (G1 Evacuation Pause) 300M->100M(2048M) 10.000ms')) -join "`n").Replace('T10:00:', 'T09:00:')
+            'front/logs/api/mid/diag/gc.log' = (@(($gcAt -f 1, 'Using G1'), ($gcAt -f 1, 'Heap Max Capacity: 1G'),
+                    ($gcAt -f 2, 'GC(0) Pause Full (Heap Inspection Initiated GC) 300M->120M(1024M) 60.000ms'), ($gcAt -f 2, 'GC(0) User=0.20s Sys=0.01s Real=0.06s'),
+                    ($gcAt -f 4, 'GC(1) Pause Young (Normal) (G1 Evacuation Pause) 500M->130M(1024M) 4.000ms'), ($gcAt -f 4, 'GC(1) User=0.02s Sys=0.00s Real=0.00s'),
+                    ($gcAt -f 6, 'GC(2) Pause Full (System.gc()) 200M->120M(1024M) 40.000ms')) -join "`n")
+            'front/logs/api/mid/zgen/gc.log' = (@(($gcAt -f 1, 'Memory: 15573M'), ($gcAt -f 1, 'Using The Z Garbage Collector'), ($gcAt -f 2, 'GC(0) Major Collection (Warmup)'),
+                    ($gcAt -f 2, '     Memory: Page Cache Hit L1                       51 / 54               49 / 60               49 / 60               49 / 60          ops/s'),
+                    ($gcAt -f 2, 'GC(0) Y: Pause Mark Start (Major) 0.358ms'), ($gcAt -f 2, 'GC(0) Y: Concurrent Mark 3.344ms'), ($gcAt -f 3, 'GC(0) O: Pause Mark End 0.018ms'),
+                    ($gcAt -f 3, 'GC(0) Major Collection (Warmup) 54M(11%)->12M(2%) 0.077s'), ($gcAt -f 4, 'GC(1) y: Pause Relocate Start 0.020ms'),
+                    ($gcAt -f 4, 'GC(1) Minor Collection (Allocation Rate) 90M(18%)->14M(3%) 0.010s')) -join "`n")
+            'front/logs/api/mid/shen/gc.log' = (@(($gcAt -f 1, 'Using Shenandoah'), ($gcAt -f 2, 'GC(0) Pause Init Mark (unload classes) 0.093ms'), ($gcAt -f 2, 'GC(0) Concurrent marking roots 1.232ms'),
+                    ($gcAt -f 2, 'GC(0) Concurrent marking (unload classes) 3.415ms'), ($gcAt -f 3, 'GC(0) Pause Final Mark (unload classes) 0.300ms')) -join "`n")
+        })
+    Invoke-BothModes $zgcZip 'zgc-shenandoah' @{ Section = 'gc' }
+    $zgcOut = Join-Path $caseDir 'zgc-shenandoah.xlsx'
+    [void](& $analyzer -ZipPath $zgcZip -OutputPath $zgcOut -Section gc)
+    $zgcRows = @{}
+    foreach ($zr in (Get-TableRows (Read-Report $zgcOut)['GC分析'])) { $zgcRows[$zr['ECS タスクID']] = $zr }
+    Assert-Equal '3,2' (($zgcRows['zgen']['GC 回数(停止)'], $zgcRows['zgen']['並行サイクル']) -join ',') '世代別 ZGC の停止とサイクルの回数'
+    Assert-Equal '2,1' (($zgcRows['shen']['GC 回数(停止)'], $zgcRows['shen']['並行サイクル']) -join ',') 'Shenandoah の停止と並行サイクルの回数'
+    $jvmInfoCol = 'JVM の設定(GC ログの先頭の情報)'
+    Assert-Equal 'True,False' (@('Memory: 15573M', 'Page Cache' | ForEach-Object { $zgcRows['zgen'][$jvmInfoCol].Contains($_) }) -join ',') 'ZGC の統計表の Memory の行を JVM の設定にしない'
+    Assert-Equal '4096' $zgcRows['restart']['最大ヒープ(MB)'] '再起動で設定が変わった場合は、最後に起動した JVM の最大ヒープ'
+    Assert-Equal $true $zgcRows['restart'][$jvmInfoCol].Contains('※ JVM の再起動の前後で設定が変わっています。上は最後に起動した JVM の設定です (変更前: Heap Max Capacity: 2G)') ('再起動の前後で変わった設定だけを注記 ({0})' -f $zgcRows['restart'][$jvmInfoCol])
+    Assert-Equal $false $zgcRows['diag'][$jvmInfoCol].Contains('設定が変わっています') '再起動していない JVM には注記しない'
+    Assert-Equal 'Pause Full (Heap Inspection Initiated GC)' $zgcRows['diag']['最大停止の種別・原因'] '最大停止の種別と原因の書き方'
+    $diagIns = @((Get-TableRows (Read-Report $zgcOut)['GC考察']) | Where-Object { $_['ECS タスクID'] -eq 'diag' -and $_['観点'] -eq $fullView })[0]
+    Assert-Equal '注意' $diagIns['判定'] '診断操作・System.gc() だけの Full GC は注意'
+    Assert-Equal $true $diagIns['考察'].StartsWith('Full GC は、すべて System.gc() またはヒープダンプ・jcmd などの診断操作によるもので、ヒープ不足によるものではありません。') '診断操作・System.gc() だけの Full GC をヒープ不足と書かない'
+    # 並列度 = (0.20 + 0.01 + 0.02) 秒 ÷ 64 ms (Real は 0.01 秒単位に丸められるため、CPU 時間の記録がある停止の停止時間のほうが長ければそちらで割る)
+    Assert-Equal $true (Read-Report $zgcOut)['GCグラフ'].InnerText.Contains('並列度 ((User + Sys) ÷ 停止時間) は約 3.6 倍') 'GCグラフの CPU 時間の並列度'
 
     # 配置スクリプトの構文・PowerShell 5.1 互換性・文字コード (UTF-8 BOM / bat の ASCII+CRLF) を検証する
     $ps7AstTypes = @('TernaryExpressionAst', 'PipelineChainAst')
