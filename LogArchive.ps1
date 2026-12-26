@@ -50,7 +50,7 @@ function ConvertTo-ReportNumber {
         throw "$Label は正の数値で入力してください (小数点は .)。"
     }
     $n = 0
-    if ([int]::TryParse($text, [ref]$n) -and $n -gt 0) { return $n }
+    if ([int]::TryParse($text, [Globalization.NumberStyles]::None, [Globalization.CultureInfo]::InvariantCulture, [ref]$n) -and $n -gt 0) { return $n }
     throw "$Label は正の整数で入力してください。"
 }
 
@@ -60,32 +60,44 @@ function Resolve-ReportConfiguration {
     $result = New-ReportConfiguration
     if ($null -eq $Config) { return $result }
     foreach ($key in $ReportFieldLabels.Keys) {
+        if (-not $Config.Contains($key)) { continue }
         $text = ([string]$Config[$key]).Trim()
         if (-not $text -or $text.Length -gt 256 -or $text -match '[\x00-\x1F]') {
             throw "$($ReportFieldLabels[$key]) は 1 ～ 256 文字の 1 行で入力してください。"
         }
         $result[$key] = $text
     }
+    $inServices = if ($Config.Contains('Services')) { $Config['Services'] } else { $null }
     $names = @{}
     foreach ($id in $ReportServiceLabels.Keys) {
-        $inputSvc = $Config.Services[$id]
         $svc = $result.Services[$id]
-        $name = ([string]$inputSvc.Name).Trim()
+        $inputSvc = if ($inServices -is [System.Collections.IDictionary] -and $inServices.Contains($id)) { $inServices[$id] } else { $null }
+        if ($null -eq $inputSvc) {
+            $names[$svc.Name] = $true
+            continue
+        }
+        if ($inputSvc -isnot [System.Collections.IDictionary]) {
+            throw "$($ReportServiceLabels[$id]) のサービス設定が辞書形式ではありません。"
+        }
+        $rawName = if ($inputSvc.Contains('Name')) { [string]$inputSvc['Name'] } else { $svc.Name }
+        $name = $rawName.Trim()
         if (-not $name -or $name.Length -gt 255 -or $name -match '[/\\|\x00-\x1F]' -or $names.ContainsKey($name)) {
-            throw "$($ReportServiceLabels[$id]) のログ内サービス名を確認してください。空欄や重複は指定できません。"
+            throw "$($ReportServiceLabels[$id]) のログ内サービス名を確認してください。空欄・重複・記号 (/ \ |)・制御文字・255 文字超は指定できません。"
         }
         $names[$name] = $true
         $svc.Name = $name
-        $svc.CpuUnits = ConvertTo-ReportNumber $inputSvc.CpuUnits "$name のタスク CPU (ユニット)"
-        $svc.MemoryMiB = ConvertTo-ReportNumber $inputSvc.MemoryMiB "$name のタスクメモリ (MiB)"
+        if ($inputSvc.Contains('CpuUnits')) { $svc.CpuUnits = ConvertTo-ReportNumber $inputSvc['CpuUnits'] "$name のタスク CPU (ユニット)" }
+        if ($inputSvc.Contains('MemoryMiB')) { $svc.MemoryMiB = ConvertTo-ReportNumber $inputSvc['MemoryMiB'] "$name のタスクメモリ (MiB)" }
         foreach ($side in $KnownContainers) {
+            if (-not $inputSvc.Contains($side)) { continue }
             $label = "$name / $side"
             $src = $inputSvc[$side]
+            if ($src -isnot [System.Collections.IDictionary]) { throw "$label のコンテナ設定が辞書形式ではありません。" }
             $dst = $svc[$side]
-            $dst.VCpu = ConvertTo-ReportNumber $src.VCpu "$label の vCPU" -Fraction
-            $dst.MemoryGiB = ConvertTo-ReportNumber $src.MemoryGiB "$label のメモリ (GiB)" -Fraction
-            $dst.InitMiB = ConvertTo-ReportNumber $src.InitMiB "$label の INIT (MiB)"
-            $dst.MaxMiB = ConvertTo-ReportNumber $src.MaxMiB "$label の MAX (MiB)"
+            if ($src.Contains('VCpu')) { $dst.VCpu = ConvertTo-ReportNumber $src['VCpu'] "$label の vCPU" -Fraction }
+            if ($src.Contains('MemoryGiB')) { $dst.MemoryGiB = ConvertTo-ReportNumber $src['MemoryGiB'] "$label のメモリ (GiB)" -Fraction }
+            if ($src.Contains('InitMiB')) { $dst.InitMiB = ConvertTo-ReportNumber $src['InitMiB'] "$label の INIT (MiB)" }
+            if ($src.Contains('MaxMiB')) { $dst.MaxMiB = ConvertTo-ReportNumber $src['MaxMiB'] "$label の MAX (MiB)" }
             if ($dst.InitMiB -gt $dst.MaxMiB) { throw "$label の INIT は MAX 以下にしてください。" }
             if ($dst.MaxMiB -gt $dst.MemoryGiB * 1024) { throw "$label の MAX がコンテナメモリを超えています。" }
         }
@@ -167,6 +179,9 @@ $archiveRegexOptions = [System.Text.RegularExpressions.RegexOptions]'IgnoreCase,
 $ReZipPath = [regex]::new('(?:^|/)(?<c>front|back)/logs/(?<s>[^/]+)/(?<rest>.+)$', $archiveRegexOptions)
 $ReExcludePath = [regex]::new('(?:^|/)mid/(?:[^/]+/)*?perf/', $archiveRegexOptions)
 $ReSkipExt = [regex]::new('\.(?:zip|jar|war|ear|class|hprof(?:\.gz)?|png|jpe?g|gif|pdf|bin|exe|dll|so|7z|tar|tgz|bz2|xz|jfr)$', $archiveRegexOptions)
+$ReHeapLeaf = [regex]::new('\.hprof(?:\.gz)?$|^(?=.*(?:^|[^a-z])(?:heap|class_histogram|histogram|histo)(?:$|[^a-z])).+\.txt$', $archiveRegexOptions)
+$ReUnsafeZipPath = [regex]::new('(?:^|/)(?:\.{1,2})(?:/|$)|//|[\x00-\x1F\x7F]', $archiveRegexOptions)
+$ReHeapRelPath = [regex]::new('^mid/(?!current/)[^/]+/perf/(?:leak/)?[^/]+$', $archiveRegexOptions)
 
 function Get-LogArchiveEntry {
     param([System.IO.Compression.ZipArchiveEntry]$Entry)
@@ -176,10 +191,10 @@ function Get-LogArchiveEntry {
     $excluded = $ReExcludePath.IsMatch($path)
     $match = $ReZipPath.Match($path)
     $heapLeak = $false
-    if ($excluded -and $leaf -match '(?i)\.hprof(?:\.gz)?$|^(?=.*(?:^|[^a-z])(?:heap|class_histogram|histogram|histo)(?:$|[^a-z])).+\.txt$') {
+    if ($excluded -and $ReHeapLeaf.IsMatch($leaf)) {
         # No traversal or empty segments. ZIP names are interpreted as logical paths only.
-        if ($path -notmatch '(?:^|/)(?:\.{1,2})(?:/|$)|//|[\x00-\x1F\x7F]' -and
-                $match.Success -and $match.Groups['rest'].Value -match '(?i)^mid/(?!current/)[^/]+/perf/(?:leak/)?[^/]+$') {
+        if (-not $ReUnsafeZipPath.IsMatch($path) -and
+                $match.Success -and $ReHeapRelPath.IsMatch($match.Groups['rest'].Value)) {
             $heapLeak = $true
         }
     }
@@ -268,10 +283,22 @@ function Get-ZipLogInventory {
 $script:PathCmp = [System.StringComparison]::OrdinalIgnoreCase
 if ($PSVersionTable.PSVersion.Major -ge 6 -and -not $IsWindows) { $script:PathCmp = [System.StringComparison]::Ordinal }
 
+function Resolve-PsFullPath {
+    # 相対パスは [Environment]::CurrentDirectory ではなく PowerShell の現在位置 ($PWD) を基準に解決する
+    param([string]$Path)
+    if ([string]::IsNullOrEmpty($Path)) { return $Path }
+    try {
+        if (-not [System.IO.Path]::IsPathRooted($Path) -and $null -ne $ExecutionContext) {
+            return $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
+        }
+    } catch { }
+    return [System.IO.Path]::GetFullPath($Path)
+}
+
 function Get-NormalizedFilePath {
     # パスをフルパスへ正規化し、比較用に末尾の区切り記号を除く (ルート C:\ 等は維持する)
     param([string]$Path)
-    $full = [System.IO.Path]::GetFullPath($Path)
+    $full = Resolve-PsFullPath $Path
     $root = [System.IO.Path]::GetPathRoot($full)
     if ($null -ne $root -and $full.Length -gt $root.Length) {
         return $full.TrimEnd('\', '/')
@@ -340,13 +367,13 @@ $ListFlagTags = @{ trace = 'ErrorFlag'; access = 'CA_ERRORFLG' }    # 種類ご�
 $ReListFlagCache = @{}
 
 function Get-ListFlagRegex {
-    # 指定したタグ (ErrorFlag / CA_ERRORFLG。空の場合は両方) の値を取り出す正規表現 (値は v / cd のグループ)
+    # 指定したタグ (ErrorFlag / CA_ERRORFLG。空の場合は両方) の値を取り出す正規表現 (値は v / cd のグループ。XML コメントはスキップ)
     param([string]$Tag)
     $key = $Tag
     if ($ReListFlagCache.ContainsKey($key)) { return $ReListFlagCache[$key] }
     $names = 'ErrorFlag|CA_ERRORFLG'
     if ($Tag) { $names = [regex]::Escape($Tag) }
-    $re = [regex]::new(('<(?:[A-Za-z_][\w.-]*:)?(?:{0})(?:\s[^<>]*)?>(?:<!\[CDATA\[(?<cd>.*?)\]\]>|(?<v>[^<>]*))</' -f $names), $archiveRegexOptions)
+    $re = [regex]::new(('<!--.*?-->|<(?<tn>(?:[A-Za-z_][\w.-]*:)?(?:{0}))(?:\s[^<>]*)?>(?:\s*<!\[CDATA\[(?<cd>.*?)\]\]>\s*|(?<v>[^<>]*))</\k<tn>\s*>' -f $names), $archiveRegexOptions)
     $ReListFlagCache[$key] = $re
     return $re
 }
@@ -355,8 +382,13 @@ function Test-ListLineFlagError {
     # 候補行 (1 行) の ErrorFlag / CA_ERRORFLG が正常値以外 (一覧に出力する行) か。タグがない・値が空の行は 0 と同じ扱い (出力しない)
     param([string]$Line, [regex]$Regex)
     foreach ($m in $Regex.Matches($Line)) {
-        $v = $m.Groups['v'].Value
-        if ($m.Groups['cd'].Success) { $v = $m.Groups['cd'].Value }
+        if (-not $m.Groups['tn'].Success) { continue }
+        if ($m.Groups['cd'].Success) {
+            $v = $m.Groups['cd'].Value
+        } else {
+            $v = $m.Groups['v'].Value
+            if ($v.IndexOf('&') -ge 0) { $v = [System.Net.WebUtility]::HtmlDecode($v) }
+        }
         $p = $v.Trim()
         if ($p.Length -eq 0) { continue }
         if ($ReListFlagZero.IsMatch($p)) { continue }
@@ -384,6 +416,7 @@ function Get-ListFileSamples {
     $perFile = [Math]::Max([long]0, [long]$SamplePerFile)
     $utf8 = New-Object System.Text.UTF8Encoding($false)
     $result = New-Object System.Collections.Generic.List[object]
+    $buf = $null
     $entryNo = -1
     foreach ($e in $Entries) {
         $entryNo++
@@ -393,15 +426,16 @@ function Get-ListFileSamples {
         $size = [double]$e.Length
         $isGz = $e.FullName.EndsWith('.gz', [StringComparison]::OrdinalIgnoreCase)
         if ($isGz) { $size = $size * $ListGzRatio }
-        $readBytes = [long]0; $streamBytes = [long]0; $rows = [long]0; $flagRows = [long]0; $eof = $false
-        if ($budget -gt 0 -and $perFile -gt 0) {
+        $readBytes = [long]0; $streamBytes = [long]0; $rows = [long]0; $flagRows = [long]0; $eof = (-not $isGz -and $e.Length -eq 0)
+        if (-not $eof -and $budget -gt 0 -and $perFile -gt 0) {
             $limit = [int][Math]::Min([long][int]::MaxValue, [Math]::Min($perFile, $budget))
+            if (-not $isGz -and $e.Length -lt $limit) { $limit = [int]$e.Length }
             $stream = $null
             $total = 0
             try {
                 $stream = $e.Open()
                 if ($isGz) { $stream = New-Object System.IO.Compression.GZipStream($stream, [System.IO.Compression.CompressionMode]::Decompress) }
-                $buf = [byte[]]::new($limit)
+                if ($null -eq $buf -or $buf.Length -lt $limit) { $buf = [byte[]]::new($limit) }
                 while ($total -lt $limit) {
                     $n = $stream.Read($buf, $total, $limit - $total)
                     if ($n -le 0) { $eof = $true; break }
@@ -589,17 +623,22 @@ function Get-ZipListSamples {
     )
     $zipFile = [System.IO.Compression.ZipFile]::OpenRead($Path)
     try {
-        $targets = New-Object System.Collections.Generic.List[object]
+        $traceTargets = New-Object System.Collections.Generic.List[object]
+        $accessTargets = New-Object System.Collections.Generic.List[object]
         foreach ($entry in $zipFile.Entries) {
             $le = Get-LogArchiveEntry $entry
             if ($null -eq $le -or $le.Excluded) { continue }
-            if ($le.TraceXml) { $targets.Add(@('trace', $le, $entry)) }
-            elseif ($le.AccessXml) { $targets.Add(@('access', $le, $entry)) }
+            if ($le.TraceXml) { $traceTargets.Add(@('trace', $le, $entry)) }
+            elseif ($le.AccessXml) { $accessTargets.Add(@('access', $le, $entry)) }
         }
-        $samples = Get-ListFileSamples -Entries @($targets | ForEach-Object { $_[2] }) -SamplePerFile $SamplePerFile -SampleBudget $SampleBudget -FlagTags @($targets | ForEach-Object { $ListFlagTags[$_[0]] })
         $result = New-Object System.Collections.Generic.List[object]
-        for ($i = 0; $i -lt $targets.Count; $i++) {
-            $result.Add([pscustomobject]@{ Kind = $targets[$i][0]; Container = $targets[$i][1].Container; Service = $targets[$i][1].Service; Sample = $samples[$i] })
+        # tracelog と accesslog は CLI (-EstimateListTime) と同様に独立した予算でサンプリングする (片方の大量ファイルで他方が未読にならないようにする)
+        foreach ($group in @($traceTargets, $accessTargets)) {
+            if ($group.Count -eq 0) { continue }
+            $samples = Get-ListFileSamples -Entries @($group | ForEach-Object { $_[2] }) -SamplePerFile $SamplePerFile -SampleBudget $SampleBudget -FlagTags @($group | ForEach-Object { $ListFlagTags[$_[0]] })
+            for ($i = 0; $i -lt $group.Count; $i++) {
+                $result.Add([pscustomobject]@{ Kind = $group[$i][0]; Container = $group[$i][1].Container; Service = $group[$i][1].Service; Sample = $samples[$i] })
+            }
         }
         return $result.ToArray()
     }
@@ -641,6 +680,9 @@ function Read-ListCalibrationInternal {
     }
     if ([string]::IsNullOrWhiteSpace($raw)) { return $result }
     try {
+        if ($raw.TrimStart().StartsWith('[')) {
+            throw '校正ファイルの形式が JSON オブジェクトではありません。'
+        }
         $obj = $raw | ConvertFrom-Json
         if ($null -eq $obj -or $obj -is [Array] -or $obj -is [string] -or $obj -is [ValueType]) {
             throw '校正ファイルの形式が JSON オブジェクトではありません。'
@@ -652,14 +694,23 @@ function Read-ListCalibrationInternal {
             if ($propNames -notcontains 'Parse' -or $propNames -notcontains 'Out' -or $propNames -notcontains 'Rows') {
                 throw ("校正項目 '{0}' のプロパティ (Parse / Out / Rows) が不足しています。" -f $p.Name)
             }
-            $parse = [double]$v.Parse
-            $out = [double]$v.Out
-            $rows = [long]$v.Rows
-            if ([double]::IsNaN($parse) -or [double]::IsInfinity($parse) -or $parse -lt 0 -or
+            foreach ($numProp in 'Parse', 'Out', 'Rows') {
+                $pv = $v.$numProp
+                if ($null -eq $pv -or $pv -is [bool] -or $pv -is [Array] -or $pv -is [pscustomobject]) {
+                    throw ("校正項目 '{0}' の {1} が数値ではありません。" -f $p.Name, $numProp)
+                }
+            }
+            $parse = 0.0; $out = 0.0; $rows = [long]0
+            if (-not [double]::TryParse([string]$v.Parse, [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$parse) -or
+                -not [double]::TryParse([string]$v.Out, [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$out) -or
+                -not [long]::TryParse([string]$v.Rows, [Globalization.NumberStyles]::Integer, [Globalization.CultureInfo]::InvariantCulture, [ref]$rows) -or
+                [double]::IsNaN($parse) -or [double]::IsInfinity($parse) -or $parse -lt 0 -or
                 [double]::IsNaN($out) -or [double]::IsInfinity($out) -or $out -lt 0 -or $rows -lt 0) {
                 throw ("校正項目 '{0}' の数値が不正です。" -f $p.Name)
             }
-            $result[$p.Name] = @{ Parse = $parse; Out = $out; Rows = $rows; Measured = [string]$v.Measured; PsVersion = [string]$v.PsVersion }
+            $measured = if ($propNames -contains 'Measured' -and $null -ne $v.Measured) { [string]$v.Measured } else { '' }
+            $psVer = if ($propNames -contains 'PsVersion' -and $null -ne $v.PsVersion) { [string]$v.PsVersion } else { '' }
+            $result[$p.Name] = @{ Parse = $parse; Out = $out; Rows = $rows; Measured = $measured; PsVersion = $psVer }
         }
     }
     catch {
@@ -714,7 +765,7 @@ function Save-ListCalibration {
     $lockPath = $null
     $tmpPath = $null
     try {
-        $fullPath = [IO.Path]::GetFullPath($Path)
+        $fullPath = Resolve-PsFullPath $Path
         if ([IO.Directory]::Exists($fullPath)) { throw "保存先がフォルダーです: $fullPath" }
         $dir = [IO.Path]::GetDirectoryName($fullPath)
         if ($dir -and -not [IO.Directory]::Exists($dir)) { [void][IO.Directory]::CreateDirectory($dir) }
@@ -796,8 +847,9 @@ function Get-ListTimeEstimate {
     # 出力上限の候補ごとの、出力行数と処理時間の目安
     #   Kind: trace / access ／ Mode: Expand / Raw (大小文字を正準化) ／ Rows: 候補行数 (全行の解析時間の根拠) ／ Calibration: Read-ListCalibration の結果
     #   ListRows: 一覧に出力する行数 (ErrorFlag / CA_ERRORFLG が 0 以外の行。省略時 (-1) は Rows と同じ)。出力行数・出力時間・出力上限の根拠
+    #   HasDensity: 推定に使える読取データがあるか ($false のときは行数・時間が未確定のため上限候補をすべて残す)
     #   戻り値: Basis (時間の根拠の説明) と Items (Limit / OutRows / Seconds / OverExcel / Text の配列)
-    param([string]$Kind, [string]$Mode, [long]$Rows, $Calibration, [long[]]$Candidates = $ListLimitCandidates, [long]$ListRows = -1)
+    param([string]$Kind, [string]$Mode, [long]$Rows, $Calibration, [long[]]$Candidates = $ListLimitCandidates, [long]$ListRows = -1, [bool]$HasDensity = $true)
     if ($ListRows -lt 0 -or $ListRows -gt $Rows) { $ListRows = $Rows }
     $canonMode = Resolve-XmlModeName $Mode
     $key = $Kind + '|' + $canonMode
@@ -819,6 +871,11 @@ function Get-ListTimeEstimate {
     }
     $items = New-Object System.Collections.Generic.List[object]
     foreach ($lim in $Candidates) {
+        if (-not $HasDensity) {
+            $label = if ($lim -eq 0) { '全件 (推定不可)' } else { '{0:N0} 行まで' -f $lim }
+            $items.Add([pscustomobject]@{ Limit = [long]$lim; OutRows = [long]0; Seconds = 0.0; OverExcel = $false; Text = $label })
+            continue
+        }
         if ($lim -gt 0 -and $lim -ge $ListRows -and $items.Count -gt 0) { continue }    # 一覧の行数以上の上限は「全件」と同じため省く
         $cap = [long]$ListExcelMaxRows
         if ($lim -gt 0) { $cap = [Math]::Min($cap, [long]$lim) }
@@ -844,7 +901,7 @@ function Get-GcDefaultRules {
         TargetExceedNotePct = 5.0          # 目標を超えた停止の割合: 注意
         TargetExceedWarnPct = 10.0         #                         警告
         P99WarnMs = 500.0                  # 停止時間の P99: 目標超過で注意、この値以上で警告
-        TypeMixedRatio = 2.0               # Mixed GC の平均停止が Young GC (Normal) の平均のこの倍数以上: 注意
+        TypeMixedRatio = 2.0               # Mixed GC の平均停止が Young GC の平均のこの倍数以上: 注意
         RemarkNoteMs = 100.0               # Remark / Cleanup の最大停止: 注意
         PhasePreNotePct = 20.0             # Young / Mixed GC の停止に占める前処理 (Pre Evacuate + Merge Heap Roots) の割合: 注意
         PhasePostNotePct = 30.0            # Young / Mixed GC の停止に占める後処理 + その他 (Post Evacuate + Other) の割合: 注意
@@ -874,15 +931,15 @@ $GcRuleComments = [ordered]@{
         TargetExceedNotePct = '目標を超えた停止の割合: 注意'
         TargetExceedWarnPct = '目標を超えた停止の割合: 警告'
         P99WarnMs = '停止時間の P99: 目標超過で注意、この値以上で警告'
-        TypeMixedRatio = 'Mixed GC の平均停止が Young GC (Normal) の平均のこの倍数以上: 注意'
+        TypeMixedRatio = 'Mixed GC の平均停止が Young GC の平均のこの倍数以上: 注意'
         RemarkNoteMs = 'Remark / Cleanup の最大停止: 注意'
         PhasePreNotePct = 'Young / Mixed GC の停止に占める前処理 (Pre Evacuate + Merge Heap Roots) の割合: 注意'
         PhasePostNotePct = 'Young / Mixed GC の停止に占める後処理 + その他 (Post Evacuate + Other) の割合: 注意'
         FullLiveWarnPct = 'Full GC 後のヒープ (最大ヒープに対する割合): 警告'
         FullLiveCritPct = 'Full GC 後のヒープ (最大ヒープに対する割合): 重大'
-        MixedLiveR2 = 'Mixed GC の終了時点のヒープの増加傾向: 決定係数がこの値以上'
-        MixedLiveHeapPct = 'かつ 期間中の増加量が最大ヒープのこの割合以上: 警告'
-        MixedLiveMinPoints = '判定に必要な Mixed GC の終了時点の数'
+        MixedLiveR2 = 'Mixed GC 後のヒープ増加傾向の判定に使う決定係数 (R²) の下限 (0～1)'
+        MixedLiveHeapPct = 'Mixed GC 後のヒープ増加傾向: 期間中の増加量が最大ヒープのこの割合以上で警告 (決定係数が下限以上のとき)'
+        MixedLiveMinPoints = 'Mixed GC 後のヒープ増加傾向の判定に必要な Mixed GC 終了時点の最小件数'
         ConcCycleNoteSec = '並行サイクル (マーキング) の最大時間: 注意'
         IhopNotePct = '並行マーキング開始時のヒープ使用率 (平均) が最大ヒープのこの割合以上 (開始が遅い): 注意'
         HeapResizeNoteCount = 'ヒープ容量 (確保済み) の変化の回数 (初期 < 最大の場合): 注意'
@@ -893,8 +950,8 @@ $GcRuleComments = [ordered]@{
         NonGcSafepointNoteMs = 'GC 以外の安全点の停止の最大: 注意'
         ParallelEffNotePct = '(User + Sys) ÷ Real ÷ 並列ワーカー数 (50 ms 以上の停止の平均) がこの割合未満: 注意'
         CorrPauseMs = 'access_log との突合せ: 区間内の最大停止がこの値以上 (または Full GC・退避失敗あり) の区間を GC 高負荷とする'
-        Corr5xxRatio = 'GC 高負荷区間の 5xx の割合が、その他の区間のこの倍数以上'
-        Corr5xxMin = 'かつ GC 高負荷区間の 5xx がこの件数以上: 注意'
+        Corr5xxRatio = 'GC 高負荷区間の 5xx の割合が、その他の区間のこの倍数以上 (Corr5xxMin 以上のとき注意)'
+        Corr5xxMin = 'access_log との突合せ: GC 高負荷区間の 5xx がこの件数以上かつ割合が基準以上のとき注意'
 }
 function Read-GcRuleFile {
     # -GcRuleFile の JSON ({ "項目名": 数値, ... }) を読み、既定値のしきい値に上書きした結果を返す。
@@ -931,6 +988,10 @@ function Read-GcRuleFile {
             $res.Error = ('{0} の値 ({1}) は 0 より大きい数値 (ms) で指定してください (自動にする場合は項目を削除してください)' -f $prop.Name, $prop.Value)
             return $res
         }
+        if ($prop.Name -eq 'MixedLiveR2' -and $val -gt 1.0) {
+            $res.Error = ('{0} の値 ({1}) は 0 ～ 1 の数値で指定してください' -f $prop.Name, $prop.Value)
+            return $res
+        }
         $res.Rules[$prop.Name] = $val
         $res.Applied[$prop.Name] = $val
     }
@@ -950,7 +1011,8 @@ function Write-GcRuleTemplate {
         [void]$sb.Append(('  "{0}": {1}{2}' -f $keys[$i], ([double]$rules[$keys[$i]]).ToString('0.####', [Globalization.CultureInfo]::InvariantCulture), $comma)).Append("`n")
     }
     [void]$sb.Append("}`n")
-    [IO.File]::WriteAllText($Path, $sb.ToString(), (New-Object System.Text.UTF8Encoding($false)))
+    $fullOut = Resolve-PsFullPath $Path
+    [IO.File]::WriteAllText($fullOut, $sb.ToString(), (New-Object System.Text.UTF8Encoding($false)))
 }
 
 #endregion

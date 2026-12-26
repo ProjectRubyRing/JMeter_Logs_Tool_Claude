@@ -10,6 +10,9 @@ rem  Keep this file ASCII only: cmd.exe reads .bat files in the console
 rem  code page, so non-ASCII text here may break the script.
 rem ===========================================================================
 setlocal
-"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -STA -File "%~dp0Invoke-LogAnalysisGui.ps1" "%~1"
-if not "%ERRORLEVEL%"=="0" pause
-endlocal
+set "ARG=%~1"
+if defined ARG if "%ARG:~-1%"=="\" set "ARG=%ARG%\"
+"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -STA -File "%~dp0Invoke-LogAnalysisGui.ps1" "%ARG%"
+set "RC=%ERRORLEVEL%"
+if not "%RC%"=="0" pause
+endlocal & exit /b %RC%

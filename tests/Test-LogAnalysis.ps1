@@ -4398,6 +4398,118 @@ Remote peer closed connection => クライアント切断
     # 並列度 = (0.20 + 0.01 + 0.02) 秒 ÷ 64 ms (Real は 0.01 秒単位に丸められるため、CPU 時間の記録がある停止の停止時間のほうが長ければそちらで割る)
     Assert-Equal $true (Read-Report $zgcOut)['GCグラフ'].InnerText.Contains('並列度 ((User + Sys) ÷ 停止時間) は約 3.6 倍') 'GCグラフの CPU 時間の並列度'
 
+    # ------------------------------------------------------------------
+    # 総合改善の回帰テスト:
+    #   SQL BareComma (UPDATE SET / LIMIT), XML CDATA '&', IPv6 [::1] & Referer JMeter 分離,
+    #   検索専用 access_log 時刻解析, 異常フラグ列の優先確保 (>20 種類),
+    #   GC 再起動時の RegionMb リセット, CMS vs G1 Initial Mark, ZGC 並行時間, CPU ParCnt=0 の良好判定,
+    #   GC解説の GcRuleNotes 反映, ECS突合せの N 列空欄ガード, および全項目の C#/PS 完全一致
+    # ------------------------------------------------------------------
+    $b6SqlLog = @(
+        "2026-12-03 10:01:00,000 DEBUG [app.Dao] (t1) SQL: UPDATE users SET name = ?, age = 30"
+        "2026-12-03 10:01:01,000 DEBUG [app.Dao] (t1) SQL: SELECT ?, col2 FROM items"
+        "2026-12-03 10:01:02,000 DEBUG [app.Dao] (t1) SQL: SELECT * FROM items WHERE id = ? LIMIT 10, 20"
+        "2026-12-03 10:01:03,000 DEBUG [app.Dao] (t1) SQL: SELECT * FROM orders WHERE a = ? AND b = ?, 'val1', 42"
+    ) -join "`n"
+    $b6XmlLines = [Text.StringBuilder]::new()
+    [void]$b6XmlLines.AppendLine('2026-12-03 10:02:00,000 INFO [app.Trace] (t1) <Msg><ErrorFlag>1</ErrorFlag><Payload><![CDATA[a & b < c]]></Payload></Msg>')
+    for ($zi = 1; $zi -le 21; $zi++) {
+        $zVal = '0' * $zi
+        [void]$b6XmlLines.AppendLine(("2026-12-03 10:02:{0:00},000 INFO [app.Trace] (t1) <Msg><ErrorFlag>{1}</ErrorFlag></Msg>" -f $zi, $zVal))
+        [void]$b6XmlLines.AppendLine(("2026-12-03 10:02:{0:00},500 INFO [app.Trace] (t1) <Msg><ErrorFlag>{1}</ErrorFlag></Msg>" -f $zi, $zVal))
+    }
+    [void]$b6XmlLines.AppendLine('2026-12-03 10:02:50,000 INFO [app.Trace] (t1) <Msg><ErrorFlag>ERR_RARE</ErrorFlag></Msg>')
+    $b6AccessLog = @(
+        '[::1] - - [03/Dec/2026:10:05:00 +0900] "GET /api/v1 HTTP/1.1" 200 123 "-" "Mozilla/5.0"'
+        '10.0.0.5 - - [03/Dec/2026:10:05:01 +0900] "GET /api/v2 HTTP/1.1" 200 456 "https://example.local/?ua=Apache-HttpClient/4.5" "Mozilla/5.0"'
+        '10.0.0.6 - - [03/Dec/2026:10:05:02 +0900] "GET /api/v3 HTTP/1.1" 200 789 "-" "Apache-HttpClient/4.5"'
+    ) -join "`n"
+    $b6SearchLog = "10.9.9.9 - - [03/Dec/2026:10:15:00 +0900] `"GET /probe HTTP/1.1`" 200 10 `"-`" `"curl`" NEEDLE_B6`n"
+    $b6GcRestart = @(
+        '[2026-12-03T10:00:00.000+0900][1.000s][info][gc] Using G1'
+        '[2026-12-03T10:00:00.000+0900][1.000s][info][gc,init] Heap Region Size: 1M'
+        '[2026-12-03T10:00:00.000+0900][1.000s][info][gc,init] Heap Max Capacity: 512M'
+        '[2026-12-03T10:01:00.000+0900][61.000s][info][gc,heap] GC(0) Old regions: 100->100'
+        '[2026-12-03T10:01:00.000+0900][61.000s][info][gc] GC(0) Pause Young (Normal) (G1 Evacuation Pause) 150M->100M(512M) 10.000ms'
+        '[2026-12-03T10:05:00.000+0900][1.000s][info][gc] Using G1'
+        '[2026-12-03T10:05:00.000+0900][1.000s][info][gc,init] Heap Region Size: 4M'
+        '[2026-12-03T10:05:00.000+0900][1.000s][info][gc,init] Heap Max Capacity: 1024M'
+        '[2026-12-03T10:06:00.000+0900][61.000s][info][gc,heap] GC(0) Old regions: 50->50'
+        '[2026-12-03T10:06:00.000+0900][61.000s][info][gc] GC(0) Pause Young (Normal) (G1 Evacuation Pause) 250M->200M(1024M) 12.000ms'
+    ) -join "`n"
+    $b6GcMisc = @(
+        '[2026-12-03T10:00:00.000+0900][1.000s][info][gc] Using Concurrent Mark Sweep'
+        '[2026-12-03T10:00:00.000+0900][1.000s][info][gc,init] Heap Max Capacity: 512M'
+        '[2026-12-03T10:01:00.000+0900][61.000s][info][gc] GC(0) Pause Initial Mark 100M->100M(512M) 5.000ms'
+        '[2026-12-03T10:01:00.000+0900][61.000s][info][gc] GC(0) User=0.01s Sys=0.00s Real=0.00s'
+        '[2026-12-03T10:30:00.000+0900][1801.000s][info][gc] GC(1) Pause Young (Allocation Failure) 120M->80M(512M) 4.000ms'
+        '[2026-12-03T10:30:00.000+0900][1801.000s][info][gc] GC(1) User=0.01s Sys=0.00s Real=0.00s'
+    ) -join "`n"
+    $b6GcZgc = @(
+        '[2026-12-03T10:00:00.000+0900][1.000s][info][gc] Using The Z Garbage Collector'
+        '[2026-12-03T10:00:00.000+0900][1.000s][info][gc,init] Min Capacity: 256M'
+        '[2026-12-03T10:00:00.000+0900][1.000s][info][gc,init] Max Capacity: 512M'
+        '[2026-12-03T10:01:00.000+0900][61.000s][info][gc] GC(0) Major Collection (Warmup) 200M(39%)->100M(20%) 0.077s'
+    ) -join "`n"
+    $b6Zip = Join-Path $caseDir 'batch6-fixes.zip'
+    New-LogZip $b6Zip ([ordered]@{
+        'front/logs/api/sql.log'                        = $b6SqlLog + "`n"
+        'front/logs/api/tracelog-10.0.0.1.log'          = $b6XmlLines.ToString()
+        'front/logs/api/mid/t1/access_log.log'          = $b6AccessLog + "`n"
+        'front/logs/api/mid/gcrestart/gc.log'           = $b6GcRestart + "`n"
+        'front/logs/api/mid/gcmisc/gc.log'              = $b6GcMisc + "`n"
+        'front/logs/api/mid/gczgc/gc.log'               = $b6GcZgc + "`n"
+        'extra/access_log'                              = $b6SearchLog
+    })
+    $b6Args = @{ Section = @('core', 'gc', 'sql', 'trace', 'mwaccess', 'task'); SearchText = @('NEEDLE_B6'); GcPauseTargetMs = 150 }
+    Invoke-BothModes $b6Zip 'Batch6 総合改善 C#/PS 完全一致' $b6Args
+    $b6Out = Join-Path $caseDir 'batch6-fixes.xlsx'
+    [void](& $analyzer -ZipPath $b6Zip -OutputPath $b6Out @b6Args)
+    $b6 = Read-Report $b6Out
+    # SQL BareComma (UPDATE SET / SELECT list / LIMIT 誤置換防止 + 通常の置換)
+    $b6SqlRows = Get-TableRows $b6['SQL一覧']
+    Assert-Equal 4 $b6SqlRows.Count 'Batch6 SQL: 4 件すべて抽出'
+    $sqlCol = 'SQL クエリ (置換済の行は実値を表示、未置換の行は ? が残ります)'
+    Assert-Equal 'UPDATE users SET name = ?, age = 30' $b6SqlRows[0][$sqlCol] 'Batch6 SQL: UPDATE SET の複数列をバインド値と誤認しない'
+    Assert-Equal 'SELECT ?, col2 FROM items' $b6SqlRows[1][$sqlCol] 'Batch6 SQL: SELECT リストのカンマをバインド値と誤認しない'
+    Assert-Equal 'SELECT * FROM items WHERE id = ? LIMIT 10, 20' $b6SqlRows[2][$sqlCol] 'Batch6 SQL: LIMIT 10, 20 をバインド値と誤認しない'
+    Assert-Equal "SELECT * FROM orders WHERE a = 'val1' AND b = '42'" $b6SqlRows[3][$sqlCol] 'Batch6 SQL: 通常のカンマ区切りパラメーターを置換'
+    # XML CDATA '&' preservation & abnormal flag column reservation (>20 values)
+    $b6TxRows = Get-TableRows $b6['tracelog_XML一覧']
+    Assert-Equal 2 $b6TxRows.Count 'Batch6 XML: 異常 2 件 (1 と ERR_RARE) のみ一覧に出力'
+    Assert-Equal 'a & b < c' $b6TxRows[0]['Payload'] 'Batch6 XML: CDATA 内の & と < を壊さず取り出す'
+    Assert-Equal $true $b6['tracelog_XML概要'].InnerText.Contains('ERR_RARE') 'Batch6 XML概要: 正常値が 20 種類を超えても異常値 ERR_RARE の列を確保'
+    $b6FlagTotRow = @((Get-SheetRows $b6['tracelog_XML概要']).ToArray() | Where-Object { $_['A'] -eq '合計' })[0]
+    Assert-Equal '44' $b6FlagTotRow['B'] 'Batch6 XML概要: その他ありの集計で合計が二重計上されない (44 件)'
+    # MW Access IPv6 [::1] & Referer JMeter isolation
+    $b6IpRows = Get-TableRows $b6['MWアクセス_IP別']
+    Assert-Equal $true (@($b6IpRows | Where-Object { $_['送信元IPアドレス'] -eq '::1' }).Count -eq 1) 'Batch6 MW: [::1] の角括弧を外して ::1 として集計'
+    $b6MwSumRows = @((Get-SheetRows $b6['MWアクセス集計']).ToArray())
+    $b6JmRow = @($b6MwSumRows | Where-Object { $_['A'] -eq 'JMeter' })[0]
+    $b6NormRow = @($b6MwSumRows | Where-Object { $_['A'] -eq '通常リクエスト' })[0]
+    Assert-Equal '1|2' ('{0}|{1}' -f $b6JmRow['B'], $b6NormRow['B']) 'Batch6 MW: Referer の Apache-HttpClient を JMeter に誤分類しない'
+    # Search-only access_log timestamp
+    $b6SearchRows = Get-TableRows $b6['検索結果']
+    Assert-Equal 1 $b6SearchRows.Count 'Batch6 検索専用: access_log から 1 件一致'
+    Assert-Equal ([datetime]'2026-12-03 10:15:00') ([datetime]::FromOADate([double]$b6SearchRows[0]['時刻(時刻のない行は直前のログの時刻)'])) 'Batch6 検索専用: access_log 形式の時刻を認識'
+    # GC mid-file restart RegionMb reset (Run 2 Old = 50 * 4MB = 200MB)
+    $b6GcList = Get-TableRows $b6['GC一覧']
+    $b6Run2Row = @($b6GcList | Where-Object { $_['ECS タスクID'] -eq 'gcrestart' -and $_['区分'] -eq 'Young GC' })[1]
+    Assert-Equal '200' $b6Run2Row['OldGC 後 (MB)'] 'Batch6 GC: ファイル内再起動後にリージョンサイズ (1M -> 4M) が切り替わる'
+    # CMS Initial Mark -> 並行サイクルの停止 (Young GC ではない)
+    $b6CmsInit = @($b6GcList | Where-Object { $_['ECS タスクID'] -eq 'gcmisc' -and $_['種別'] -eq 'Pause Initial Mark' })[0]
+    Assert-Equal '並行サイクルの停止' $b6CmsInit['区分'] 'Batch6 GC: CMS の Initial Mark を Young GC ではなく並行サイクルの停止に分類'
+    # ZGC optional duration (0.077s = 77ms)
+    $b6ZgcRow = @($b6GcList | Where-Object { $_['ECS タスクID'] -eq 'gczgc' -and $_['区分'] -eq '並行サイクル' })[0]
+    Assert-Equal '77' $b6ZgcRow['並行処理の時間 (ms)'] 'Batch6 GC: ZGC 並行サイクルの所要時間 (0.077s -> 77 ms) を記録'
+    # GC考察 #13 CPU (ParCnt == 0 with CPU data -> 良好)
+    $b6MiscCpu = @((Get-TableRows $b6['GC考察']) | Where-Object { $_['ECS タスクID'] -eq 'gcmisc' -and $_['観点'] -like '*CPU*' })[0]
+    Assert-Equal '良好' $b6MiscCpu['判定'] 'Batch6 GC考察: 50ms 未満の停止のみの CPU 記録を評価不可ではなく良好と判定'
+    # GC解説 GcRuleNotes
+    Assert-Equal $true $b6['GC解説'].InnerText.Contains('PauseTargetMs = 150') 'Batch6 GC解説: -GcPauseTargetMs による変更しきい値をルール設定行に表示'
+    # ECS突合せ blank-N guard
+    Assert-Equal $true ($b6['ECS突合せ'].OuterXml.Contains('目標の CPU 使用率 (N 列) を入力してください') -and $b6['ECS突合せ'].OuterXml.Contains('&gt;N') -and -not $b6['ECS突合せ'].OuterXml.Contains('&gt;=N')) 'Batch6 ECS突合せ: N 列空欄時のガードと M>N 維持'
+
     # 配置スクリプトの構文・PowerShell 5.1 互換性・文字コード (UTF-8 BOM / bat の ASCII+CRLF) を検証する
     $ps7AstTypes = @('TernaryExpressionAst', 'PipelineChainAst')
     foreach ($rel in 'Invoke-LogAnalysis.ps1', 'Invoke-LogAnalysisGui.ps1', 'LogArchive.ps1', 'HeapLeakAnalysis.ps1', 'LogHeapArchive.ps1', 'tests/Test-LogAnalysis.ps1') {

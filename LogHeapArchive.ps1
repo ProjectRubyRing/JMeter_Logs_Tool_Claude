@@ -69,7 +69,7 @@ function Invoke-LogHeapArchiveAnalysis {
     # GC 照合用に、タスクごとの採取時刻の記録をこの実行分だけに初期化する
     $script:LogHeapCaptureTimes = [Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
     $byCapture = $Entries | Group-Object -CaseSensitive -Property {
-        $_.Service + "`t" + $_.Log.Container + "`t" + $_.Log.Task + "`t" + $(if ($_.Log.Name -match '(?i)\.hprof(?:\.gz)?$') { 'HPROF' } else { 'ヒストグラム' })
+        $_.Service.ToLowerInvariant() + "`t" + $_.Log.Container.ToLowerInvariant() + "`t" + $_.Log.Task + "`t" + $(if ($_.Log.Name -match '(?i)\.hprof(?:\.gz)?$') { 'HPROF' } else { 'ヒストグラム' })
     }
     $buf = $null
     foreach ($g in $byCapture) {
@@ -101,13 +101,32 @@ function Invoke-LogHeapArchiveAnalysis {
         }
         $tmp = $null
         $staged = [Collections.Generic.List[object]]::new()
+        $stageDone = $false
         try {
             # 同一タスク・種類の合計で制限し、小さい組はディスクに残さず解析する。
             $inMemory = $total -le 16MB
             if (-not $inMemory) {
                 $tmp = New-LogHeapPrivateDirectory
-                $disk = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($tmp))
-                if ($disk.IsReady -and $total -gt $disk.AvailableFreeSpace - 128MB) {
+                $availBytes = $null
+                try {
+                    if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
+                        $root = [IO.Path]::GetPathRoot($tmp)
+                        if ($root -and -not $root.StartsWith('\\', [StringComparison]::Ordinal)) {
+                            $disk = [IO.DriveInfo]::new($root)
+                            if ($disk.IsReady) { $availBytes = [long]$disk.AvailableFreeSpace }
+                        }
+                    } else {
+                        $bestLen = -1
+                        foreach ($drv in [IO.DriveInfo]::GetDrives()) {
+                            $r = $drv.RootDirectory.FullName
+                            if ($r -and $tmp.StartsWith($r, [StringComparison]::Ordinal) -and $r.Length -gt $bestLen -and $drv.IsReady) {
+                                $bestLen = $r.Length
+                                $availBytes = [long]$drv.AvailableFreeSpace
+                            }
+                        }
+                    }
+                } catch { $availBytes = $null }
+                if ($null -ne $availBytes -and $total -gt $availBytes - 128MB) {
                     throw '採取ファイルを展開する一時ディスクの空き容量が不足しています。'
                 }
                 if ($null -eq $buf) { $buf = [byte[]]::new(1MB) }
@@ -125,9 +144,11 @@ function Invoke-LogHeapArchiveAnalysis {
                 })
                 Copy-LogHeapEntry $f.Entry $local $buf $content
             }
+            $stageDone = $true
             Invoke-LogHeapLeakAnalysis -Files $staged.ToArray()
         } catch {
-            Set-LogHeapCapturePair $id $kind $null $null '採取ファイルを展開できません。'
+            $errIssue = if ($stageDone) { '採取ファイルを解析できません。' } else { '採取ファイルを展開できません。' }
+            Set-LogHeapCapturePair $id $kind $null $null $errIssue
             New-LogHeapDiagnosticRow $id $kind '読込不可' @{ SourceFile = $source; Detail = ('ヒープ診断を完了できません: ' + $_.Exception.GetBaseException().Message) }
         } finally {
             foreach ($capture in $staged) {
@@ -152,6 +173,10 @@ function Read-LogHeapGcWindows {
         $PreReadGcByEntry = $null
     )
     $map = [Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
+    if ($null -eq $script:LogHeapCaptureTimes -or $script:LogHeapCaptureTimes.Count -eq 0 -or $null -eq $GcEntries -or $GcEntries.Count -eq 0) { return ,$map }
+    if (-not ('JMeterLogHeap.HeapGcClockEvidence' -as [type])) {
+        if (Get-Command Initialize-LogHeapAnalyzer -ErrorAction SilentlyContinue) { Initialize-LogHeapAnalyzer }
+    }
     if (-not ('JMeterLogHeap.HeapGcClockEvidence' -as [type])) { return ,$map }
     $total = 0L
     foreach ($file in $GcEntries) {
@@ -174,12 +199,20 @@ function Read-LogHeapGcWindows {
             if ($null -ne $pre -and $pre.Chars -le $limit) { $evidence = $pre }
         }
         if ($null -eq $evidence) {
-            $raw = $null; $stream = $null
+            $raw = $null; $bufStream = $null; $stream = $null
             try {
                 $raw = $file.Entry.Open()
                 $stream = $raw
                 if ($file.ZipPath.EndsWith('.gz',[StringComparison]::OrdinalIgnoreCase)) {
-                    $stream = [IO.Compression.GZipStream]::new($raw,[IO.Compression.CompressionMode]::Decompress,$true)
+                    # PS 5.1 (.NET Framework) の GZipStream はマルチメンバー gzip の 2 メンバー目以降を読み捨てるため MultiMemberGzipStream を使う
+                    if ($PSVersionTable.PSVersion.Major -lt 6 -and $file.Entry.Length -le 32MB) {
+                        $bufStream = New-Object System.IO.MemoryStream
+                        $raw.CopyTo($bufStream)
+                        $bufStream.Position = 0
+                        $stream = [JMeterLogHeap.PerfLeakAnalyzer]::OpenGzipStream($bufStream, $true)
+                    } else {
+                        $stream = [IO.Compression.GZipStream]::new($raw,[IO.Compression.CompressionMode]::Decompress,$true)
+                    }
                 }
                 $anchorTicks = 0L
                 if ($null -ne $file.Entry) {
@@ -192,7 +225,8 @@ function Read-LogHeapGcWindows {
                 $task.Chars += $limit; $total += $limit
                 continue
             } finally {
-                if ($null -ne $stream -and -not [object]::ReferenceEquals($stream,$raw)) { $stream.Dispose() }
+                if ($null -ne $stream -and -not [object]::ReferenceEquals($stream,$raw) -and -not [object]::ReferenceEquals($stream,$bufStream)) { $stream.Dispose() }
+                if ($null -ne $bufStream) { $bufStream.Dispose() }
                 if ($null -ne $raw) { $raw.Dispose() }
             }
         }

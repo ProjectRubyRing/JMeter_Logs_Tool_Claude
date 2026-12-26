@@ -219,7 +219,8 @@ function Open-ShellItem {
     $psi.FileName = $Path
     $psi.Arguments = $Arguments
     $psi.UseShellExecute = $true
-    [void][System.Diagnostics.Process]::Start($psi)
+    $proc = [System.Diagnostics.Process]::Start($psi)
+    if ($null -ne $proc) { $proc.Dispose() }
 }
 
 #endregion
@@ -314,7 +315,7 @@ function New-XmlModeRow {
     $flow.Controls.Add($raw)
     $flow.Controls.Add($note)
     # XML 形式で 1 行あたりの処理時間が変わるため、処理時間の目安を更新する
-    $expand.Add_CheckedChanged({ if (-not ($script:State.Populating -or $script:State.Loading)) { Update-ListEstimate } })
+    $expand.Add_CheckedChanged({ if (-not ($script:State.Populating -or $script:State.Loading)) { Update-ListEstimate -Force } })
     return $flow
 }
 
@@ -379,19 +380,36 @@ function Get-SelectedListLimit {
 
 function Update-ListEstimate {
     # 一覧の出力上限の候補ごとに、推定行数と処理時間の目安を表示する (コンテナ・ECS サービス・XML 形式の選択に合わせて更新)
+    param([switch]$Force)
     $ui = $script:Ui
     if ($null -eq $ui.TraceXmlLimit -or $null -eq $ui.AccessXmlLimit) { return }
+    $traceOn = [bool]$ui.SectionChecks['trace'].Checked
+    $accessOn = [bool]$ui.SectionChecks['access'].Checked
+    if (-not $Force -and -not $traceOn -and -not $accessOn) { return }
     $inv = $script:State.Inventory
+    $conts = @(Get-CheckedContainers)
+    $svcs = @(Get-CheckedServices)
+    $traceMode = if ($ui.TraceXmlExpand.Checked) { 'Expand' } else { 'Raw' }
+    $accessMode = if ($ui.AccessXmlExpand.Checked) { 'Expand' } else { 'Raw' }
+    $calPath = Get-ListCalibrationPath $ToolRoot
+    $calStamp = if ([IO.File]::Exists($calPath)) { [IO.File]::GetLastWriteTimeUtc($calPath).Ticks } else { 0L }
+    $sig = ('{0}|{1}|{2}|{3}|{4}|{5}|{6}|{7}' -f $(if ($null -ne $inv) { $inv.Path + ':' + $inv.Stamp } else { '' }), ($conts -join ','), ($svcs -join ','), $traceOn, $accessOn, $traceMode, $accessMode, $calStamp)
+    if (-not $Force -and $script:State.ContainsKey('ListEstSig') -and $script:State.ListEstSig -ceq $sig) { return }
+    $script:State['ListEstSig'] = $sig
+
     if ($null -ne $inv -and $null -eq $script:State.ListSamples) {
         $ui.Form.Cursor = [System.Windows.Forms.Cursors]::WaitCursor
         try { $script:State.ListSamples = @(Get-ZipListSamples $inv.Path) }
         catch { $script:State.ListSamples = @() }
         finally { $ui.Form.Cursor = [System.Windows.Forms.Cursors]::Default }
     }
-    $conts = @(Get-CheckedContainers)
-    $svcs = @(Get-CheckedServices)
-    $cal = Read-ListCalibration (Get-ListCalibrationPath $ToolRoot)
-    foreach ($k in @(@{ Kind = 'trace'; Prefix = 'TraceXml'; Sheet = 'tracelog_XML一覧' }, @{ Kind = 'access'; Prefix = 'AccessXml'; Sheet = 'accesslog一覧' })) {
+    if (-not $script:State.ContainsKey('ListCalStamp') -or $script:State.ListCalStamp -ne $calStamp) {
+        $script:State['ListCalData'] = Read-ListCalibration $calPath
+        $script:State['ListCalStamp'] = $calStamp
+    }
+    $cal = $script:State['ListCalData']
+    foreach ($k in @(@{ Kind = 'trace'; Prefix = 'TraceXml'; Sheet = 'tracelog_XML一覧'; Enabled = $traceOn }, @{ Kind = 'access'; Prefix = 'AccessXml'; Sheet = 'accesslog一覧'; Enabled = $accessOn })) {
+        if (-not $Force -and -not $k.Enabled) { continue }
         $combo = $ui[$k.Prefix + 'Limit']
         $noteLbl = $ui[$k.Prefix + 'LimitNote']
         $mode = 'Raw'
@@ -418,16 +436,20 @@ function Update-ListEstimate {
             else { $fallbackRatio = 0.0 }
         }
         $m = Measure-ListRows @($sel | ForEach-Object { $_.Sample }) $fallback $fallbackRatio
-        $est = Get-ListTimeEstimate $k.Kind $mode $m.Rows $cal $ListLimitCandidates $m.FlagRows
+        $est = Get-ListTimeEstimate $k.Kind $mode $m.Rows $cal $ListLimitCandidates $m.FlagRows $m.HasDensity
         Set-ListLimitItems $combo $est.Items $prev
         if ($m.Files -eq 0) {
             $noteLbl.Text = '出力対象に該当するファイルがありません。'
             continue
         }
         $basis = Format-ListRowBasis $m
-        $text = ('対象 {0:N0} ファイル・XML 候補 約 {1:N0} 行のうち、フラグが異常で一覧に出力する行は約 {3:N0} 行です ({2})。' -f $m.Files, $m.Rows, $basis.Label, $m.FlagRows) + $basis.Detail
-        $text += ('処理時間の目安は、全候補行の読み込み・解析と、一覧への出力にかかる時間です (その他のログの解析時間は含みません)。根拠: {0}。' -f $est.Basis)
-        if ($m.FlagRows -gt $ListExcelMaxRows) { $text += ('Excel の上限により {0:N0} 行を超える分は出力しません。' -f $ListExcelMaxRows) }
+        if ($m.HasDensity) {
+            $text = ('対象 {0:N0} ファイル・XML 候補 約 {1:N0} 行のうち、フラグが異常で一覧に出力する行は約 {3:N0} 行です ({2})。' -f $m.Files, $m.Rows, $basis.Label, $m.FlagRows) + $basis.Detail
+            $text += ('処理時間の目安は、全候補行の読み込み・解析と、一覧への出力にかかる時間です (その他のログの解析時間は含みません)。根拠: {0}。' -f $est.Basis)
+            if ($m.FlagRows -gt $ListExcelMaxRows) { $text += ('Excel の上限により {0:N0} 行を超える分は出力しません。' -f $ListExcelMaxRows) }
+        } else {
+            $text = ('対象 {0:N0} ファイル ({1})。' -f $m.Files, $basis.Label) + $basis.Detail
+        }
         $noteLbl.Text = $text
     }
 }
@@ -439,6 +461,10 @@ function New-GcSettingsPanel {
     $grid = New-Grid @('100%') 'GcSettingsPanel'
     $script:Ui['GcSettingsPanel'] = $grid
     $grid.Margin = New-Object System.Windows.Forms.Padding($Indent, 2, 0, 1)
+    if ($Width -gt 0) {
+        $grid.MaximumSize = New-Object System.Drawing.Size($Width, 0)
+        $grid.Width = $Width
+    }
     $tips = New-Object System.Windows.Forms.ToolTip
     $script:Ui['GcToolTip'] = $tips
     $tips.AutoPopDelay = 20000
@@ -446,7 +472,8 @@ function New-GcSettingsPanel {
 
     $row1 = New-Object System.Windows.Forms.FlowLayoutPanel
     $row1.AutoSize = $true
-    $row1.WrapContents = $false
+    $row1.WrapContents = $true
+    if ($Width -gt 0) { $row1.MaximumSize = New-Object System.Drawing.Size($Width, 0) }
     $row1.Margin = New-Object System.Windows.Forms.Padding(0)
     $cap1 = New-Label '停止時間の目標 (ms):' $SmallFont $ColorText
     $cap1.Margin = New-Object System.Windows.Forms.Padding(0, 4, $Gap, 0)
@@ -554,25 +581,29 @@ function Save-GcRuleTemplate {
             Show-Message ("ひな形を保存できません。`n{0}`n`n{1}" -f $dlg.FileName, $_.Exception.GetBaseException().Message) ([System.Windows.Forms.MessageBoxIcon]::Error)
             return
         }
-        $lines = foreach ($k in $GcRuleComments.Keys) { '  {0}: {1}' -f $k, $GcRuleComments[$k] }
-        $msg = "ひな形を保存しました。`n$($dlg.FileName)`n`n項目の意味:`n" + ($lines -join "`n") + "`n`nこのファイルを判定ルールファイルに設定しますか？"
+        $msg = ("ひな形を保存しました。`n{0}`n`n全 {1} 項目の既定値を書き出しました。各項目の意味は README.md または画面のツールチップを参照してください。`n`nこのファイルを判定ルールファイルに設定しますか？" -f $dlg.FileName, $GcRuleComments.Count)
         if (Confirm-Message $msg) { $ui.GcRuleBox.Text = $dlg.FileName }
     }
     finally { $dlg.Dispose() }
 }
 
 function Register-DropTarget {
-    # ファイル・フォルダーを画面にドラッグ＆ドロップして選べるようにする (ファイルは zip ファイル、フォルダーは出力先フォルダー)
+    # ファイル・フォルダーを画面にドラッグ＆ドロップして選べるようにする (フォルダーは出力先、判定ルール欄への .json はルールファイル、その他は zip ファイル)
     param($Control)
     $Control.AllowDrop = $true
     $Control.Add_DragEnter({
             if ($_.Data.GetDataPresent([System.Windows.Forms.DataFormats]::FileDrop)) { $_.Effect = [System.Windows.Forms.DragDropEffects]::Copy }
         })
     $Control.Add_DragDrop({
-            $paths = $_.Data.GetData([System.Windows.Forms.DataFormats]::FileDrop)
+            param($sender, $e)
+            $paths = $e.Data.GetData([System.Windows.Forms.DataFormats]::FileDrop)
             if ($null -eq $paths -or $paths.Length -eq 0) { return }
             $p = [string]$paths[0]
             if ([System.IO.Directory]::Exists($p)) { $script:Ui.OutBox.Text = $p }
+            elseif ($p.EndsWith('.json', [StringComparison]::OrdinalIgnoreCase) -and $null -ne $script:Ui.GcRuleBox -and
+                ($sender -eq $script:Ui.GcRuleBox -or ($null -ne $script:Ui.GcSettingsPanel -and ($sender -eq $script:Ui.GcSettingsPanel -or $script:Ui.GcSettingsPanel.Contains($sender))))) {
+                $script:Ui.GcRuleBox.Text = $p
+            }
             else { $script:Ui.ZipBox.Text = $p }
         })
     foreach ($child in $Control.Controls) { Register-DropTarget $child }
@@ -991,7 +1022,9 @@ function Update-Inventory {
             $message = ('zip ファイル内のログ: ECS サービス {0} 件・{1:N0} ファイル (front {2:N0} / back {3:N0})' -f $inv.Services.Length, $total, $inv.Containers['front'], $inv.Containers['back'])
             $heapN = [int]$inv.HeapContainers['front'] + [int]$inv.HeapContainers['back']
             if ($heapN -gt 0) { $message += ('。ヒープ診断候補 {0:N0} ファイル (調査を選んだ場合のみ処理)' -f $heapN) }
-            if ($inv.Excluded -gt 0) { $message += ('。通常ログ対象外の perf ファイル {0:N0} 件。' -f $inv.Excluded) }
+            $otherPerf = [Math]::Max(0, [int]$inv.Excluded - $heapN)
+            if ($otherPerf -gt 0) { $message += ('。その他 perf 除外 {0:N0} ファイル' -f $otherPerf) }
+            $message += '。'
             $color = $ColorText
         }
     }
@@ -1128,6 +1161,9 @@ function Update-TargetCount {
         $text = '解析対象のファイル数は、zip ファイルを選ぶと表示します。'
         $color = $ColorMuted
     }
+    elseif ($secs.Length -eq 0) {
+        $text = '出力するカテゴリを 1 つ以上選んでください。'
+    }
     else {
         $n = Get-RunTargetFileCount $inv $conts $svcs $secs
         if ($n -eq 0) {
@@ -1216,6 +1252,10 @@ function Update-StatusArea {
         if ($r.WarningCount -gt 0) { $text += ("`n警告が {0} 件あります。内容はコンソール画面で確認してください。" -f $r.WarningCount) }
         $ui.Status.Text = $text
         $ui.Status.ForeColor = $ColorAccent
+    }
+    elseif ($r.PSObject.Properties['Cancelled'] -and $r.Cancelled) {
+        $ui.Status.Text = ('前回の解析: 中止しました (所要時間 {0})' -f (Format-Elapsed $r.Elapsed))
+        $ui.Status.ForeColor = $ColorMuted
     }
     else {
         $msg = $r.Message
@@ -1634,6 +1674,9 @@ function Show-RunNotice {
         $text += "`n`nレポートを開きますか？"
         if (Confirm-Message $text ([System.Windows.Forms.MessageBoxIcon]::Information)) { Open-LastReport }
     }
+    elseif ($r.PSObject.Properties['Cancelled'] -and $r.Cancelled) {
+        Show-Message "解析を中止しました。" ([System.Windows.Forms.MessageBoxIcon]::Information)
+    }
     else {
         Show-Message ("解析中にエラーが発生しました。`n`n{0}`n`n詳細はコンソール画面を確認してください。" -f $r.Message) ([System.Windows.Forms.MessageBoxIcon]::Error)
     }
@@ -1650,18 +1693,22 @@ function Show-RunNotice {
 $script:StartTimeDialog = {
     param([datetime]$DefaultStart, [datetime]$EndTime, $Earliest)
     $fmtFull = 'yyyy/MM/dd HH:mm:ss'
+    $dlgFont = [System.Drawing.SystemFonts]::MessageBoxFont
     $dlg = New-Object System.Windows.Forms.Form
+    try {
     $dlg.Name = 'StartTimeDialog'
     $dlg.Text = '対象期間の開始時刻'
     $dlg.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::FixedDialog
     $dlg.MaximizeBox = $false
     $dlg.MinimizeBox = $false
     $dlg.StartPosition = [System.Windows.Forms.FormStartPosition]::CenterScreen
-    $dlg.Font = [System.Drawing.SystemFonts]::MessageBoxFont
+    $dlg.Font = $dlgFont
     $dlg.AutoScaleMode = [System.Windows.Forms.AutoScaleMode]::Font
     $dlg.TopMost = $true
     $em = $dlg.Font.Height
-    $width = $em * 34
+    $pad = $em
+    $gap = [int][Math]::Ceiling($em * 0.5)
+    $width = $em * 38
 
     $earliestText = '(時刻を特定できませんでした)'
     if ($null -ne $Earliest) { $earliestText = ([datetime]$Earliest).ToString($fmtFull) }
@@ -1669,7 +1716,7 @@ $script:StartTimeDialog = {
     $info.Name = 'StartTimeInfo'
     $info.AutoSize = $true
     $info.MaximumSize = New-Object System.Drawing.Size($width, 0)
-    $info.Location = New-Object System.Drawing.Point($em, $em)
+    $info.Location = New-Object System.Drawing.Point($pad, $pad)
     $info.Text = ("ログを読み込みました。解析する期間は「開始時刻 ～ 終了時刻」です。`n`n" +
         "終了時刻 : {0} (読み込んだ出力対象のログのタイムスタンプの最大値。変更できません)`n" +
         "ログの最初の時刻 : {1}`n" +
@@ -1679,17 +1726,20 @@ $script:StartTimeDialog = {
     $dlg.Controls.Add($info)
 
     $infoHeight = $info.GetPreferredSize((New-Object System.Drawing.Size($width, 0))).Height
-    $top = $em * 2 + $infoHeight
+    $top = $pad + $infoHeight + $em
+    $pickFlow = New-Object System.Windows.Forms.FlowLayoutPanel
+    $pickFlow.AutoSize = $true
+    $pickFlow.WrapContents = $false
+    $pickFlow.Location = New-Object System.Drawing.Point($pad, $top)
     $cap = New-Object System.Windows.Forms.Label
     $cap.Text = '開始時刻:'
     $cap.AutoSize = $true
-    $cap.Location = New-Object System.Drawing.Point($em, ($top + 3))
-    $dlg.Controls.Add($cap)
+    $cap.Margin = New-Object System.Windows.Forms.Padding(0, 4, $gap, 0)
     $datePick = New-Object System.Windows.Forms.DateTimePicker
     $datePick.Name = 'StartDatePicker'
     $datePick.Format = [System.Windows.Forms.DateTimePickerFormat]::Short
     $datePick.Width = $em * 9
-    $datePick.Location = New-Object System.Drawing.Point(($em * 6), $top)
+    $datePick.Margin = New-Object System.Windows.Forms.Padding(0, 0, $gap, 0)
     $pickerMin = [datetime]'1753-01-01'
     $pickerMax = [datetime]'9998-12-31'
     $maxDate = $EndTime.Date
@@ -1705,46 +1755,58 @@ $script:StartTimeDialog = {
     $datePick.MinDate = $minDate
     $datePick.MaxDate = $maxDate
     $datePick.Value = $initDate
-    $dlg.Controls.Add($datePick)
     $timePick = New-Object System.Windows.Forms.DateTimePicker
     $timePick.Name = 'StartTimePicker'
     $timePick.Format = [System.Windows.Forms.DateTimePickerFormat]::Custom
     $timePick.CustomFormat = 'HH:mm'
     $timePick.ShowUpDown = $true
     $timePick.Width = $em * 5
-    $timePick.Location = New-Object System.Drawing.Point(($em * 16), $top)
+    $timePick.Margin = New-Object System.Windows.Forms.Padding(0, 0, $gap, 0)
     $timePick.Value = [datetime]'2000-01-01 00:00'
-    $dlg.Controls.Add($timePick)
     $reset = New-Object System.Windows.Forms.Button
     $reset.Name = 'StartTimeResetButton'
     $reset.Text = '既定 (終了日の 0:00) に戻す'
     $reset.AutoSize = $true
-    $reset.Location = New-Object System.Drawing.Point(($em * 22), ($top - 2))
-    $dlg.Controls.Add($reset)
+    $reset.Margin = New-Object System.Windows.Forms.Padding(0)
+    foreach ($c in @($cap, $datePick, $timePick, $reset)) { $pickFlow.Controls.Add($c) }
+    $dlg.Controls.Add($pickFlow)
 
+    $pickSize = $pickFlow.GetPreferredSize([System.Drawing.Size]::Empty)
+    $contentWidth = [Math]::Max($width, $pickSize.Width)
+    $info.MaximumSize = New-Object System.Drawing.Size($contentWidth, 0)
+
+    $resultTop = $top + $pickSize.Height + $gap
     $result = New-Object System.Windows.Forms.Label
     $result.Name = 'StartTimeResult'
     $result.AutoSize = $true
-    $result.MaximumSize = New-Object System.Drawing.Size($width, 0)
-    $result.Location = New-Object System.Drawing.Point($em, ($top + $em * 2 + 4))
+    $result.MaximumSize = New-Object System.Drawing.Size($contentWidth, 0)
+    $result.Location = New-Object System.Drawing.Point($pad, $resultTop)
     $dlg.Controls.Add($result)
 
+    $btnFlow = New-Object System.Windows.Forms.FlowLayoutPanel
+    $btnFlow.AutoSize = $true
+    $btnFlow.WrapContents = $false
     $ok = New-Object System.Windows.Forms.Button
     $ok.Name = 'StartTimeOkButton'
     $ok.Text = 'この開始時刻で解析する'
     $ok.AutoSize = $true
-    $ok.Location = New-Object System.Drawing.Point(($em * 9), ($top + $em * 5))
+    $ok.Margin = New-Object System.Windows.Forms.Padding(0, 0, $em, 0)
     $cancel = New-Object System.Windows.Forms.Button
     $cancel.Name = 'StartTimeCancelButton'
     $cancel.Text = '解析を中止'
     $cancel.AutoSize = $true
-    $cancel.Location = New-Object System.Drawing.Point(($em * 22), ($top + $em * 5))
+    $cancel.Margin = New-Object System.Windows.Forms.Padding(0)
     $cancel.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
-    $dlg.Controls.Add($ok)
-    $dlg.Controls.Add($cancel)
+    $btnFlow.Controls.Add($ok)
+    $btnFlow.Controls.Add($cancel)
+    $btnSize = $btnFlow.GetPreferredSize([System.Drawing.Size]::Empty)
+    $contentWidth = [Math]::Max($contentWidth, $btnSize.Width)
+    $btnTop = $resultTop + $em * 2 + $gap
+    $btnFlow.Location = New-Object System.Drawing.Point(($pad + [Math]::Max(0, [int](($contentWidth - $btnSize.Width) / 2))), $btnTop)
+    $dlg.Controls.Add($btnFlow)
     $dlg.CancelButton = $cancel
     $dlg.AcceptButton = $ok
-    $dlg.ClientSize = New-Object System.Drawing.Size(($width + $em * 2), ($top + $em * 8))
+    $dlg.ClientSize = New-Object System.Drawing.Size(($contentWidth + $pad * 2), ($btnTop + $btnSize.Height + $pad))
 
     # 選んだ開始時刻 (分単位) を求める
     $getStart = {
@@ -1782,11 +1844,13 @@ $script:StartTimeDialog = {
         }.GetNewClosure())
     & $refresh
     $answer = $null
-    try {
-        if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { $answer = & $getStart }
-    }
-    finally { $dlg.Dispose() }
+    if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { $answer = & $getStart }
     return $answer
+    }
+    finally {
+        $dlg.Dispose()
+        if ($null -ne $dlgFont) { $dlgFont.Dispose() }
+    }
 }
 
 function Invoke-AnalysisRun {
@@ -1832,7 +1896,7 @@ function Invoke-AnalysisRun {
         if ($Request.GcTopPauses -ne 20) { $params['GcTopPauses'] = [int]$Request.GcTopPauses }
         if ($Request.GcRuleFile.Length -gt 0) { $params['GcRuleFile'] = $Request.GcRuleFile }
     }
-    $result = [pscustomobject]@{ Success = $false; Report = $null; Elapsed = [TimeSpan]::Zero; WarningCount = 0; Message = '' }
+    $result = [pscustomobject]@{ Success = $false; Cancelled = $false; Report = $null; Elapsed = [TimeSpan]::Zero; WarningCount = 0; Message = '' }
     $runWarnings = $null
     $watch = [System.Diagnostics.Stopwatch]::StartNew()
     try {
@@ -1843,9 +1907,17 @@ function Invoke-AnalysisRun {
         $result.Report = $report.FullName
     }
     catch {
-        $result.Message = $_.Exception.Message
-        Write-Host ''
-        Write-Host ($_ | Out-String) -ForegroundColor Red
+        $msg = $_.Exception.Message
+        $result.Message = $msg
+        if ($Request.AskStartTime -and $msg -like '解析を中止しました*') {
+            $result.Cancelled = $true
+            Write-Host ''
+            Write-Host $msg -ForegroundColor Yellow
+        }
+        else {
+            Write-Host ''
+            Write-Host ($_ | Out-String) -ForegroundColor Red
+        }
     }
     finally {
         $watch.Stop()
@@ -1858,6 +1930,9 @@ function Invoke-AnalysisRun {
     Write-Host ''
     if ($result.Success) {
         Write-Host ('解析が完了しました (所要時間 {0})。画面に戻ります。' -f (Format-Elapsed $result.Elapsed)) -ForegroundColor Green
+    }
+    elseif ($result.Cancelled) {
+        Write-Host '解析を中止しました。画面に戻ります。' -ForegroundColor Yellow
     }
     else {
         Write-Host 'エラーで終了しました。画面に戻ります。' -ForegroundColor Red
@@ -1905,8 +1980,13 @@ if ((Get-CleanPathText $ZipPath).Length -gt 0) {
     try { $initialZip = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($initialZip) } catch { }
 }
 elseif ([System.IO.Directory]::Exists($DefaultInputDir)) {
-    $zips = @(Get-ChildItem -LiteralPath $DefaultInputDir -File | Where-Object { $_.Extension -eq '.zip' })
-    if ($zips.Length -eq 1) { $initialZip = $zips[0].FullName }
+    try {
+        $zips = @(Get-ChildItem -LiteralPath $DefaultInputDir -File | Where-Object { $_.Extension -eq '.zip' })
+        if ($zips.Length -eq 1) { $initialZip = $zips[0].FullName }
+    }
+    catch {
+        Write-Warning ('input フォルダーを参照できません: {0} ({1})' -f $DefaultInputDir, $_.Exception.GetBaseException().Message)
+    }
 }
 
 [System.Windows.Forms.Application]::EnableVisualStyles()

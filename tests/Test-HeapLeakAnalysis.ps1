@@ -864,5 +864,107 @@ try {
     # --- サイズの表示: ちょうど中間の値も、Windows PowerShell 5.1 と PowerShell 7 で同じく四捨五入する (101.25 KB・2.125 MB) ---
     $sizeTexts = @((Format-LogHeapBytes 103680), (Format-LogHeapShortBytes -2228224), (Format-LogHeapDeltaBytes 103680), (Format-LogHeapShortBytes 1023 -Signed), (Format-LogHeapMb 12.25)) -join ' | '
     if ($sizeTexts -cne '101.3 KB (103,680 B) | -2.13 MB | +101.3 KB (+103,680 B) | +1,023 B | 12.3') { throw "size format failed: $sizeTexts" }
-    'HeapLeakAnalysis extended regression tests (B1-B10, I1/I3, P3, R3/R11) OK'
+
+    # --- Back-edge Static Retainer (HashMap <-> EntrySet.this$0), CopyOnWriteArrayList, ConcurrentHashMap + CounterCell ---
+    $advStrings = @{
+        1 = 'java/lang/Object'; 2 = 'app/MapOwner'; 3 = 'cache'; 4 = 'java/util/HashMap'; 5 = 'size'; 6 = 'entrySet'; 7 = 'payload'
+        8 = 'java/util/HashMap$EntrySet'; 9 = 'this$0'
+        10 = 'app/CowOwner'; 11 = 'cowList'; 12 = 'java/util/concurrent/CopyOnWriteArrayList'; 13 = 'array'; 14 = '[Ljava/lang/Object;'
+        15 = 'app/ChmOwner'; 16 = 'chm'; 17 = 'java/util/concurrent/ConcurrentHashMap'; 18 = 'baseCount'; 19 = 'counterCells'
+        20 = 'java/util/concurrent/ConcurrentHashMap$CounterCell'; 21 = 'value'; 22 = '[Ljava/util/concurrent/ConcurrentHashMap$CounterCell;'
+        23 = 'app/SharedOwnerA'; 24 = 'app/SharedOwnerB'; 25 = 'sharedRef'
+    }
+    $advClasses = @(
+        @{ ClassId = 100; NameId = 1 }, @{ ClassId = 101; NameId = 2 }, @{ ClassId = 102; NameId = 4 }, @{ ClassId = 103; NameId = 8 },
+        @{ ClassId = 104; NameId = 10 }, @{ ClassId = 105; NameId = 12 }, @{ ClassId = 106; NameId = 14 },
+        @{ ClassId = 107; NameId = 15 }, @{ ClassId = 108; NameId = 17 }, @{ ClassId = 109; NameId = 20 }, @{ ClassId = 110; NameId = 22 },
+        @{ ClassId = 111; NameId = 23 }, @{ ClassId = 112; NameId = 24 }
+    )
+    function Build-Int64Data([int64]$Value) {
+        $ms = [IO.MemoryStream]::new(); $bw = [IO.BinaryWriter]::new($ms)
+        try {
+            $b = [BitConverter]::GetBytes($Value)
+            if ([BitConverter]::IsLittleEndian) { [Array]::Reverse($b) }
+            $bw.Write($b)
+            return ,$ms.ToArray()
+        } finally { $bw.Dispose(); $ms.Dispose() }
+    }
+    $cowElems = [uint64[]]::new(600)
+    $chmData = Join-ByteArrays @((Build-Int64Data 100L), (Build-FieldData @([uint64]2300)))
+    $advParts = [Collections.Generic.List[object]]::new()
+    foreach ($rid in 101, 104, 107, 111, 112) { $advParts.Add((Build-RootStickySub $rid)) }
+    $advParts.Add((Build-ClassDumpSub -ClassId 100 -InstSize 0))
+    $advParts.Add((Build-ClassDumpSub -ClassId 101 -SuperId 100 -InstSize 0 -Statics @(@{ NameId = 3; Type = 2; Val = 2000 })))
+    $advParts.Add((Build-ClassDumpSub -ClassId 102 -SuperId 100 -InstSize 20 -InstFields @(@{ NameId = 5; Type = 10 }, @{ NameId = 6; Type = 2 }, @{ NameId = 7; Type = 2 })))
+    $advParts.Add((Build-ClassDumpSub -ClassId 103 -SuperId 100 -InstSize 8 -InstFields @(@{ NameId = 9; Type = 2 })))
+    $advParts.Add((Build-ClassDumpSub -ClassId 104 -SuperId 100 -InstSize 0 -Statics @(@{ NameId = 11; Type = 2; Val = 2100 })))
+    $advParts.Add((Build-ClassDumpSub -ClassId 105 -SuperId 100 -InstSize 8 -InstFields @(@{ NameId = 13; Type = 2 })))
+    $advParts.Add((Build-ClassDumpSub -ClassId 106 -SuperId 100 -InstSize 0))
+    $advParts.Add((Build-ClassDumpSub -ClassId 107 -SuperId 100 -InstSize 0 -Statics @(@{ NameId = 16; Type = 2; Val = 2200 })))
+    $advParts.Add((Build-ClassDumpSub -ClassId 108 -SuperId 100 -InstSize 16 -InstFields @(@{ NameId = 18; Type = 11 }, @{ NameId = 19; Type = 2 })))
+    $advParts.Add((Build-ClassDumpSub -ClassId 109 -SuperId 100 -InstSize 8 -InstFields @(@{ NameId = 21; Type = 11 })))
+    $advParts.Add((Build-ClassDumpSub -ClassId 110 -SuperId 100 -InstSize 0))
+    $advParts.Add((Build-ClassDumpSub -ClassId 111 -SuperId 100 -InstSize 0 -Statics @(@{ NameId = 25; Type = 2; Val = 2400 })))
+    $advParts.Add((Build-ClassDumpSub -ClassId 112 -SuperId 100 -InstSize 0 -Statics @(@{ NameId = 25; Type = 2; Val = 2400 })))
+    # HashMap (2000) -> EntrySet (2001, with this$0 back-edge -> 2000) + payload byte[8192] (2002)
+    $advParts.Add((Build-InstanceSub 2000 102 (Build-FieldData @([uint32]40, [uint64]2001, [uint64]2002))))
+    $advParts.Add((Build-InstanceSub 2001 103 (Build-FieldData @([uint64]2000))))
+    $advParts.Add((Build-PrimArraySub 2002 8192))
+    # CopyOnWriteArrayList (2100) -> Object[600] (2101)
+    $advParts.Add((Build-InstanceSub 2100 105 (Build-FieldData @([uint64]2101))))
+    $advParts.Add((Build-ObjArraySub 2101 106 $cowElems))
+    # ConcurrentHashMap (2200, baseCount=100) -> CounterCell[2] (2300) -> cells 2301 (250) + 2302 (300) = 650 total
+    $advParts.Add((Build-InstanceSub 2200 108 $chmData))
+    $advParts.Add((Build-ObjArraySub 2300 110 @([uint64]2301, [uint64]2302)))
+    $advParts.Add((Build-InstanceSub 2301 109 (Build-Int64Data 250L)))
+    $advParts.Add((Build-InstanceSub 2302 109 (Build-Int64Data 300L)))
+    # Shared target (2400) referenced by BOTH SharedOwnerA and SharedOwnerB -> must NOT be attributed exclusively
+    $advParts.Add((Build-PrimArraySub 2400 16384))
+    $advPath = Join-Path $tmp 'adv_collections.hprof'
+    [IO.File]::WriteAllBytes($advPath, (New-SyntheticHprof -Strings $advStrings -LoadClasses $advClasses -HeapSubRecords (Join-ByteArrays $advParts.ToArray())))
+    $advDet = [JMeterLogHeap.PerfLeakAnalyzer]::AnalyzeHprof($advPath, [string[]]@(), 100000)
+    $advStr = [JMeterLogHeap.PerfLeakAnalyzer]::AnalyzeHprof($advPath, [string[]]@(), 3)
+    if (-not $advDet.Valid -or -not $advDet.IsDetailedGraph) { throw ('ADV detailed failed: ' + $advDet.Warning) }
+    $mapRet = @($advDet.StaticRetainers | Where-Object { $_.Key -eq 'app.MapOwner.cache' })
+    if ($mapRet.Count -ne 1 -or $mapRet[0].RetainedBytes -lt 8192 -or $mapRet[0].CollectionSize -ne 40) {
+        throw ('ADV failed: HashMap with internal EntrySet.this$0 back-edge was not reported as exclusive static retainer: ' + ($advDet.StaticRetainers | ConvertTo-Json -Compress))
+    }
+    $sharedRet = @($advDet.StaticRetainers | Where-Object { $_.Key -like 'app.SharedOwner*' })
+    if ($sharedRet.Count -ne 0) {
+        throw ('ADV failed: externally shared static target was falsely attributed exclusively: ' + ($sharedRet | ConvertTo-Json -Compress))
+    }
+    foreach ($pairRes in @(@('detailed', $advDet), @('streaming', $advStr))) {
+        $lbl = $pairRes[0]; $rObj = $pairRes[1]
+        $cowCol = @($rObj.LargeCollections | Where-Object { $_.CollectionType -eq 'java.util.concurrent.CopyOnWriteArrayList' })
+        if ($cowCol.Count -ne 1 -or $cowCol[0].ElementCount -ne 600) {
+            throw ("ADV ($lbl) failed: CopyOnWriteArrayList element count wrong: " + ($cowCol | ConvertTo-Json -Compress))
+        }
+        $chmCol = @($rObj.LargeCollections | Where-Object { $_.CollectionType -eq 'java.util.concurrent.ConcurrentHashMap' })
+        if ($chmCol.Count -ne 1 -or $chmCol[0].ElementCount -ne 650) {
+            throw ("ADV ($lbl) failed: ConcurrentHashMap baseCount+CounterCells wrong: " + ($chmCol | ConvertTo-Json -Compress))
+        }
+    }
+
+    # --- Hidden class /0x... normalization + mixed dated/uptime GC Incomplete + no-boot overlap merge + non-app static retainer filter ---
+    $normHidden = [JMeterLogHeap.PerfLeakAnalyzer]::ExtractProgramName('com.example.Worker/0x0000000801234567')
+    if ($normHidden -cne 'com.example.Worker') { throw "Hidden class normalization failed: $normHidden" }
+    $mixedGc = Clock-Read ("[2026-12-16T14:00:00.000+0900][1.000s]$tail`n[2.000s]$tail")
+    if (-not $mixedGc.Incomplete) { throw 'Mixed dated + uptime-only GC log must set Incomplete=$true' }
+    $noBootA = [pscustomobject]@{ First = ([datetime]'2026-12-16 14:00:00').Ticks; Last = ([datetime]'2026-12-16 15:00:00').Ticks; Utc = $false; LocalOffset = 540; Boot = $null; AnchoredFromZip = $false; GcCount = 2; FullGcCount = 0; EvacFailCount = 0; FirstHeapAfterMb = 10.0; LastHeapAfterMb = 40.0; MinHeapAfterMb = 10.0; MaxHeapAfterMb = 40.0; HeapCapacityMb = 512.0 }
+    $noBootB = [pscustomobject]@{ First = ([datetime]'2026-12-16 14:10:00').Ticks; Last = ([datetime]'2026-12-16 14:40:00').Ticks; Utc = $false; LocalOffset = 540; Boot = $null; AnchoredFromZip = $false; GcCount = 2; FullGcCount = 0; EvacFailCount = 0; FirstHeapAfterMb = 20.0; LastHeapAfterMb = 25.0; MinHeapAfterMb = 20.0; MaxHeapAfterMb = 25.0; HeapCapacityMb = 512.0 }
+    $mergedNoBoot = @(Join-LogHeapGcWindows @($noBootA, $noBootB))
+    if ($mergedNoBoot.Count -ne 1 -or -not $mergedNoBoot[0].Overlap -or $mergedNoBoot[0].LastHeapAfterMb -ne 40.0) {
+        throw ('No-boot overlapping GC window merge failed: ' + ($mergedNoBoot | ConvertTo-Json -Compress))
+    }
+    $jdkScope = [pscustomobject]@{ Service='intra-api'; Container='back'; TaskId='jdkret' }
+    $jdkModel = Build-LogHeapReportModel -Rows @(
+        (New-LogHeapDiagnosticRow $jdkScope 'HPROF' '前後比較（取得元未照合）')
+        (New-LogHeapDiagnosticRow $jdkScope '照合' 'GC照合: 一致')
+        (New-LogHeapDiagnosticRow $jdkScope 'HPROF' 'Static 保持元（参考）' @{ Origin='JDK / 配列'; Program='java.lang.System'; Candidate='java.lang.System.props'; RetainedDeltaBytes=65536 })
+    )
+    if ($jdkModel.ActiveProgramCount -ne 0) {
+        throw ('Non-app JDK static retainer was wrongly ranked as active app candidate: ' + ($jdkModel.PriorityCandidates | ConvertTo-Json -Compress))
+    }
+
+    'HeapLeakAnalysis extended regression tests (B1-B10, I1/I3, P3, R3/R11, ADV) OK'
 } finally { Remove-Item -LiteralPath $tmp -Recurse -Force }
